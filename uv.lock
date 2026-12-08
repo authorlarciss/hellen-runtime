@@ -166,7 +166,7 @@ wheels = [
 
 [[package]]
 name = "hellen-runtime"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "hellen-agent" },
@@ -189,7 +189,7 @@ dev = [
 requires-dist = [
     { name = "hellen-agent", specifier = "==0.1.0" },
     { name = "hellen-agora", specifier = "==0.1.0" },
-    { name = "hellen-ui", specifier = "==0.1.2" },
+    { name = "hellen-ui", specifier = "==0.1.3" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "pyinstaller", marker = "extra == 'build'", specifier = ">=6.10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
@@ -200,11 +200,11 @@ provides-extras = ["build", "dev"]
 
 [[package]]
 name = "hellen-ui"
-version = "0.1.2"
+version = "0.1.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/36/33/ad30770122bfda15cd8924d3ac2c717aa2701249b30aab7b942f3cfc60a8/hellen_ui-0.1.2.tar.gz", hash = "sha256:fed18bb3f9b2ba69db573a0813c71695e6eef8a9b2c551e24f50024e0f63002b", size = 26947, upload-time = "2026-12-08T19:15:10.439Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/53/11/3c0acf787061674d6bfcd183991a712919ab8a2cbd622558227acde5875b/hellen_ui-0.1.3.tar.gz", hash = "sha256:afa74fe46490096a2a4661785197d57b948499832ad1c89015f4ce0cb0ca2964", size = 27398, upload-time = "2026-12-08T19:30:11.166Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/22/6e214295110bad1f86379f1a6e287cf5aeb581c2f9e1f93df01fa4135db3/hellen_ui-0.1.2-py3-none-any.whl", hash = "sha256:5ef448e14dfa59a2a0c9504c5acc1940b2f7f9f73a4d7702e1316d0b6b5d234d", size = 36183, upload-time = "2026-12-08T19:15:09.469Z" },
+    { url = "https://files.pythonhosted.org/packages/de/00/eb2ba11cb1f15785310aa3e4f9f9f947e428d4a2c5ebc0e559870ab0d21d/hellen_ui-0.1.3-py3-none-any.whl", hash = "sha256:cefbdbe033778235c43562a28a1544bda6b1eaa23ac1a70c12ab3e03755c5fae", size = 36687, upload-time = "2026-12-08T19:30:09.965Z" },
 ]
 
 [[package]]
