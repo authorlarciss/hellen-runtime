@@ -13,7 +13,7 @@ requires-python = ">=3.13"
 dependencies = [
     "hellen-agent==0.1.0",
     "hellen-agora==0.1.0",
-    "hellen-ui==0.1.1",
+    "hellen-ui==0.1.2",
 ]
 
 [project.optional-dependencies]

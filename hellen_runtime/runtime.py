@@ -55,6 +55,8 @@ class Runtime:
                     persona="Hellen assistant",
                 )
             )
+        if not await self._agent.list_sessions():
+            await self._agent.create_session("role-assistant", cwd=str(Path.home()))
 
         agent_server = serve_agent(self._agent, host=self.host, port=0, token=self.token)
         agent_port = int(agent_server.server_address[1])
