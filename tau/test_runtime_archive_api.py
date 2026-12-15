@@ -160,11 +160,11 @@ async def test_archive_entities_scopes_auth_and_ui_header(tmp_path: Path) -> Non
         assert isinstance(payload, dict)
         assert "entities" in payload
 
-        # UI archive proxy uses X-Agora-Api header; runtime accepts it on entities.
+        # UI proxy uses unified runtime header for entities.
         status, _, ui_payload = _request_full(
             info.api_url + "/api/v1/entities?kind=session&limit=5",
             token=info.token,
-            api_header="X-Agora-Api",
+            api_header="X-Hellen-Api",
         )
         assert status == 200
         assert isinstance(ui_payload, dict)

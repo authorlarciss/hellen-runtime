@@ -192,7 +192,6 @@ class Runtime:
         api_url = f"http://{self.host}:{api_port}"
 
         ui_app = build_app(
-            agora_url=api_url,
             runtime_url=api_url,
             agent_token=self.token,
         )
