@@ -11,16 +11,21 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar
 
-from hellen_agora.gamma.public.http_server import serve as serve_agora
-from hellen_agora.psi.bootstrap import build_api
+from hellen_agora.beta.public.archive_engine import ArchiveEngine
+from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
+from hellen_agora.delta.public.axis_storage import StorageAdapter
+from hellen_agora.gamma.public.archive_api import ArchiveApi
+from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.gamma.public.http_server import serve as serve_agent
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.core import AgentRuntime
+from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
+from hellen_runtime.archive_http import serve_archive
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.worker import RuntimeWorker
@@ -61,6 +66,7 @@ class Runtime:
         self._worker: RuntimeWorker | None = None
         self._leases: SessionLeaseManager | None = None
         self._api: RuntimeApi | None = None
+        self._archive_engine: ArchiveEngine | None = None
         self.info: RuntimeInfo | None = None
 
     async def _bootstrap(
@@ -68,13 +74,17 @@ class Runtime:
         ledger_root: Path,
         model_root: Path,
         worker: RuntimeWorker,
-    ) -> tuple[AgentRuntime, SessionLeaseManager]:
+    ) -> tuple[AgentRuntime, SessionLeaseManager, ArchiveEngine]:
         leases = SessionLeaseManager()
         lease_backend = RuntimeLeaseBackend(leases, worker)
+        session_storage = StorageResolver().make_json_storage(ledger_root)
+        archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
+        archive_engine = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
         agent = await build_runtime(
             ledger_root,
             model_root,
             lease_backend=lease_backend,
+            archive_engine=archive_engine,
         )
         if not await agent.list_roles():
             await agent.put_role(
@@ -86,7 +96,7 @@ class Runtime:
             )
         if not await agent.list_sessions():
             await agent.create_session("role-assistant", cwd=str(Path.home()))
-        return agent, leases
+        return agent, leases, archive_engine
 
     async def start(self) -> RuntimeInfo:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -98,10 +108,13 @@ class Runtime:
         self._worker = RuntimeWorker()
         self._worker.start()
         try:
-            self._agent, self._leases = await self._worker.run(
-                self._bootstrap(ledger_root, model_root, self._worker)
-            )
+            (
+                self._agent,
+                self._leases,
+                self._archive_engine,
+            ) = await self._worker.run(self._bootstrap(ledger_root, model_root, self._worker))
             assert self._leases is not None
+            assert self._archive_engine is not None
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
@@ -114,6 +127,7 @@ class Runtime:
             self._worker = None
             self._leases = None
             self._api = None
+            self._archive_engine = None
             raise
         api_url = f"http://{self.host}:{api_port}"
 
@@ -122,17 +136,17 @@ class Runtime:
             raise RuntimeError("agent runtime was not initialized")
         agent_server = serve_agent(agent, host=self.host, port=0, token=self.token)
         agent_port = int(agent_server.server_address[1])
-        agora_api = build_api(ledger_root)
-        agora_server = serve_agora(agora_api, host=self.host, port=0)
-        agora_port = int(agora_server.server_address[1])
+        archive_api = ArchiveApi(self._archive_engine)
+        archive_server = serve_archive(archive_api, host=self.host, port=0)
+        archive_port = int(archive_server.server_address[1])
 
         agent_url = f"http://{self.host}:{agent_port}"
-        agora_url = f"http://{self.host}:{agora_port}"
-        ui_app = build_app(agora_url=agora_url, agent_url=agent_url, agent_token=self.token)
+        archive_url = f"http://{self.host}:{archive_port}"
+        ui_app = build_app(agora_url=archive_url, agent_url=agent_url, agent_token=self.token)
         ui_server = serve_ui(ui_app, host=self.host, port=0)
         ui_port = int(ui_server.server_address[1])
 
-        for server in (agent_server, agora_server, ui_server):
+        for server in (agent_server, archive_server, ui_server):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self._servers.append(server)
@@ -231,6 +245,7 @@ class Runtime:
             self._worker.stop()
             self._worker = None
         self._leases = None
+        self._archive_engine = None
         self._agent = None
 
 
