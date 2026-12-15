@@ -4,13 +4,15 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['hellen_bridge.psi.bootstrap', 'hellen_harness.psi.bootstrap', 'hellen_agora.psi.bootstrap']
+hiddenimports = ['hellen_harness.psi.bootstrap', 'hellen_storage.psi.contracts.delta']
 hiddenimports += collect_submodules('hellen_runtime')
 tmp_ret = collect_all('hellen_ui')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('hellen_harness')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('hellen_agora')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('hellen_storage')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 

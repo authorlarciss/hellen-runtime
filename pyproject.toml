@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hellen-runtime"
 version = "0.1.1"
-description = "Hellenic product runtime: agent + Agora + UI sidecar"
+description = "Hellenic product runtime: harness + archive + UI sidecar"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -53,4 +53,4 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-ledger", "../hellen-bridge", "../hellen-agora", "../hellen-storage"]
+mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-agora", "../hellen-storage"]

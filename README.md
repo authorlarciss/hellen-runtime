@@ -1,7 +1,7 @@
 # hellen-runtime
 
 Продуктовый sidecar Hellen: один локальный процесс, который поднимает
-агент, Агору и UI на loopback-портах и отдаёт shell-приложению один URL.
+harness, archive и UI на loopback-портах и отдаёт shell-приложению один URL.
 
 Это **не ядро** и не плагин. Ядро — `hellen-harness`, `hellen-agora`,
 `hellen-ui` и их зависимости; runtime только собирает их.

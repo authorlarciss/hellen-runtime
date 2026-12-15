@@ -11,7 +11,7 @@ uv run --extra build pyinstaller \
     --collect-submodules hellen_runtime \
     --collect-all hellen_harness \
     --collect-all hellen_agora \
-    --hidden-import hellen_bridge.psi.bootstrap \
+    --collect-all hellen_storage \
     --hidden-import hellen_harness.psi.bootstrap \
     --hidden-import hellen_agora.psi.bootstrap \
     scripts/entrypoint.py
