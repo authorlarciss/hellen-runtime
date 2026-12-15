@@ -38,11 +38,15 @@ class RuntimeApi:
         instance_id: str,
         capabilities: tuple[str, ...],
         agent_runtime: AgentRuntime | None = None,
+        models: tuple[dict[str, object], ...] = (),
+        tools: tuple[dict[str, object], ...] = (),
     ) -> None:
         self._leases = leases
         self._token = token
         self._instance_id = instance_id
         self._capabilities = capabilities
+        self._models = models
+        self._tools = tools
         self._agents = AgentService(agent_runtime) if agent_runtime is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
@@ -175,6 +179,8 @@ class RuntimeApi:
                 "api_version": API_VERSION,
                 "instance_id": self._instance_id,
                 "capabilities": list(self._capabilities),
+                "models": list(self._models),
+                "tools": list(self._tools),
             }
 
         if path == "/api/v1/agents" or path.startswith("/api/v1/agents/"):

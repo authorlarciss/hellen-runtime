@@ -36,6 +36,8 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "instance_id": info.instance_id,
         "api_version": info.api_version,
         "capabilities": list(info.capabilities),
+        "models": list(info.models),
+        "tools": list(info.tools),
     }
 
 

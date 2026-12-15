@@ -45,6 +45,8 @@ class RuntimeInfo:
     instance_id: str = ""
     api_version: str = API_VERSION
     capabilities: tuple[str, ...] = ()
+    models: tuple[dict[str, object], ...] = ()
+    tools: tuple[dict[str, object], ...] = ()
 
 
 class Runtime:
@@ -60,6 +62,8 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._models: tuple[dict[str, object], ...] = ()
+        self._tools: tuple[dict[str, object], ...] = ()
         self.token = secrets.token_urlsafe(32)
         self.instance_id = uuid.uuid4().hex
         self.api_version = API_VERSION
@@ -68,6 +72,8 @@ class Runtime:
             "capabilities",
             "sessions.lease",
             "agents",
+            "models",
+            "tools",
         )
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -95,6 +101,7 @@ class Runtime:
             lease_backend=lease_backend,
             archive_engine=archive_engine,
             responder=self._responder,
+            discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():
             await agent.put_role(
@@ -126,12 +133,16 @@ class Runtime:
             assert self._leases is not None
             assert self._archive_engine is not None
             assert self._agent is not None
+            self._models = _models_payload(self._agent)
+            self._tools = _tools_payload(self._agent)
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
                 instance_id=self.instance_id,
                 capabilities=self.capabilities,
                 agent_runtime=self._agent,
+                models=self._models,
+                tools=self._tools,
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
@@ -172,6 +183,8 @@ class Runtime:
             instance_id=self.instance_id,
             api_version=self.api_version,
             capabilities=self.capabilities,
+            models=self._models,
+            tools=self._tools,
         )
         return self.info
 
@@ -259,6 +272,48 @@ class Runtime:
         self._leases = None
         self._archive_engine = None
         self._agent = None
+
+
+def _models_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
+    registry = agent.model_registry
+    if registry is None:
+        return ()
+    return tuple(
+        {
+            "key": manifest.key,
+            "provider_id": manifest.provider_id,
+            "model": manifest.model,
+            "capabilities": list(manifest.capabilities),
+            "context_window": manifest.context_window,
+            "max_output": manifest.max_output,
+            "tools": manifest.tools,
+            "vision": manifest.vision,
+            "usage": manifest.usage,
+            "tokenizer": manifest.tokenizer,
+            "version": manifest.version,
+            "description": manifest.description,
+        }
+        for manifest in registry.models
+    )
+
+
+def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
+    registry = agent.tool_registry
+    if registry is None:
+        return ()
+    return tuple(
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "input_schema": spec.input_schema,
+            "risk": spec.risk.value,
+            "requires_approval": spec.requires_approval,
+            "scopes": list(spec.scopes),
+            "timeout_s": spec.timeout_s,
+            "idempotent": spec.idempotent,
+        }
+        for spec in registry.tools
+    )
 
 
 __all__ = ["Runtime", "RuntimeInfo"]
