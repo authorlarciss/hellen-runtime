@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import secrets
 import threading
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, TypeVar
 
 from hellen_agent.alpha.public.roles import RoleSpec
 from hellen_agent.gamma.public.http_server import serve as serve_agent
@@ -16,6 +18,11 @@ from hellen_agora.gamma.public.http_server import serve as serve_agora
 from hellen_agora.psi.bootstrap import build_api
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
+
+from hellen_runtime.lease import SessionLease, SessionLeaseManager
+from hellen_runtime.worker import RuntimeWorker
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +44,27 @@ class Runtime:
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
         self._agent: AgentRuntime | None = None
+        self._worker: RuntimeWorker | None = None
+        self._leases: SessionLeaseManager | None = None
         self.info: RuntimeInfo | None = None
+
+    async def _bootstrap(
+        self,
+        ledger_root: Path,
+        model_root: Path,
+    ) -> tuple[AgentRuntime, SessionLeaseManager]:
+        agent = await build_runtime(ledger_root, model_root)
+        if not await agent.list_roles():
+            await agent.put_role(
+                RoleSpec(
+                    id="role-assistant",
+                    model="echo",
+                    persona="Hellen assistant",
+                )
+            )
+        if not await agent.list_sessions():
+            await agent.create_session("role-assistant", cwd=str(Path.home()))
+        return agent, SessionLeaseManager()
 
     async def start(self) -> RuntimeInfo:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -46,19 +73,21 @@ class Runtime:
         ledger_root.mkdir(parents=True, exist_ok=True)
         model_root.mkdir(parents=True, exist_ok=True)
 
-        self._agent = await build_runtime(ledger_root, model_root)
-        if not await self._agent.list_roles():
-            await self._agent.put_role(
-                RoleSpec(
-                    id="role-assistant",
-                    model="echo",
-                    persona="Hellen assistant",
-                )
+        self._worker = RuntimeWorker()
+        self._worker.start()
+        try:
+            self._agent, self._leases = await self._worker.run(
+                self._bootstrap(ledger_root, model_root)
             )
-        if not await self._agent.list_sessions():
-            await self._agent.create_session("role-assistant", cwd=str(Path.home()))
+        except Exception:
+            self._worker.stop()
+            self._worker = None
+            raise
 
-        agent_server = serve_agent(self._agent, host=self.host, port=0, token=self.token)
+        agent = self._agent
+        if agent is None:
+            raise RuntimeError("agent runtime was not initialized")
+        agent_server = serve_agent(agent, host=self.host, port=0, token=self.token)
         agent_port = int(agent_server.server_address[1])
         agora_api = build_api(ledger_root)
         agora_server = serve_agora(agora_api, host=self.host, port=0)
@@ -83,6 +112,73 @@ class Runtime:
         )
         return self.info
 
+    async def _call_on_loop(self, coro: Coroutine[Any, Any, T]) -> T:
+        worker = self._worker
+        if worker is None or self._leases is None:
+            coro.close()
+            raise RuntimeError("runtime is not running")
+        return await worker.run(coro)
+
+    async def acquire_session_lease(
+        self,
+        session_id: str,
+        owner_id: str,
+        *,
+        owner: str = "runtime",
+        ttl_seconds: float | None = None,
+    ) -> SessionLease:
+        async def call() -> SessionLease:
+            assert self._leases is not None
+            return await self._leases.acquire(
+                session_id,
+                owner_id,
+                owner=owner,
+                ttl_seconds=ttl_seconds,
+            )
+
+        return await self._call_on_loop(call())
+
+    async def heartbeat_session_lease(
+        self,
+        session_id: str,
+        lease_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> SessionLease:
+        async def call() -> SessionLease:
+            assert self._leases is not None
+            return await self._leases.heartbeat(
+                session_id,
+                lease_id,
+                ttl_seconds=ttl_seconds,
+            )
+
+        return await self._call_on_loop(call())
+
+    async def release_session_lease(
+        self,
+        session_id: str,
+        lease_id: str,
+        *,
+        require_active: bool = True,
+    ) -> bool:
+        async def call() -> bool:
+            assert self._leases is not None
+            return await self._leases.release(
+                session_id,
+                lease_id,
+                require_active=require_active,
+            )
+
+        return await self._call_on_loop(call())
+
+    async def session_lease(self, session_id: str) -> SessionLease | None:
+        async def call() -> SessionLease | None:
+            assert self._leases is not None
+            return await self._leases.status(session_id)
+
+        return await self._call_on_loop(call())
+
     def stop(self) -> None:
         for server in self._servers:
             server.shutdown()
@@ -91,6 +187,10 @@ class Runtime:
             thread.join(timeout=2)
         self._servers.clear()
         self._threads.clear()
+        if self._worker is not None:
+            self._worker.stop()
+            self._worker = None
+        self._leases = None
         self._agent = None
 
 
