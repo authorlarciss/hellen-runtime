@@ -14,12 +14,13 @@ dependencies = [
     "hellen-harness==0.1.0",
     "hellen-agora==0.1.0",
     "hellen-storage==0.1.0",
-    "hellen-ui==0.1.3",
+    "hellen-ui==0.2.0",
 ]
 
 [tool.uv.sources]
 hellen-harness = { path = "../hellen-harness", editable = true }
 hellen-storage = { path = "../hellen-storage", editable = true }
+hellen-ui = { path = "../hellen-ui", editable = true }
 
 [project.optional-dependencies]
 build = [
