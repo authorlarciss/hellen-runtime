@@ -19,10 +19,14 @@ from hellen_runtime.agents import (
     AgentApiError,
     AgentService,
 )
+from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
     SCOPE_AGENTS_WRITE,
+    SCOPE_APPROVAL,
+    SCOPE_APPROVAL_READ,
+    SCOPE_APPROVAL_WRITE,
     SCOPE_SESSIONS_READ,
     SCOPE_SESSIONS_WRITE,
     ClientToken,
@@ -56,6 +60,7 @@ class RuntimeApi:
         self._models = models
         self._tools = tools
         self._agents = AgentService(agent_runtime) if agent_runtime is not None else None
+        self._approvals = ApprovalService(agent_runtime) if agent_runtime is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -194,6 +199,9 @@ class RuntimeApi:
                 "scopes": sorted(auth.scopes),
             }
 
+        if path == "/api/v1/approvals" or path.startswith("/api/v1/approvals/"):
+            return await self._route_approvals(method, path, query, body, auth)
+
         if path == "/api/v1/agents" or path.startswith("/api/v1/agents/"):
             return await self._route_agents(method, path, query, body, auth)
 
@@ -223,6 +231,75 @@ class RuntimeApi:
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _route_approvals(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        service = self._approvals
+        if service is None:
+            return 503, {
+                "code": "approvals_unavailable",
+                "message": "agent runtime is not configured",
+            }
+        if method == "POST":
+            if not (
+                principal.has_scope(SCOPE_APPROVAL) or principal.has_scope(SCOPE_APPROVAL_WRITE)
+            ):
+                return self._forbidden_scope(principal, SCOPE_APPROVAL_WRITE)
+        elif not (
+            principal.has_scope(SCOPE_APPROVAL)
+            or principal.has_scope(SCOPE_APPROVAL_READ)
+            or principal.has_scope(SCOPE_APPROVAL_WRITE)
+        ):
+            return self._forbidden_scope(principal, SCOPE_APPROVAL_READ)
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[2] != "approvals":
+            return 404, {"code": "not_found"}
+        try:
+            if len(parts) == 3:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                status_values = query.get("status")
+                status = status_values[0] if status_values else None
+                return 200, {"approvals": await service.list(status=status)}
+            approval_id = parts[3]
+            if len(parts) == 4:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.get(approval_id)
+            action = parts[4]
+            if len(parts) != 5 or method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            if action == "approve":
+                return 200, await service.approve(approval_id)
+            if action == "deny":
+                payload = _json_body(body) if body else {}
+                reason = payload.get("reason", "")
+                if not isinstance(reason, str):
+                    raise ApprovalApiError("reason must be a string")
+                return 200, await service.deny(approval_id, reason=reason)
+            return 404, {"code": "not_found"}
+        except ApprovalApiError as error:
+            return error.http_status, error.to_problem()
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
+    def _forbidden_scope(
+        self,
+        principal: ClientToken,
+        required: str,
+    ) -> tuple[int, dict[str, object]]:
+        return 403, {
+            "code": "forbidden",
+            "message": f"scope {required!r} is required",
+            "scope": required,
+            "principal": principal.principal,
+        }
 
     async def _route_agents(
         self,

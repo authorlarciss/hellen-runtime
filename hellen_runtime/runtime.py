@@ -83,6 +83,7 @@ class Runtime:
             "capabilities",
             "sessions.lease",
             "agents",
+            "approvals",
             "models",
             "tools",
         )
