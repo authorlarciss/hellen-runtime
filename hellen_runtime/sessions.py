@@ -17,6 +17,7 @@ from hellen_harness.psi.contracts.alpha import (
     SessionId,
     StreamEvent,
     StreamKind,
+    Summary,
     ToolCall,
     ToolResult,
     ToolStep,
@@ -117,8 +118,64 @@ class SessionServiceApi:
         return {"session_id": session_id, "turns": [_turn_payload(turn) for turn in turns]}
 
     async def line(self, session_id: str) -> dict[str, object]:
-        turns = await self._runtime.line(SessionId(session_id))
-        return {"session_id": session_id, "turns": [_turn_payload(turn) for turn in turns]}
+        sid = SessionId(session_id)
+        turns = await self._runtime.line(sid)
+        tip = await self._runtime.line_tip(sid)
+        turn_payloads = [_turn_payload(turn) for turn in turns]
+        return {
+            "session_id": session_id,
+            "tip": str(tip) if tip is not None else None,
+            "turn_ids": [str(turn.id) for turn in turns],
+            "turns": turn_payloads,
+        }
+
+    async def set_line_tip(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
+        raw = payload.get("tip") if "tip" in payload else payload.get("turn_id")
+        if not isinstance(raw, str) or not raw.strip():
+            raise SessionApiError("tip must be a non-empty string")
+        sid = SessionId(session_id)
+        try:
+            await self._runtime.set_line_tip(sid, TurnId(raw))
+        except KeyError as error:
+            raise SessionApiError(
+                f"unknown turn: {raw}",
+                code="turn_not_found",
+                status=404,
+            ) from error
+        tip = await self._runtime.line_tip(sid)
+        tip_value = str(tip) if tip is not None else None
+        return {"session_id": session_id, "tip": tip_value, "line_tip": tip_value}
+
+    async def range_summaries(self, session_id: str) -> dict[str, object]:
+        sid = SessionId(session_id)
+        await self._runtime.sessions.session(sid)
+        summaries = await self._runtime.range_summaries(sid)
+        return {
+            "session_id": session_id,
+            "summaries": [_summary_payload(summary) for summary in summaries],
+        }
+
+    async def summarize_range(
+        self, session_id: str, payload: dict[str, object]
+    ) -> dict[str, object]:
+        raw_turns = payload.get("turns")
+        if raw_turns is None:
+            raw_turns = payload.get("turn_ids")
+        if (
+            not isinstance(raw_turns, list)
+            or not raw_turns
+            or not all(isinstance(item, str) and item.strip() for item in raw_turns)
+        ):
+            raise SessionApiError("turns must be a non-empty list of ids")
+        ratio = payload.get("ratio")
+        if isinstance(ratio, bool) or not isinstance(ratio, int | float):
+            raise SessionApiError("ratio must be a number")
+        summary = await self._runtime.summarize_range(
+            SessionId(session_id),
+            tuple(TurnId(turn) for turn in raw_turns),
+            float(ratio),
+        )
+        return {"summary": _summary_payload(summary)}
 
     async def steps(self, session_id: str, *, turn_id: str | None = None) -> dict[str, object]:
         steps = await self._runtime.steps(
@@ -295,6 +352,22 @@ def _step_payload(step: ToolStep) -> dict[str, object]:
         "tool_call": _tool_call_payload(step.tool_call),
         "tool_result": _tool_result_payload(step.tool_result),
         "model_text": step.model_text,
+    }
+
+
+def _summary_payload(summary: Summary) -> dict[str, object]:
+    return {
+        "id": str(summary.id),
+        "text": summary.text,
+        "turns": [str(turn) for turn in summary.turns],
+        "line_hash": summary.snapshot.line_hash,
+        "tip": (str(summary.snapshot.tip) if summary.snapshot.tip is not None else None),
+        "context_mode": summary.snapshot.context_mode.value,
+        "frame_id": summary.snapshot.frame_id,
+        "ratio": summary.ratio,
+        "orphaned": summary.orphaned,
+        "created_at": summary.created_at.isoformat(),
+        "source_session": str(summary.source_session),
     }
 
 

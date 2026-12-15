@@ -32,6 +32,7 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
+from hellen_runtime.roles import RoleServiceApi
 from hellen_runtime.sessions import SessionApiError, SessionServiceApi, stream_event_payload
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
@@ -92,6 +93,7 @@ class RuntimeApi:
         self._sessions = (
             SessionServiceApi(agent_runtime, self._events) if agent_runtime is not None else None
         )
+        self._roles = RoleServiceApi(agent_runtime) if agent_runtime is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -285,6 +287,9 @@ class RuntimeApi:
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
             }
+
+        if path == "/api/v1/roles" or path.startswith("/api/v1/roles/"):
+            return await self._route_roles(method, path, auth)
 
         if path == "/api/v1/approvals" or path.startswith("/api/v1/approvals/"):
             return await self._route_approvals(method, path, query, body, auth)
@@ -565,6 +570,23 @@ class RuntimeApi:
         while await reader.read(1):
             pass
 
+    async def _route_roles(
+        self,
+        method: str,
+        path: str,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        if path != "/api/v1/roles":
+            return 404, {"code": "not_found"}
+        if method != "GET":
+            return 405, {"code": "method_not_allowed"}
+        if self._roles is None:
+            return 503, {"code": "roles_unavailable", "message": "agent runtime is not configured"}
+        scope_error = self._require_scope(principal, SCOPE_SESSIONS_READ)
+        if scope_error is not None:
+            return scope_error
+        return 200, {"roles": await self._roles.list_roles()}
+
     async def _route_approvals(
         self,
         method: str,
@@ -756,12 +778,22 @@ class RuntimeApi:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
                 return await self._heartbeat(session_id, body)
-            if tail in (["history"], ["line"], ["read"]):
+            if tail in (["history"], ["read"]):
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
-                if tail == ["history"] or tail == ["read"]:
-                    return 200, await service.history(session_id)
-                return 200, await service.line(session_id)
+                return 200, await service.history(session_id)
+            if tail == ["line"]:
+                if method == "GET":
+                    return 200, await service.line(session_id)
+                if method == "POST":
+                    return 200, await service.set_line_tip(session_id, _json_body(body))
+                return 405, {"code": "method_not_allowed"}
+            if tail == ["range-summaries"]:
+                if method == "GET":
+                    return 200, await service.range_summaries(session_id)
+                if method == "POST":
+                    return 200, await service.summarize_range(session_id, _json_body(body))
+                return 405, {"code": "method_not_allowed"}
             if tail == ["steps"]:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
