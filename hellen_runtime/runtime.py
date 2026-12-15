@@ -14,7 +14,6 @@ from typing import Any, TypeVar
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
 from hellen_agora.delta.public.axis_storage import StorageAdapter
-from hellen_agora.gamma.public.archive_api import ArchiveApi
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
@@ -27,7 +26,6 @@ from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
-from hellen_runtime.archive_http import serve_archive
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
@@ -50,6 +48,7 @@ class RuntimeInfo:
     capabilities: tuple[str, ...] = ()
     models: tuple[dict[str, object], ...] = ()
     tools: tuple[dict[str, object], ...] = ()
+    archive_url: str = ""
 
 
 class Runtime:
@@ -100,6 +99,8 @@ class Runtime:
             "approvals",
             "models",
             "tools",
+            "archive",
+            "archive.entities",
         )
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -175,6 +176,7 @@ class Runtime:
                 models=self._models,
                 tools=self._tools,
                 token_registry=self._token_registry,
+                archive_engine=self._archive_engine,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
                 chat_stream_timeout_s=self._chat_stream_timeout_s,
@@ -189,27 +191,17 @@ class Runtime:
             raise
         api_url = f"http://{self.host}:{api_port}"
 
-        agent = self._agent
-        if agent is None:
-            raise RuntimeError("agent runtime was not initialized")
-        archive_api = ArchiveApi(self._archive_engine)
-        archive_server = serve_archive(archive_api, host=self.host, port=0)
-        archive_port = int(archive_server.server_address[1])
-
-        archive_url = f"http://{self.host}:{archive_port}"
         ui_app = build_app(
-            agora_url=archive_url,
+            agora_url=api_url,
             runtime_url=api_url,
             agent_token=self.token,
         )
         ui_server = serve_ui(ui_app, host=self.host, port=0)
         ui_port = int(ui_server.server_address[1])
-
-        for server in (archive_server, ui_server):
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self._servers.append(server)
-            self._threads.append(thread)
+        thread = threading.Thread(target=ui_server.serve_forever, daemon=True)
+        thread.start()
+        self._servers.append(ui_server)
+        self._threads.append(thread)
 
         self.info = RuntimeInfo(
             url=f"http://{self.host}:{ui_port}/",
@@ -221,6 +213,7 @@ class Runtime:
             capabilities=self.capabilities,
             models=self._models,
             tools=self._tools,
+            archive_url=api_url,
         )
         return self.info
 

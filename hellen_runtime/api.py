@@ -7,8 +7,10 @@ import contextlib
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import asdict
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
+from hellen_agora.beta.public.archive_engine import ArchiveEngine
+from hellen_agora.gamma.public.archive_api import ArchiveApi
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -41,6 +43,7 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL,
     SCOPE_APPROVAL_READ,
     SCOPE_APPROVAL_WRITE,
+    SCOPE_ARCHIVE_READ,
     SCOPE_EVENTS_READ,
     SCOPE_SESSIONS_READ,
     SCOPE_SESSIONS_WRITE,
@@ -65,6 +68,7 @@ class RuntimeApi:
         capabilities: tuple[str, ...],
         agent_runtime: AgentRuntime | None = None,
         agent_store: AgentStore | None = None,
+        archive_engine: ArchiveEngine | None = None,
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
         token_registry: RuntimeTokenRegistry | None = None,
@@ -98,6 +102,7 @@ class RuntimeApi:
             SessionServiceApi(agent_runtime, self._events) if agent_runtime is not None else None
         )
         self._roles = RoleServiceApi(agent_runtime) if agent_runtime is not None else None
+        self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -158,6 +163,9 @@ class RuntimeApi:
                     await self._write_json(writer, scope_error[0], scope_error[1])
                     return
                 await self._serve_events(reader, writer)
+                return
+            if path == "/api/v1/entities" or path.startswith("/api/v1/entities/"):
+                await self._serve_archive_request(writer, method, path, query, headers)
                 return
             stream_parts = [part for part in path.split("/") if part]
             if (
@@ -228,7 +236,21 @@ class RuntimeApi:
         writer: asyncio.StreamWriter,
         status: int,
         payload: dict[str, object],
+        *,
+        headers: dict[str, str] | None = None,
     ) -> None:
+        extra = "".join(f"{key}: {value}\r\n" for key, value in (headers or {}).items())
+        if status == 304:
+            head = (
+                "HTTP/1.1 304 Not Modified\r\n"
+                f"{API_HEADER}: {API_VERSION}\r\n"
+                f"{extra}"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("latin-1")
+            writer.write(head)
+            await writer.drain()
+            return
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         reason = {
             200: "OK",
@@ -246,6 +268,7 @@ class RuntimeApi:
             "Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"{API_HEADER}: {API_VERSION}\r\n"
+            f"{extra}"
             "Connection: close\r\n"
             "\r\n"
         ).encode("latin-1")
@@ -321,14 +344,68 @@ class RuntimeApi:
             return 401, {"code": "unauthorized", "message": "invalid token"}
         return client
 
-    def _check_version(self, headers: dict[str, str]) -> tuple[int, dict[str, object]] | None:
+    def _check_version(
+        self,
+        headers: dict[str, str],
+        *,
+        allow_archive: bool = False,
+    ) -> tuple[int, dict[str, object]] | None:
         value = headers.get(API_HEADER.lower())
+        if allow_archive and value is None:
+            value = headers.get("x-agora-api")
         if value != API_VERSION:
             return 400, {
                 "code": "unsupported_api_version",
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _serve_archive_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+    ) -> None:
+        auth = self._authenticate(headers)
+        if isinstance(auth, tuple):
+            await self._write_json(writer, auth[0], auth[1])
+            return
+        version_error = self._check_version(headers, allow_archive=True)
+        if version_error is not None:
+            await self._write_json(writer, version_error[0], version_error[1])
+            return
+        scope_error = self._require_scope(auth, SCOPE_ARCHIVE_READ)
+        if scope_error is not None:
+            await self._write_json(writer, scope_error[0], scope_error[1])
+            return
+        archive = self._archive
+        if archive is None:
+            await self._write_json(
+                writer,
+                503,
+                {"code": "archive_unavailable", "message": "archive engine is not configured"},
+            )
+            return
+        target = path
+        if query:
+            target += "?" + urlencode(query, doseq=True)
+        response = await archive.handle(method, target)
+        body: dict[str, object] = dict(response.body)
+        if response.status >= 400:
+            nested = body.get("error")
+            if isinstance(nested, dict):
+                body.setdefault("code", nested.get("code"))
+                body.setdefault("message", nested.get("message"))
+        extra_headers: dict[str, str] = {}
+        etag = response.headers.get("ETag")
+        if etag is not None:
+            extra_headers["ETag"] = etag
+            if method == "GET" and headers.get("if-none-match", "").strip() == etag:
+                await self._write_json(writer, 304, {}, headers=extra_headers)
+                return
+        await self._write_json(writer, response.status, body, headers=extra_headers)
 
     async def _serve_chat_stream(
         self,
