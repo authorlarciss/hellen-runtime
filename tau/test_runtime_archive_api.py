@@ -53,10 +53,9 @@ async def test_archive_entities_and_etag_via_runtime(tmp_path: Path) -> None:
     runtime = Runtime(tmp_path)
     info = await runtime.start()
     try:
-        assert info.archive_url == info.api_url
         assert len(runtime._servers) == 1  # only UI server; no separate archive server
         ready = ready_payload(info)
-        assert ready["archive_url"] == info.api_url
+        assert "archive_url" not in ready
         assert "archive" in info.capabilities
         assert "archive.entities" in info.capabilities
 

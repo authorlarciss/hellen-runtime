@@ -48,7 +48,6 @@ class RuntimeInfo:
     capabilities: tuple[str, ...] = ()
     models: tuple[dict[str, object], ...] = ()
     tools: tuple[dict[str, object], ...] = ()
-    archive_url: str = ""
 
 
 class Runtime:
@@ -212,7 +211,6 @@ class Runtime:
             capabilities=self.capabilities,
             models=self._models,
             tools=self._tools,
-            archive_url=api_url,
         )
         return self.info
 

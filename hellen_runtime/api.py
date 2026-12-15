@@ -347,12 +347,8 @@ class RuntimeApi:
     def _check_version(
         self,
         headers: dict[str, str],
-        *,
-        allow_archive: bool = False,
     ) -> tuple[int, dict[str, object]] | None:
         value = headers.get(API_HEADER.lower())
-        if allow_archive and value is None:
-            value = headers.get("x-agora-api")
         if value != API_VERSION:
             return 400, {
                 "code": "unsupported_api_version",
@@ -372,7 +368,7 @@ class RuntimeApi:
         if isinstance(auth, tuple):
             await self._write_json(writer, auth[0], auth[1])
             return
-        version_error = self._check_version(headers, allow_archive=True)
+        version_error = self._check_version(headers)
         if version_error is not None:
             await self._write_json(writer, version_error[0], version_error[1])
             return
