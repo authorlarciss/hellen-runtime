@@ -17,6 +17,8 @@ from hellen_harness.psi.contracts.alpha import (
     SessionId,
     StreamEvent,
     StreamKind,
+    ToolCall,
+    ToolResult,
     ToolStep,
     Turn,
     TurnId,
@@ -125,17 +127,34 @@ class SessionServiceApi:
         )
         return {"session_id": session_id, "steps": [_step_payload(step) for step in steps]}
 
-    async def stream(self, session_id: str, text: str) -> AsyncGenerator[StreamEvent]:
-        """Потоковый чат через AgentRuntime.stream.
-
-        Harness send_stream пока не принимает approval_id и не проходит через
-        ToolLoop; runtime endpoint явно сообщает об этом для approval_id.
-        """
+    async def stream(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        approval_id: str | None = None,
+    ) -> AsyncGenerator[StreamEvent]:
+        """Потоковый чат через AgentRuntime.stream с tool_loop и approval_id."""
         final_turn: Turn | None = None
         try:
-            async for event in self._runtime.stream(SessionId(session_id), text, actor=Actor.USER):
+            async for event in self._runtime.stream(
+                SessionId(session_id),
+                text,
+                actor=Actor.USER,
+                approval_id=approval_id,
+                tool_loop=self._runtime.tool_loop,
+            ):
                 if event.kind is StreamKind.DONE and event.turn is not None:
                     final_turn = event.turn
+                if (
+                    event.kind is StreamKind.ERROR
+                    and event.approval_id is not None
+                    and event.stop_reason == "approval_required"
+                ):
+                    await self._emit(
+                        "approval.created",
+                        {"approval_id": event.approval_id, "session_id": session_id},
+                    )
                 yield event
         except ApprovalRequiredError as error:
             await self._emit(
@@ -252,23 +271,29 @@ def _turn_payload(turn: Turn) -> dict[str, object]:
     }
 
 
+def _tool_call_payload(call: ToolCall) -> dict[str, object]:
+    return {
+        "id": call.id,
+        "name": call.name,
+        "arguments": _safe_json(call.arguments),
+    }
+
+
+def _tool_result_payload(result: ToolResult) -> dict[str, object]:
+    return {
+        "call_id": result.call_id,
+        "name": result.name,
+        "ok": result.ok,
+        "output": _safe_json(result.output),
+        "error": result.error,
+    }
+
+
 def _step_payload(step: ToolStep) -> dict[str, object]:
-    call = step.tool_call
-    result = step.tool_result
     return {
         "iteration": step.iteration,
-        "tool_call": {
-            "id": call.id,
-            "name": call.name,
-            "arguments": _safe_json(call.arguments),
-        },
-        "tool_result": {
-            "call_id": result.call_id,
-            "name": result.name,
-            "ok": result.ok,
-            "output": _safe_json(result.output),
-            "error": result.error,
-        },
+        "tool_call": _tool_call_payload(step.tool_call),
+        "tool_result": _tool_result_payload(step.tool_result),
         "model_text": step.model_text,
     }
 
@@ -309,14 +334,48 @@ def stream_event_payload(session_id: str, event: StreamEvent) -> dict[str, objec
             "session_id": session_id,
             "text": event.text or "",
         }
-    if event.kind is StreamKind.DONE and event.turn is not None:
+    if event.kind is StreamKind.TOOL_CALL and event.tool_call is not None:
         return {
+            "type": "message.tool_call",
+            "kind": "tool_call",
+            "session_id": session_id,
+            "tool_call": _tool_call_payload(event.tool_call),
+        }
+    if event.kind is StreamKind.TOOL_RESULT and event.tool_result is not None:
+        return {
+            "type": "message.tool_result",
+            "kind": "tool_result",
+            "session_id": session_id,
+            "tool_call": (
+                _tool_call_payload(event.tool_call) if event.tool_call is not None else None
+            ),
+            "tool_result": _tool_result_payload(event.tool_result),
+        }
+    if event.kind is StreamKind.ERROR:
+        payload: dict[str, object] = {
+            "type": "message.error",
+            "kind": "error",
+            "session_id": session_id,
+            "code": event.stop_reason or "error",
+            "message": event.error or "stream error",
+            "error": event.error or "stream error",
+        }
+        if event.approval_id is not None:
+            payload["approval_id"] = event.approval_id
+        if event.stop_reason is not None:
+            payload["stop_reason"] = event.stop_reason
+        return payload
+    if event.kind is StreamKind.DONE and event.turn is not None:
+        done_payload: dict[str, object] = {
             "type": "message.done",
             "session_id": session_id,
             "turn": _turn_payload(event.turn),
             "frame_id": event.frame_id,
             "usage": asdict(event.usage) if event.usage is not None else None,
         }
+        if event.stop_reason is not None:
+            done_payload["stop_reason"] = event.stop_reason
+        return done_payload
     return {
         "type": "message.error",
         "session_id": session_id,

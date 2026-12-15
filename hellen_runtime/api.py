@@ -339,8 +339,6 @@ class RuntimeApi:
                 "Cache-Control: no-cache\r\n"
                 "Connection: keep-alive\r\n"
                 "X-Accel-Buffering: no\r\n"
-                "X-Hellen-Stream-Approval: unsupported-todo\r\n"
-                "X-Hellen-Stream-Tool-Loop: unsupported-todo\r\n"
                 f"{API_HEADER}: {API_VERSION}\r\n"
                 "\r\n"
             ).encode("latin-1")
@@ -356,21 +354,14 @@ class RuntimeApi:
                 await self._write_chat_error(writer, session_id, "bad_request", "text is required")
                 return
             approval_id = payload.get("approval_id")
-            if approval_id is not None:
-                if not isinstance(approval_id, str) or not approval_id.strip():
-                    await self._write_chat_error(
-                        writer,
-                        session_id,
-                        "bad_request",
-                        "approval_id must be a non-empty string or null",
-                    )
-                    return
+            if approval_id is not None and (
+                not isinstance(approval_id, str) or not approval_id.strip()
+            ):
                 await self._write_chat_error(
                     writer,
                     session_id,
-                    "stream_approval_unsupported",
-                    "approval_id is not supported by streaming chat yet (TODO)",
-                    {"approval_id": approval_id},
+                    "bad_request",
+                    "approval_id must be a non-empty string or null",
                 )
                 return
             service = self._sessions
@@ -382,7 +373,7 @@ class RuntimeApi:
                     "agent runtime is not configured",
                 )
                 return
-            iterator = service.stream(session_id, text)
+            iterator = service.stream(session_id, text, approval_id=approval_id)
             seq = 0
             while True:
                 next_task = asyncio.create_task(iterator.__anext__())

@@ -19,6 +19,7 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.gamma.public.http_server import serve as serve_agent
 from hellen_harness.psi.bootstrap import build_runtime
+from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.delta import StorageResolver
@@ -60,6 +61,7 @@ class Runtime:
         host: str = "127.0.0.1",
         *,
         responder: IResponder | None = None,
+        model_provider: IModelProvider | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -68,6 +70,7 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._model_provider = model_provider
         self._sse_heartbeat_s = sse_heartbeat_s
         self._chat_stream_timeout_s = chat_stream_timeout_s
         self._models: tuple[dict[str, object], ...] = ()
@@ -121,6 +124,7 @@ class Runtime:
             lease_backend=lease_backend,
             archive_engine=archive_engine,
             responder=self._responder,
+            model_provider=self._model_provider,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():

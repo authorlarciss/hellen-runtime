@@ -12,8 +12,11 @@ from urllib.request import Request, urlopen
 
 from hellen_harness.psi.contracts.alpha import (
     ChatRequest,
+    ModelManifest,
     ResponderReply,
+    RoleSpec,
     StreamChunk,
+    ToolCall,
 )
 
 from hellen_runtime.runtime import Runtime
@@ -22,6 +25,38 @@ from hellen_runtime.tokens import (
     SCOPE_SESSIONS_WRITE,
     ClientToken,
 )
+
+
+class ScriptedStreamingProvider:
+    manifest = ModelManifest(
+        provider_id="scripted",
+        model="scripted-1",
+        capabilities=("chat", "stream", "tools"),
+        context_window=8192,
+        max_output=1024,
+        tools=True,
+    )
+
+    def __init__(self, turns: list[list[StreamChunk]]) -> None:
+        self._turns = list(turns)
+
+    async def stream(self, request: ChatRequest) -> AsyncIterator[StreamChunk]:
+        if not self._turns:
+            raise AssertionError("scripted provider ran out of turns")
+        for chunk in self._turns.pop(0):
+            yield chunk
+
+    async def complete(self, request: ChatRequest) -> ResponderReply:
+        return ResponderReply(text="sync fallback")
+
+    def count_tokens(self, text: str) -> int | None:
+        return None
+
+
+class FailingStreamingProvider(ScriptedStreamingProvider):
+    async def stream(self, request: ChatRequest) -> AsyncIterator[StreamChunk]:
+        raise RuntimeError("stream failed")
+        yield StreamChunk(text="unreachable")  # pragma: no cover
 
 
 class BlockingStreamResponder:
@@ -231,8 +266,192 @@ async def test_stream_auth_and_scope(tmp_path: Path) -> None:
         runtime.stop()
 
 
-async def test_stream_approval_todo_and_errors(tmp_path: Path) -> None:
-    runtime = Runtime(tmp_path)
+async def _collect_until_terminal(
+    reader: asyncio.StreamReader,
+) -> list[tuple[str, dict[str, object]]]:
+    events: list[tuple[str, dict[str, object]]] = []
+    while True:
+        event_type, payload = _parse_frame(await _read_frame(reader))
+        events.append((event_type, payload))
+        if event_type in {"message.done", "message.error"}:
+            return events
+
+
+async def test_stream_tool_loop_with_echo_tool(tmp_path: Path) -> None:
+    provider = ScriptedStreamingProvider(
+        [
+            [
+                StreamChunk(text="pre "),
+                StreamChunk(tool_calls=(ToolCall(id="c1", name="echo", arguments={"text": "hi"}),)),
+            ],
+            [StreamChunk(text="final "), StreamChunk(text="answer")],
+        ]
+    )
+    runtime = Runtime(tmp_path, model_provider=provider)
+    info = await runtime.start()
+    try:
+        status, created = await asyncio.to_thread(
+            _blocking_request,
+            info.api_url + "/api/v1/sessions",
+            method="POST",
+            token=info.token,
+            payload={"role": "role-assistant", "cwd": str(tmp_path)},
+        )
+        assert status == 201
+        session_id = str(created["id"])
+        reader, writer, head = await _open_stream(
+            info.api_url,
+            session_id,
+            info.token,
+            {"text": "hello"},
+        )
+        try:
+            assert b"200 OK" in head
+            events = await _collect_until_terminal(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        types = [event_type for event_type, _ in events]
+        assert types[0] == "message.start"
+        assert "message.tool_call" in types
+        assert "message.tool_result" in types
+        assert types[-1] == "message.done"
+        tool_call_payload = next(
+            payload for event_type, payload in events if event_type == "message.tool_call"
+        )
+        tool_call = tool_call_payload["tool_call"]
+        assert isinstance(tool_call, dict)
+        assert tool_call["name"] == "echo"
+        tool_result_payload = next(
+            payload for event_type, payload in events if event_type == "message.tool_result"
+        )
+        tool_result = tool_result_payload["tool_result"]
+        assert isinstance(tool_result, dict)
+        assert tool_result["ok"] is True
+        assert tool_result["output"] == "echo: hi"
+        done = events[-1][1]
+        done_turn = done["turn"]
+        assert isinstance(done_turn, dict)
+        assert done_turn["text"] == "final answer"
+
+        status, steps = await asyncio.to_thread(
+            _blocking_request,
+            info.api_url + f"/api/v1/sessions/{session_id}/steps",
+            token=info.token,
+        )
+        assert status == 200
+        step_items = steps["steps"]
+        assert isinstance(step_items, list)
+        assert len(step_items) == 1
+        assert step_items[0]["tool_call"]["name"] == "echo"
+    finally:
+        runtime.stop()
+
+
+async def test_stream_approval_flow(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    root.mkdir()
+    call = ToolCall(
+        id="c1",
+        name="workspace.write",
+        arguments={"path": "stream.txt", "content": "stream"},
+    )
+    provider = ScriptedStreamingProvider(
+        [
+            [StreamChunk(tool_calls=(call,))],
+            [
+                StreamChunk(
+                    tool_calls=(
+                        ToolCall(
+                            id="c2",
+                            name="workspace.write",
+                            arguments=call.arguments,
+                        ),
+                    )
+                )
+            ],
+            [StreamChunk(text="written")],
+        ]
+    )
+    runtime = Runtime(tmp_path, model_provider=provider)
+    info = await runtime.start()
+    try:
+        assert runtime._agent is not None
+        await runtime._agent.put_role(
+            RoleSpec(id="role-dev", model="echo", tools=("workspace.write",))
+        )
+        status, created = await asyncio.to_thread(
+            _blocking_request,
+            info.api_url + "/api/v1/sessions",
+            method="POST",
+            token=info.token,
+            payload={"role": "role-dev", "cwd": str(root), "project": "p"},
+        )
+        assert status == 201
+        session_id = str(created["id"])
+
+        reader, writer, head = await _open_stream(
+            info.api_url,
+            session_id,
+            info.token,
+            {"text": "write"},
+        )
+        try:
+            assert b"200 OK" in head
+            first_events = await _collect_until_terminal(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        error = first_events[-1][1]
+        assert first_events[-1][0] == "message.error"
+        assert error["code"] == "approval_required"
+        assert error["stop_reason"] == "approval_required"
+        approval_id = error["approval_id"]
+        assert isinstance(approval_id, str)
+        assert not (root / "stream.txt").exists()
+
+        status, approved = await asyncio.to_thread(
+            _blocking_request,
+            info.api_url + f"/api/v1/approvals/{approval_id}/approve",
+            method="POST",
+            token=info.token,
+        )
+        assert status == 200
+        assert approved["status"] == "approved"
+
+        reader, writer, head = await _open_stream(
+            info.api_url,
+            session_id,
+            info.token,
+            {"text": "write", "approval_id": approval_id},
+        )
+        try:
+            assert b"200 OK" in head
+            retried = await _collect_until_terminal(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        retried_types = [event_type for event_type, _ in retried]
+        assert "message.tool_call" in retried_types
+        assert "message.tool_result" in retried_types
+        assert retried[-1][0] == "message.done"
+        assert (root / "stream.txt").read_text(encoding="utf-8") == "stream"
+
+        status, consumed = await asyncio.to_thread(
+            _blocking_request,
+            info.api_url + f"/api/v1/approvals/{approval_id}",
+            token=info.token,
+        )
+        assert status == 200
+        assert consumed["status"] == "consumed"
+    finally:
+        runtime.stop()
+
+
+async def test_stream_tool_loop_error_and_request_errors(tmp_path: Path) -> None:
+    provider = FailingStreamingProvider([])
+    runtime = Runtime(tmp_path, model_provider=provider)
     info = await runtime.start()
     try:
         status, created = await asyncio.to_thread(
@@ -249,17 +468,20 @@ async def test_stream_approval_todo_and_errors(tmp_path: Path) -> None:
             info.api_url,
             session_id,
             info.token,
-            {"text": "hi", "approval_id": "approval-1"},
+            {"text": "fail"},
         )
         try:
             assert b"200 OK" in head
-            event_type, payload = _parse_frame(await _read_frame(reader))
-            assert event_type == "message.error"
-            assert payload["code"] == "stream_approval_unsupported"
-            assert "TODO" in str(payload["message"])
+            events = await _collect_until_terminal(reader)
         finally:
             writer.close()
             await writer.wait_closed()
+        assert events[0][0] == "message.start"
+        error = events[-1][1]
+        assert events[-1][0] == "message.error"
+        assert error["code"] == "error"
+        assert error["stop_reason"] == "error"
+        assert "stream failed" in str(error["message"])
 
         reader, writer, head = await _open_stream(
             info.api_url,
