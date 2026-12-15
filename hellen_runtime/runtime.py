@@ -11,12 +11,12 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar
 
-from hellen_agent.alpha.public.roles import RoleSpec
-from hellen_agent.gamma.public.http_server import serve as serve_agent
-from hellen_agent.psi.bootstrap import build_runtime
-from hellen_agent.psi.core import AgentRuntime
 from hellen_agora.gamma.public.http_server import serve as serve_agora
 from hellen_agora.psi.bootstrap import build_api
+from hellen_harness.alpha.public.roles import RoleSpec
+from hellen_harness.gamma.public.http_server import serve as serve_agent
+from hellen_harness.psi.bootstrap import build_runtime
+from hellen_harness.psi.core import AgentRuntime
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 

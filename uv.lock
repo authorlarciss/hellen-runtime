@@ -89,20 +89,6 @@ wheels = [
 ]
 
 [[package]]
-name = "hellen-agent"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "hellen-alphabet" },
-    { name = "hellen-axis" },
-    { name = "hellen-ledger" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/25/e1/5b0b95625b483f248f588dc1bc9e65ae92f3851be6cb5a962110ee89d6af/hellen_agent-0.1.0.tar.gz", hash = "sha256:8c3405137f3bbcf43bfe25bbd35432cfa74e8b2bfac94ce682c139b015208e87", size = 52395, upload-time = "2026-12-08T12:30:58.76Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/e8/fb95e777dd686b61e832b32f71786282561e47e8f146f856e3008d5d52a1/hellen_agent-0.1.0-py3-none-any.whl", hash = "sha256:df52762974ebb8bcc50158d5b190f96e9d115e5040d6f4f82e4733c1b251d8dc", size = 76541, upload-time = "2026-12-08T12:30:57.609Z" },
-]
-
-[[package]]
 name = "hellen-agora"
 version = "0.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -119,24 +105,37 @@ wheels = [
 
 [[package]]
 name = "hellen-alphabet"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f4/3c/cf795af578dc2c8411a8bfe2999f1614555b2858a3de608ee4e09034fa2f/hellen_alphabet-0.1.0.tar.gz", hash = "sha256:57276770b97f9b337d5be9e2b1f3be24449e55233825566c0afa38a5b0df4b35", size = 16200, upload-time = "2026-12-08T12:12:06.413Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/e9/1a4d13fa8b3f729982c40bf9a0dcbab5d779b22599d5bfd426abdcde02d6/hellen_alphabet-0.1.0-py3-none-any.whl", hash = "sha256:65f613388b1d5cb0eda6b394a130bfdaff1b31116f9020999008a426f7f57ddf", size = 27637, upload-time = "2026-12-08T12:12:05.466Z" },
+source = { editable = "../hellen-alphabet" }
+
+[package.metadata]
+requires-dist = [
+    { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]
+provides-extras = ["dev"]
 
 [[package]]
 name = "hellen-axis"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../hellen-axis" }
 dependencies = [
     { name = "hellen-alphabet" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fe/ac/e8ec01c3dcfe9202d85ed0cb37ed98fa4b2c6a473c5eeaaa9256515b35c2/hellen_axis-0.1.0.tar.gz", hash = "sha256:dc0b18dcdf29f4f227d63f094980f45922937b83befac14d46fa16c423835f92", size = 56405, upload-time = "2026-12-08T12:24:21.302Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/e4/aa286671745225d3c8631f2c87171071eb3e691a718b0360c888a9b1fee4/hellen_axis-0.1.0-py3-none-any.whl", hash = "sha256:8c463982b51cef635970e850e648a9c4789e8e42fea94f47f8f35bfbd281ea48", size = 79726, upload-time = "2026-12-08T12:24:20.193Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "hellen-alphabet", editable = "../hellen-alphabet" },
+    { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]
+provides-extras = ["dev"]
 
 [[package]]
 name = "hellen-bridge"
@@ -153,24 +152,54 @@ wheels = [
 ]
 
 [[package]]
+name = "hellen-harness"
+source = { editable = "../hellen-harness" }
+dependencies = [
+    { name = "hellen-alphabet" },
+    { name = "hellen-axis" },
+    { name = "hellen-ledger" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hellen-alphabet", editable = "../hellen-alphabet" },
+    { name = "hellen-axis", editable = "../hellen-axis" },
+    { name = "hellen-ledger", editable = "../hellen-ledger" },
+    { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+]
+provides-extras = ["dev"]
+
+[[package]]
 name = "hellen-ledger"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../hellen-ledger" }
 dependencies = [
     { name = "hellen-alphabet" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e8/d4/eb5f46873f226a060180d17b30bb6f0774461dc1c6dc1090e234f88048db/hellen_ledger-0.1.0.tar.gz", hash = "sha256:f91434e5286a07459b5ad1199c985f59cb81a48a2e71acd7df6a297084db0f1c", size = 37263, upload-time = "2026-12-08T12:25:07.542Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/7e/7416d40b32777d3a695792f8d8dd549ec56205586f913443c9600b9ffcf1/hellen_ledger-0.1.0-py3-none-any.whl", hash = "sha256:c3d12c96c0d18c2c34d3c6588ec1b1e97202a48e1c13f096e9b3ca92de54ccad", size = 60018, upload-time = "2026-12-08T12:25:06.448Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "hellen-alphabet", editable = "../hellen-alphabet" },
+    { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]
+provides-extras = ["dev"]
 
 [[package]]
 name = "hellen-runtime"
 version = "0.1.1"
 source = { editable = "." }
 dependencies = [
-    { name = "hellen-agent" },
     { name = "hellen-agora" },
+    { name = "hellen-harness" },
     { name = "hellen-ui" },
 ]
 
@@ -187,8 +216,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "hellen-agent", specifier = "==0.1.0" },
     { name = "hellen-agora", specifier = "==0.1.0" },
+    { name = "hellen-harness", editable = "../hellen-harness" },
     { name = "hellen-ui", specifier = "==0.1.3" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "pyinstaller", marker = "extra == 'build'", specifier = ">=6.10" },
