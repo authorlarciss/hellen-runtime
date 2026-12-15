@@ -19,7 +19,8 @@ async def test_runtime_discovers_echo_model_and_tool(tmp_path: Path) -> None:
         assert runtime._agent.tool_registry is not None
         assert runtime._agent.tool_loop is not None
         assert [item["key"] for item in info.models] == ["echo/echo-1"]
-        assert [item["name"] for item in info.tools] == ["echo"]
+        tool_names = {item["name"] for item in info.tools}
+        assert {"echo", "archive", "workspace.read", "workspace.write"} <= tool_names
         assert "models" in info.capabilities
         assert "tools" in info.capabilities
 
@@ -29,7 +30,7 @@ async def test_runtime_discovers_echo_model_and_tool(tmp_path: Path) -> None:
         assert isinstance(ready_models, list)
         assert isinstance(ready_tools, list)
         assert ready_models[0]["key"] == "echo/echo-1"
-        assert ready_tools[0]["name"] == "echo"
+        assert "echo" in {item["name"] for item in ready_tools}
 
         headers = {
             "Authorization": f"Bearer {info.token}",
@@ -42,7 +43,7 @@ async def test_runtime_discovers_echo_model_and_tool(tmp_path: Path) -> None:
         with urlopen(request, timeout=5) as response:
             capabilities = json.load(response)
         assert capabilities["models"][0]["key"] == "echo/echo-1"
-        assert capabilities["tools"][0]["name"] == "echo"
+        assert "echo" in {item["name"] for item in capabilities["tools"]}
 
         sessions = await runtime._agent.list_sessions()
         assert sessions
