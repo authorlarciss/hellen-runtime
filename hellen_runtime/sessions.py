@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator
 from dataclasses import asdict
 from typing import Any
 
@@ -14,6 +15,8 @@ from hellen_harness.psi.contracts.alpha import (
     ContextMode,
     Session,
     SessionId,
+    StreamEvent,
+    StreamKind,
     ToolStep,
     Turn,
     TurnId,
@@ -121,6 +124,34 @@ class SessionServiceApi:
             turn_id=TurnId(turn_id) if turn_id is not None else None,
         )
         return {"session_id": session_id, "steps": [_step_payload(step) for step in steps]}
+
+    async def stream(self, session_id: str, text: str) -> AsyncGenerator[StreamEvent]:
+        """Потоковый чат через AgentRuntime.stream.
+
+        Harness send_stream пока не принимает approval_id и не проходит через
+        ToolLoop; runtime endpoint явно сообщает об этом для approval_id.
+        """
+        final_turn: Turn | None = None
+        try:
+            async for event in self._runtime.stream(SessionId(session_id), text, actor=Actor.USER):
+                if event.kind is StreamKind.DONE and event.turn is not None:
+                    final_turn = event.turn
+                yield event
+        except ApprovalRequiredError as error:
+            await self._emit(
+                "approval.created",
+                {"approval_id": error.approval_id, "session_id": session_id},
+            )
+            raise
+        if final_turn is not None:
+            await self._emit(
+                "session.message_sent",
+                {
+                    "session_id": session_id,
+                    "agent_turn_id": str(final_turn.id),
+                    "text": final_turn.text,
+                },
+            )
 
     async def send(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
         text = payload.get("text")
@@ -264,6 +295,36 @@ def _chat_result_payload(result: ChatResult) -> dict[str, object]:
     }
 
 
+def stream_event_payload(session_id: str, event: StreamEvent) -> dict[str, object]:
+    """JSON payload для SSE-событий streaming chat."""
+    if event.kind is StreamKind.USER and event.turn is not None:
+        return {
+            "type": "message.start",
+            "session_id": session_id,
+            "turn": _turn_payload(event.turn),
+        }
+    if event.kind is StreamKind.DELTA:
+        return {
+            "type": "message.delta",
+            "session_id": session_id,
+            "text": event.text or "",
+        }
+    if event.kind is StreamKind.DONE and event.turn is not None:
+        return {
+            "type": "message.done",
+            "session_id": session_id,
+            "turn": _turn_payload(event.turn),
+            "frame_id": event.frame_id,
+            "usage": asdict(event.usage) if event.usage is not None else None,
+        }
+    return {
+        "type": "message.error",
+        "session_id": session_id,
+        "code": "stream_protocol_error",
+        "message": f"unexpected stream event: {event.kind.value}",
+    }
+
+
 def _safe_json(value: Any) -> Any:
     try:
         json.dumps(value)
@@ -272,4 +333,4 @@ def _safe_json(value: Any) -> Any:
     return value
 
 
-__all__ = ["SessionApiError", "SessionServiceApi"]
+__all__ = ["SessionApiError", "SessionServiceApi", "stream_event_payload"]

@@ -5,18 +5,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import AsyncGenerator
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
 from hellen_harness.psi.contracts.alpha import (
+    AgentError,
     ApprovalRequiredError,
     BudgetExceededError,
     LeaseMismatchError,
     PolicyDeniedError,
+    ResponderError,
     RoleNotFoundError,
     SessionBusyError,
     SessionExistsError,
     SessionNotFoundError,
+    StreamEvent,
     UnknownSessionError,
 )
 from hellen_harness.psi.core import AgentRuntime
@@ -28,7 +32,7 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
-from hellen_runtime.sessions import SessionApiError, SessionServiceApi
+from hellen_runtime.sessions import SessionApiError, SessionServiceApi, stream_event_payload
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
     SCOPE_AGENTS_WRITE,
@@ -63,6 +67,7 @@ class RuntimeApi:
         token_registry: RuntimeTokenRegistry | None = None,
         events: RuntimeEventBus | None = None,
         sse_heartbeat_s: float = 15.0,
+        chat_stream_timeout_s: float = 60.0,
     ) -> None:
         self._leases = leases
         self._tokens = token_registry or RuntimeTokenRegistry(token)
@@ -72,7 +77,12 @@ class RuntimeApi:
         self._tools = tools
         self._events = events or RuntimeEventBus()
         self._sse_heartbeat_s = sse_heartbeat_s
+        if chat_stream_timeout_s <= 0:
+            raise ValueError("chat_stream_timeout_s must be positive")
+        self._chat_stream_timeout_s = chat_stream_timeout_s
         self._sse_tasks: set[asyncio.Task[None]] = set()
+        self._connections: set[asyncio.StreamWriter] = set()
+        self._connection_tasks: set[asyncio.Task[None]] = set()
         self._agents = (
             AgentService(agent_runtime, self._events) if agent_runtime is not None else None
         )
@@ -91,16 +101,23 @@ class RuntimeApi:
         return self.port
 
     async def stop(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-            self.port = None
-        tasks = tuple(self._sse_tasks)
+        server = self._server
+        self._server = None
+        self.port = None
+        if server is not None:
+            server.close()
+        for writer in tuple(self._connections):
+            writer.close()
+        tasks = set(self._sse_tasks) | set(self._connection_tasks)
+        current = asyncio.current_task()
+        tasks.discard(current)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if server is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(server.wait_closed(), timeout=1.0)
         await self._events.close()
 
     # --- HTTP plumbing -------------------------------------------------
@@ -109,6 +126,10 @@ class RuntimeApi:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        self._connections.add(writer)
+        task = asyncio.current_task()
+        if task is not None:
+            self._connection_tasks.add(task)
         try:
             request = await self._read_request(reader)
             if request is None:
@@ -130,6 +151,27 @@ class RuntimeApi:
                     return
                 await self._serve_events(reader, writer)
                 return
+            stream_parts = [part for part in path.split("/") if part]
+            if (
+                method == "POST"
+                and len(stream_parts) == 6
+                and stream_parts[:3] == ["api", "v1", "sessions"]
+                and stream_parts[4:] == ["messages", "stream"]
+            ):
+                auth = self._authenticate(headers)
+                if isinstance(auth, tuple):
+                    await self._write_json(writer, auth[0], auth[1])
+                    return
+                version_error = self._check_version(headers)
+                if version_error is not None:
+                    await self._write_json(writer, version_error[0], version_error[1])
+                    return
+                scope_error = self._require_scope(auth, SCOPE_SESSIONS_WRITE)
+                if scope_error is not None:
+                    await self._write_json(writer, scope_error[0], scope_error[1])
+                    return
+                await self._serve_chat_stream(reader, writer, stream_parts[3], body)
+                return
             status, payload = await self._route(method, path, query, headers, body)
         except Exception:
             status, payload = 500, {"code": "internal_error"}
@@ -138,6 +180,9 @@ class RuntimeApi:
         except (ConnectionError, BrokenPipeError):
             pass
         finally:
+            self._connections.discard(writer)
+            if task is not None:
+                self._connection_tasks.discard(task)
             writer.close()
             with contextlib.suppress(ConnectionError, BrokenPipeError):
                 await writer.wait_closed()
@@ -273,6 +318,189 @@ class RuntimeApi:
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _serve_chat_stream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        session_id: str,
+        body: bytes,
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._sse_tasks.add(task)
+        disconnect = asyncio.create_task(self._wait_disconnect(reader))
+        iterator: AsyncGenerator[StreamEvent] | None = None
+        next_task: asyncio.Task[StreamEvent] | None = None
+        try:
+            header = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: keep-alive\r\n"
+                "X-Accel-Buffering: no\r\n"
+                "X-Hellen-Stream-Approval: unsupported-todo\r\n"
+                "X-Hellen-Stream-Tool-Loop: unsupported-todo\r\n"
+                f"{API_HEADER}: {API_VERSION}\r\n"
+                "\r\n"
+            ).encode("latin-1")
+            writer.write(header)
+            await writer.drain()
+            try:
+                payload = _json_body(body)
+            except (TypeError, ValueError) as error:
+                await self._write_chat_error(writer, session_id, "bad_request", str(error))
+                return
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                await self._write_chat_error(writer, session_id, "bad_request", "text is required")
+                return
+            approval_id = payload.get("approval_id")
+            if approval_id is not None:
+                if not isinstance(approval_id, str) or not approval_id.strip():
+                    await self._write_chat_error(
+                        writer,
+                        session_id,
+                        "bad_request",
+                        "approval_id must be a non-empty string or null",
+                    )
+                    return
+                await self._write_chat_error(
+                    writer,
+                    session_id,
+                    "stream_approval_unsupported",
+                    "approval_id is not supported by streaming chat yet (TODO)",
+                    {"approval_id": approval_id},
+                )
+                return
+            service = self._sessions
+            if service is None:
+                await self._write_chat_error(
+                    writer,
+                    session_id,
+                    "sessions_unavailable",
+                    "agent runtime is not configured",
+                )
+                return
+            iterator = service.stream(session_id, text)
+            seq = 0
+            while True:
+                next_task = asyncio.create_task(iterator.__anext__())
+                done, _ = await asyncio.wait(
+                    {next_task, disconnect},
+                    timeout=self._chat_stream_timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect in done:
+                    next_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await next_task
+                    break
+                if next_task not in done:
+                    next_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await next_task
+                    await self._write_chat_error(
+                        writer,
+                        session_id,
+                        "stream_timeout",
+                        "chat stream timed out",
+                    )
+                    break
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    code, message, extra = self._stream_problem(error)
+                    await self._write_chat_error(writer, session_id, code, message, extra)
+                    break
+                seq += 1
+                event_payload = stream_event_payload(session_id, event)
+                await self._write_stream_frame(
+                    writer,
+                    f"msg-{seq}",
+                    str(event_payload["type"]),
+                    event_payload,
+                )
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            disconnect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnect
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await next_task
+            if iterator is not None:
+                with contextlib.suppress(Exception):
+                    await iterator.aclose()
+            if task is not None:
+                self._sse_tasks.discard(task)
+
+    async def _write_stream_frame(
+        self,
+        writer: asyncio.StreamWriter,
+        event_id: str,
+        event_type: str,
+        payload: dict[str, object],
+    ) -> None:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        frame = f"id: {event_id}\nevent: {event_type}\ndata: {data}\n\n"
+        writer.write(frame.encode("utf-8"))
+        await writer.drain()
+
+    async def _write_chat_error(
+        self,
+        writer: asyncio.StreamWriter,
+        session_id: str,
+        code: str,
+        message: str,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "type": "message.error",
+            "session_id": session_id,
+            "code": code,
+            "message": message,
+        }
+        if extra:
+            payload.update(extra)
+        await self._write_stream_frame(writer, f"err-{code}", "message.error", payload)
+
+    def _stream_problem(
+        self,
+        error: Exception,
+    ) -> tuple[str, str, dict[str, object] | None]:
+        if isinstance(error, ApprovalRequiredError):
+            extra: dict[str, object] | None = (
+                {"approval_id": error.approval_id} if error.approval_id is not None else None
+            )
+            return "approval_required", str(error), extra
+        if isinstance(error, SessionNotFoundError | UnknownSessionError):
+            return "session_not_found", str(error), None
+        if isinstance(error, RoleNotFoundError):
+            return "role_not_found", str(error), None
+        if isinstance(error, PolicyDeniedError):
+            return "policy_denied", str(error), None
+        if isinstance(error, BudgetExceededError):
+            return "budget_exceeded", str(error), None
+        if isinstance(error, SessionBusyError):
+            return "session_busy", str(error), None
+        if isinstance(error, LeaseMismatchError):
+            return "lease_lost", str(error), None
+        if isinstance(error, ResponderError):
+            return "responder_error", str(error), None
+        if isinstance(error, AgentError):
+            return error.code.value, str(error), None
+        if isinstance(error, TypeError | ValueError):
+            return "bad_request", str(error), None
+        return "stream_error", str(error), None
 
     async def _serve_events(
         self,

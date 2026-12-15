@@ -63,11 +63,13 @@ class Runtime:
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
+        chat_stream_timeout_s: float = 60.0,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
         self._sse_heartbeat_s = sse_heartbeat_s
+        self._chat_stream_timeout_s = chat_stream_timeout_s
         self._models: tuple[dict[str, object], ...] = ()
         self._tools: tuple[dict[str, object], ...] = ()
         self._events = RuntimeEventBus()
@@ -87,6 +89,7 @@ class Runtime:
             "capabilities",
             "sessions",
             "sessions.lease",
+            "sessions.stream",
             "agents",
             "approvals",
             "models",
@@ -163,6 +166,7 @@ class Runtime:
                 token_registry=self._token_registry,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
+                chat_stream_timeout_s=self._chat_stream_timeout_s,
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
