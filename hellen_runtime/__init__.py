@@ -13,18 +13,32 @@ from hellen_runtime.lease import SessionLease as SessionLease
 from hellen_runtime.lease import SessionLeaseManager as SessionLeaseManager
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
+from hellen_runtime.tokens import SCOPE_AGENTS_READ as SCOPE_AGENTS_READ
+from hellen_runtime.tokens import SCOPE_AGENTS_WRITE as SCOPE_AGENTS_WRITE
+from hellen_runtime.tokens import SCOPE_APPROVAL as SCOPE_APPROVAL
+from hellen_runtime.tokens import SCOPE_SESSIONS_READ as SCOPE_SESSIONS_READ
+from hellen_runtime.tokens import SCOPE_SESSIONS_WRITE as SCOPE_SESSIONS_WRITE
+from hellen_runtime.tokens import ClientToken as ClientToken
+from hellen_runtime.tokens import RuntimeTokenRegistry as RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker as RuntimeWorker
 
 __all__ = [
     "API_HEADER",
     "API_VERSION",
+    "ClientToken",
     "LeaseError",
     "LeaseLostError",
     "Runtime",
     "RuntimeLeaseBackend",
     "RuntimeApi",
     "RuntimeInfo",
+    "RuntimeTokenRegistry",
     "RuntimeWorker",
+    "SCOPE_AGENTS_READ",
+    "SCOPE_AGENTS_WRITE",
+    "SCOPE_APPROVAL",
+    "SCOPE_SESSIONS_READ",
+    "SCOPE_SESSIONS_WRITE",
     "SessionBusyError",
     "SessionLease",
     "SessionLeaseManager",

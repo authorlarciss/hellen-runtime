@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import json
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
@@ -21,6 +20,14 @@ from hellen_runtime.agents import (
     AgentService,
 )
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
+from hellen_runtime.tokens import (
+    SCOPE_AGENTS_READ,
+    SCOPE_AGENTS_WRITE,
+    SCOPE_SESSIONS_READ,
+    SCOPE_SESSIONS_WRITE,
+    ClientToken,
+    RuntimeTokenRegistry,
+)
 
 API_VERSION = "1"
 API_HEADER = "X-Hellen-Api"
@@ -40,9 +47,10 @@ class RuntimeApi:
         agent_runtime: AgentRuntime | None = None,
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
+        token_registry: RuntimeTokenRegistry | None = None,
     ) -> None:
         self._leases = leases
-        self._token = token
+        self._tokens = token_registry or RuntimeTokenRegistry(token)
         self._instance_id = instance_id
         self._capabilities = capabilities
         self._models = models
@@ -165,9 +173,9 @@ class RuntimeApi:
 
         if not path.startswith("/api/v1/"):
             return 404, {"code": "not_found"}
-        auth_error = self._check_auth(headers)
-        if auth_error is not None:
-            return auth_error
+        auth = self._authenticate(headers)
+        if isinstance(auth, tuple):
+            return auth
         version_error = self._check_version(headers)
         if version_error is not None:
             return version_error
@@ -181,24 +189,31 @@ class RuntimeApi:
                 "capabilities": list(self._capabilities),
                 "models": list(self._models),
                 "tools": list(self._tools),
+                "client_id": auth.client_id,
+                "principal": auth.principal,
+                "scopes": sorted(auth.scopes),
             }
 
         if path == "/api/v1/agents" or path.startswith("/api/v1/agents/"):
-            return await self._route_agents(method, path, query, headers, body)
+            return await self._route_agents(method, path, query, body, auth)
 
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
-            return await self._route_sessions(method, path, query, body)
+            return await self._route_sessions(method, path, query, body, auth)
 
         return 404, {"code": "not_found"}
 
-    def _check_auth(self, headers: dict[str, str]) -> tuple[int, dict[str, object]] | None:
+    def _authenticate(
+        self,
+        headers: dict[str, str],
+    ) -> ClientToken | tuple[int, dict[str, object]]:
         value = headers.get("authorization", "")
         if not value.startswith("Bearer "):
             return 401, {"code": "unauthorized", "message": "Bearer token required"}
         token = value[7:]
-        if not hmac.compare_digest(token, self._token):
+        client = self._tokens.resolve(token)
+        if client is None:
             return 401, {"code": "unauthorized", "message": "invalid token"}
-        return None
+        return client
 
     def _check_version(self, headers: dict[str, str]) -> tuple[int, dict[str, object]] | None:
         value = headers.get(API_HEADER.lower())
@@ -214,15 +229,15 @@ class RuntimeApi:
         method: str,
         path: str,
         query: dict[str, list[str]],
-        headers: dict[str, str],
         body: bytes,
+        principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
         service = self._agents
         if service is None:
             return 503, {"code": "agents_unavailable", "message": "agent runtime is not configured"}
         is_wait = method == "POST" and path.endswith("/wait")
-        required_scope = "agents.read" if method == "GET" or is_wait else "agents.write"
-        scope_error = self._check_scope(headers, required_scope)
+        required_scope = SCOPE_AGENTS_READ if method == "GET" or is_wait else SCOPE_AGENTS_WRITE
+        scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
             return scope_error
         parts = [part for part in path.split("/") if part]
@@ -271,21 +286,18 @@ class RuntimeApi:
         except (TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
 
-    def _check_scope(
+    def _require_scope(
         self,
-        headers: dict[str, str],
+        principal: ClientToken,
         required: str,
     ) -> tuple[int, dict[str, object]] | None:
-        raw = headers.get("x-hellen-scopes") or headers.get("x-hellen-scope")
-        if raw is None:
-            return None
-        scopes = {item.strip() for item in raw.replace(",", " ").split() if item.strip()}
-        if "*" in scopes or required in scopes:
+        if principal.has_scope(required):
             return None
         return 403, {
             "code": "forbidden",
             "message": f"scope {required!r} is required",
             "scope": required,
+            "principal": principal.principal,
         }
 
     async def _route_sessions(
@@ -294,7 +306,12 @@ class RuntimeApi:
         path: str,
         query: dict[str, list[str]],
         body: bytes,
+        principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
+        required_scope = SCOPE_SESSIONS_READ if method == "GET" else SCOPE_SESSIONS_WRITE
+        scope_error = self._require_scope(principal, required_scope)
+        if scope_error is not None:
+            return scope_error
         parts = [part for part in path.split("/") if part]
         # /api/v1/sessions/{session_id}[/lease[/heartbeat]]
         if len(parts) < 4 or parts[2] != "sessions":

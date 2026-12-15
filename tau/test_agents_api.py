@@ -16,6 +16,7 @@ from hellen_harness.psi.contracts.alpha import (
 )
 
 from hellen_runtime.runtime import Runtime, RuntimeInfo
+from hellen_runtime.tokens import SCOPE_AGENTS_READ, ClientToken
 
 
 class BlockingResponder:
@@ -51,12 +52,11 @@ def _request(
         return error.code, json.loads(error.read().decode("utf-8"))
 
 
-def _headers(info: RuntimeInfo, scopes: str | None = None) -> dict[str, str]:
-    token = info.token
-    headers = {"Authorization": f"Bearer {token}", "X-Hellen-Api": "1"}
-    if scopes is not None:
-        headers["X-Hellen-Scopes"] = scopes
-    return headers
+def _headers(info: RuntimeInfo, token: str | None = None) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token or info.token}",
+        "X-Hellen-Api": "1",
+    }
 
 
 async def test_agents_long_lived_lifecycle_and_inbox(tmp_path: Path) -> None:
@@ -210,14 +210,24 @@ async def test_agents_pending_wait_and_busy_send(tmp_path: Path) -> None:
 
 
 async def test_agents_scope_and_project_cwd_403(tmp_path: Path) -> None:
-    runtime = Runtime(tmp_path)
+    reader_token = "reader-token"
+    runtime = Runtime(
+        tmp_path,
+        client_tokens={
+            reader_token: ClientToken(
+                client_id="reader",
+                principal="user:reader",
+                scopes=frozenset({SCOPE_AGENTS_READ}),
+            )
+        },
+    )
     info = await runtime.start()
     try:
         headers = _headers(info)
         status, denied = _request(
             info.api_url + "/api/v1/agents",
             method="POST",
-            headers=_headers(info, scopes="agents.read"),
+            headers=_headers(info, token=reader_token),
             payload={"mode": "long_lived", "role": "role-assistant", "task": "x"},
         )
         assert status == 403

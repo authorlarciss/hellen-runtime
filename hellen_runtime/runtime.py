@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import threading
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +29,7 @@ from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.archive_http import serve_archive
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
+from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker
 
 T = TypeVar("T")
@@ -58,13 +59,23 @@ class Runtime:
         host: str = "127.0.0.1",
         *,
         responder: IResponder | None = None,
+        token_registry: RuntimeTokenRegistry | None = None,
+        client_tokens: Mapping[str, ClientToken] | None = None,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
         self._models: tuple[dict[str, object], ...] = ()
         self._tools: tuple[dict[str, object], ...] = ()
-        self.token = secrets.token_urlsafe(32)
+        if token_registry is not None and client_tokens is not None:
+            raise ValueError("pass token_registry or client_tokens, not both")
+        self.token = (
+            token_registry.master_token if token_registry is not None else secrets.token_urlsafe(32)
+        )
+        self._token_registry = token_registry or RuntimeTokenRegistry(
+            self.token,
+            clients=client_tokens,
+        )
         self.instance_id = uuid.uuid4().hex
         self.api_version = API_VERSION
         self.capabilities: tuple[str, ...] = (
@@ -143,6 +154,7 @@ class Runtime:
                 agent_runtime=self._agent,
                 models=self._models,
                 tools=self._tools,
+                token_registry=self._token_registry,
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
