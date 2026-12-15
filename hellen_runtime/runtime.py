@@ -17,7 +17,6 @@ from hellen_agora.delta.public.axis_storage import StorageAdapter
 from hellen_agora.gamma.public.archive_api import ArchiveApi
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
-from hellen_harness.gamma.public.http_server import serve as serve_agent
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.delta import IResponder
@@ -188,13 +187,10 @@ class Runtime:
         agent = self._agent
         if agent is None:
             raise RuntimeError("agent runtime was not initialized")
-        agent_server = serve_agent(agent, host=self.host, port=0, token=self.token)
-        agent_port = int(agent_server.server_address[1])
         archive_api = ArchiveApi(self._archive_engine)
         archive_server = serve_archive(archive_api, host=self.host, port=0)
         archive_port = int(archive_server.server_address[1])
 
-        agent_url = f"http://{self.host}:{agent_port}"
         archive_url = f"http://{self.host}:{archive_port}"
         ui_app = build_app(
             agora_url=archive_url,
@@ -204,7 +200,7 @@ class Runtime:
         ui_server = serve_ui(ui_app, host=self.host, port=0)
         ui_port = int(ui_server.server_address[1])
 
-        for server in (agent_server, archive_server, ui_server):
+        for server in (archive_server, ui_server):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self._servers.append(server)
