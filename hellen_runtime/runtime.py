@@ -19,6 +19,7 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import IModelProvider
+from hellen_harness.psi.contracts.beta import AgentStore
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.delta import StorageResolver
@@ -114,7 +115,7 @@ class Runtime:
         ledger_root: Path,
         model_root: Path,
         worker: RuntimeWorker,
-    ) -> tuple[AgentRuntime, SessionLeaseManager, ArchiveEngine]:
+    ) -> tuple[AgentRuntime, SessionLeaseManager, ArchiveEngine, AgentStore]:
         leases = SessionLeaseManager()
         lease_backend = RuntimeLeaseBackend(leases, worker)
         session_storage = StorageResolver().make_json_storage(ledger_root)
@@ -139,7 +140,9 @@ class Runtime:
             )
         if not await agent.list_sessions():
             await agent.create_session("role-assistant", cwd=str(Path.home()))
-        return agent, leases, archive_engine
+        agent_store = AgentStore(archive_engine)
+        await agent_store.ensure_schema()
+        return agent, leases, archive_engine, agent_store
 
     async def start(self) -> RuntimeInfo:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -155,6 +158,7 @@ class Runtime:
                 self._agent,
                 self._leases,
                 self._archive_engine,
+                agent_store,
             ) = await self._worker.run(self._bootstrap(ledger_root, model_root, self._worker))
             assert self._leases is not None
             assert self._archive_engine is not None
@@ -167,6 +171,7 @@ class Runtime:
                 instance_id=self.instance_id,
                 capabilities=self.capabilities,
                 agent_runtime=self._agent,
+                agent_store=agent_store,
                 models=self._models,
                 tools=self._tools,
                 token_registry=self._token_registry,

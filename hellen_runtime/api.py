@@ -23,6 +23,7 @@ from hellen_harness.psi.contracts.alpha import (
     StreamEvent,
     UnknownSessionError,
 )
+from hellen_harness.psi.contracts.beta import AgentStore
 from hellen_harness.psi.core import AgentRuntime
 
 from hellen_runtime.agents import (
@@ -63,6 +64,7 @@ class RuntimeApi:
         instance_id: str,
         capabilities: tuple[str, ...],
         agent_runtime: AgentRuntime | None = None,
+        agent_store: AgentStore | None = None,
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
         token_registry: RuntimeTokenRegistry | None = None,
@@ -85,7 +87,9 @@ class RuntimeApi:
         self._connections: set[asyncio.StreamWriter] = set()
         self._connection_tasks: set[asyncio.Task[None]] = set()
         self._agents = (
-            AgentService(agent_runtime, self._events) if agent_runtime is not None else None
+            AgentService(agent_runtime, self._events, store=agent_store)
+            if agent_runtime is not None
+            else None
         )
         self._approvals = (
             ApprovalService(agent_runtime, self._events) if agent_runtime is not None else None
@@ -98,6 +102,8 @@ class RuntimeApi:
         self.port: int | None = None
 
     async def start(self, host: str) -> int:
+        if self._agents is not None:
+            await self._agents.load()
         self._server = await asyncio.start_server(self._handle, host, 0)
         self.port = int(self._server.sockets[0].getsockname()[1])
         return self.port
