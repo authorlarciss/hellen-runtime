@@ -49,14 +49,24 @@ def _headers(info: RuntimeInfo, token: str | None = None) -> dict[str, str]:
     }
 
 
-async def _make_pending(runtime: Runtime, cwd: str) -> str:
+async def _make_pending(
+    runtime: Runtime,
+    cwd: str,
+    *,
+    tool_name: str | None = None,
+    tool_call_id: str | None = None,
+    input_hash: str | None = None,
+) -> str:
     assert runtime._agent is not None
-    approval = await runtime._agent.approvals.request(
+    approval = await runtime._agent.request(
         role="role-assistant",
-        actor=Actor.USER,
         cwd=cwd,
+        actor=Actor.USER,
         project=None,
         context_mode=ContextMode.DYNAMIC,
+        tool_name=tool_name,
+        tool_call_id=tool_call_id,
+        input_hash=input_hash,
     )
     return approval.id
 
@@ -178,6 +188,7 @@ async def test_approval_scopes_and_auth(tmp_path: Path) -> None:
         )
         assert status == 200
         assert approved["status"] == "approved"
+        assert approved["decided_by"] == "user:writer"
 
         status, unauthorized = _request(
             info.api_url + "/api/v1/approvals",
@@ -204,5 +215,106 @@ async def test_approvals_capability_in_capabilities(tmp_path: Path) -> None:
         with urlopen(request, timeout=5) as response:
             payload = json.load(response)
         assert "approvals" in payload["capabilities"]
+    finally:
+        runtime.stop()
+
+
+async def test_approval_metadata_and_decision_identity(tmp_path: Path) -> None:
+    approver = "approver-token"
+    denier = "denier-token"
+    runtime = Runtime(
+        tmp_path,
+        client_tokens={
+            approver: ClientToken(
+                "approver-id",
+                "user:approver",
+                frozenset({SCOPE_APPROVAL_WRITE}),
+            ),
+            denier: ClientToken(
+                "denier-id",
+                "user:denier",
+                frozenset({SCOPE_APPROVAL}),
+            ),
+        },
+    )
+    info = await runtime.start()
+    try:
+        first_id = await _make_pending(
+            runtime,
+            "/work/meta-a",
+            tool_name="workspace.write",
+            tool_call_id="call-1",
+            input_hash="sha256:aaa",
+        )
+        second_id = await _make_pending(
+            runtime,
+            "/work/meta-b",
+            tool_name="echo",
+            tool_call_id="call-2",
+            input_hash="sha256:bbb",
+        )
+
+        status, listed = _request(
+            info.api_url + "/api/v1/approvals",
+            token=info.token,
+        )
+        assert status == 200
+        approvals = listed["approvals"]
+        assert isinstance(approvals, list)
+        first = next(
+            item for item in approvals if isinstance(item, dict) and item["id"] == first_id
+        )
+        assert first["tool_name"] == "workspace.write"
+        assert first["tool_call_id"] == "call-1"
+        assert first["input_hash"] == "sha256:aaa"
+
+        status, detail = _request(
+            info.api_url + f"/api/v1/approvals/{first_id}",
+            token=info.token,
+        )
+        assert status == 200
+        assert detail["tool_name"] == "workspace.write"
+        assert detail["tool_call_id"] == "call-1"
+        assert detail["input_hash"] == "sha256:aaa"
+
+        status, approved = _request(
+            info.api_url + f"/api/v1/approvals/{first_id}/approve",
+            method="POST",
+            token=approver,
+        )
+        assert status == 200
+        assert approved["status"] == "approved"
+        assert approved["decided_by"] == "user:approver"
+        assert approved["tool_name"] == "workspace.write"
+
+        status, shown = _request(
+            info.api_url + f"/api/v1/approvals/{first_id}",
+            token=info.token,
+        )
+        assert status == 200
+        assert shown["status"] == "approved"
+        assert shown["decided_by"] == "user:approver"
+        assert shown["tool_call_id"] == "call-1"
+
+        status, denied = _request(
+            info.api_url + f"/api/v1/approvals/{second_id}/deny",
+            method="POST",
+            token=denier,
+            payload={"reason": "no"},
+        )
+        assert status == 200
+        assert denied["status"] == "denied"
+        assert denied["decided_by"] == "user:denier"
+        assert denied["reason"] == "no"
+        assert denied["input_hash"] == "sha256:bbb"
+
+        status, shown_denied = _request(
+            info.api_url + f"/api/v1/approvals/{second_id}",
+            token=info.token,
+        )
+        assert status == 200
+        assert shown_denied["status"] == "denied"
+        assert shown_denied["decided_by"] == "user:denier"
+        assert shown_denied["input_hash"] == "sha256:bbb"
     finally:
         runtime.stop()

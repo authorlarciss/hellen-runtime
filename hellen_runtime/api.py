@@ -709,14 +709,19 @@ class RuntimeApi:
             action = parts[4]
             if len(parts) != 5 or method != "POST":
                 return 405, {"code": "method_not_allowed"}
+            decided_by = principal.principal or principal.client_id
             if action == "approve":
-                return 200, await service.approve(approval_id)
+                return 200, await service.approve(approval_id, principal=decided_by)
             if action == "deny":
                 payload = _json_body(body) if body else {}
                 reason = payload.get("reason", "")
                 if not isinstance(reason, str):
                     raise ApprovalApiError("reason must be a string")
-                return 200, await service.deny(approval_id, reason=reason)
+                return 200, await service.deny(
+                    approval_id,
+                    reason=reason,
+                    principal=decided_by,
+                )
             return 404, {"code": "not_found"}
         except ApprovalApiError as error:
             return error.http_status, error.to_problem()

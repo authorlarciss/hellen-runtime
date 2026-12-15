@@ -364,7 +364,7 @@ async def test_stream_approval_flow(tmp_path: Path) -> None:
                 StreamChunk(
                     tool_calls=(
                         ToolCall(
-                            id="c2",
+                            id="c1",
                             name="workspace.write",
                             arguments=call.arguments,
                         ),

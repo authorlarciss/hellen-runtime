@@ -60,9 +60,16 @@ class ApprovalService:
         approval = await self._find(approval_id)
         return _payload(approval)
 
-    async def approve(self, approval_id: str) -> dict[str, object]:
+    async def approve(
+        self,
+        approval_id: str,
+        *,
+        principal: str | None = None,
+        client_id: str | None = None,
+    ) -> dict[str, object]:
+        decided_by = principal or client_id
         try:
-            approval = await self._runtime.approve(approval_id)
+            approval = await self._runtime.approve(approval_id, principal=decided_by)
         except ApprovalRequiredError as error:
             raise ApprovalNotFoundError(f"approval {approval_id!r} not found") from error
         except PolicyDeniedError as error:
@@ -73,9 +80,21 @@ class ApprovalService:
         await self._emit("approval.decided", payload)
         return payload
 
-    async def deny(self, approval_id: str, *, reason: str = "") -> dict[str, object]:
+    async def deny(
+        self,
+        approval_id: str,
+        *,
+        reason: str = "",
+        principal: str | None = None,
+        client_id: str | None = None,
+    ) -> dict[str, object]:
+        decided_by = principal or client_id
         try:
-            approval = await self._runtime.deny(approval_id, reason=reason)
+            approval = await self._runtime.deny(
+                approval_id,
+                reason=reason,
+                principal=decided_by,
+            )
         except ApprovalRequiredError as error:
             raise ApprovalNotFoundError(f"approval {approval_id!r} not found") from error
         except PolicyDeniedError as error:
@@ -102,6 +121,9 @@ def _payload(approval: Approval) -> dict[str, object]:
     data["decided_at"] = (
         approval.decided_at.isoformat() if approval.decided_at is not None else None
     )
+    data["tool_name"] = approval.tool_name
+    data["tool_call_id"] = approval.tool_call_id
+    data["input_hash"] = approval.input_hash
     return data
 
 
