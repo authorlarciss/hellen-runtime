@@ -21,6 +21,7 @@ from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
+from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.worker import RuntimeWorker
 
@@ -66,8 +67,15 @@ class Runtime:
         self,
         ledger_root: Path,
         model_root: Path,
+        worker: RuntimeWorker,
     ) -> tuple[AgentRuntime, SessionLeaseManager]:
-        agent = await build_runtime(ledger_root, model_root)
+        leases = SessionLeaseManager()
+        lease_backend = RuntimeLeaseBackend(leases, worker)
+        agent = await build_runtime(
+            ledger_root,
+            model_root,
+            lease_backend=lease_backend,
+        )
         if not await agent.list_roles():
             await agent.put_role(
                 RoleSpec(
@@ -78,7 +86,7 @@ class Runtime:
             )
         if not await agent.list_sessions():
             await agent.create_session("role-assistant", cwd=str(Path.home()))
-        return agent, SessionLeaseManager()
+        return agent, leases
 
     async def start(self) -> RuntimeInfo:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -91,7 +99,7 @@ class Runtime:
         self._worker.start()
         try:
             self._agent, self._leases = await self._worker.run(
-                self._bootstrap(ledger_root, model_root)
+                self._bootstrap(ledger_root, model_root, self._worker)
             )
             assert self._leases is not None
             self._api = RuntimeApi(

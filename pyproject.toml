@@ -51,4 +51,4 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-ledger"]
+mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-ledger", "../hellen-bridge", "../hellen-agora", "../hellen-storage"]

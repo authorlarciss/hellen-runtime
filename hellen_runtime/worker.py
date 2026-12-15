@@ -57,6 +57,12 @@ class RuntimeWorker:
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     async def run(self, coro: Coroutine[Any, Any, T]) -> T:
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is self._loop:
+            return await coro
         future = self.submit(coro)
         return await asyncio.wrap_future(future)
 
