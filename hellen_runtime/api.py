@@ -9,6 +9,17 @@ import json
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
+from hellen_harness.psi.contracts.alpha import (
+    PolicyDeniedError,
+    RoleNotFoundError,
+    SessionNotFoundError,
+)
+from hellen_harness.psi.core import AgentRuntime
+
+from hellen_runtime.agents import (
+    AgentApiError,
+    AgentService,
+)
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 
 API_VERSION = "1"
@@ -26,11 +37,13 @@ class RuntimeApi:
         token: str,
         instance_id: str,
         capabilities: tuple[str, ...],
+        agent_runtime: AgentRuntime | None = None,
     ) -> None:
         self._leases = leases
         self._token = token
         self._instance_id = instance_id
         self._capabilities = capabilities
+        self._agents = AgentService(agent_runtime) if agent_runtime is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -164,6 +177,9 @@ class RuntimeApi:
                 "capabilities": list(self._capabilities),
             }
 
+        if path == "/api/v1/agents" or path.startswith("/api/v1/agents/"):
+            return await self._route_agents(method, path, query, headers, body)
+
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
             return await self._route_sessions(method, path, query, body)
 
@@ -186,6 +202,85 @@ class RuntimeApi:
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _route_agents(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, object]]:
+        service = self._agents
+        if service is None:
+            return 503, {"code": "agents_unavailable", "message": "agent runtime is not configured"}
+        is_wait = method == "POST" and path.endswith("/wait")
+        required_scope = "agents.read" if method == "GET" or is_wait else "agents.write"
+        scope_error = self._check_scope(headers, required_scope)
+        if scope_error is not None:
+            return scope_error
+        parts = [part for part in path.split("/") if part]
+        # api / v1 / agents / {id} / {action}
+        if len(parts) < 3 or parts[2] != "agents":
+            return 404, {"code": "not_found"}
+        try:
+            if len(parts) == 3:
+                if method == "GET":
+                    project_values = query.get("project")
+                    project = project_values[0] if project_values else None
+                    return 200, {"agents": await service.list_agents(project=project)}
+                if method == "POST":
+                    payload = _json_body(body)
+                    return 201, await service.create(payload)
+                return 405, {"code": "method_not_allowed"}
+            agent_id = parts[3]
+            if len(parts) == 4:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.get(agent_id)
+            action = parts[4]
+            if len(parts) != 5:
+                return 404, {"code": "not_found"}
+            if action == "inbox" and method == "GET":
+                return 200, await service.inbox(agent_id)
+            if action == "send" and method == "POST":
+                return 202, await service.send(agent_id, _json_body(body))
+            if action == "wait" and method == "POST":
+                payload = _json_body(body) if body else {}
+                status, response = await service.wait(agent_id, payload)
+                return status, response
+            if action == "stop" and method == "POST":
+                return 200, await service.stop(agent_id)
+            return 405, {"code": "method_not_allowed"}
+        except AgentApiError as error:
+            return error.http_status, error.to_problem()
+        except PolicyDeniedError as error:
+            return 403, {"code": "policy_denied", "message": str(error)}
+        except SessionNotFoundError as error:
+            return 404, {"code": "session_not_found", "message": str(error)}
+        except RoleNotFoundError as error:
+            return 404, {"code": "role_not_found", "message": str(error)}
+        except KeyError as error:
+            return 404, {"code": "not_found", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
+    def _check_scope(
+        self,
+        headers: dict[str, str],
+        required: str,
+    ) -> tuple[int, dict[str, object]] | None:
+        raw = headers.get("x-hellen-scopes") or headers.get("x-hellen-scope")
+        if raw is None:
+            return None
+        scopes = {item.strip() for item in raw.replace(",", " ").split() if item.strip()}
+        if "*" in scopes or required in scopes:
+            return None
+        return 403, {
+            "code": "forbidden",
+            "message": f"scope {required!r} is required",
+            "scope": required,
+        }
 
     async def _route_sessions(
         self,

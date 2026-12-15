@@ -19,6 +19,7 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.gamma.public.http_server import serve as serve_agent
 from hellen_harness.psi.bootstrap import build_runtime
+from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
@@ -49,9 +50,16 @@ class RuntimeInfo:
 class Runtime:
     """Один процесс: агент, Агора и UI на свободных loopback-портах."""
 
-    def __init__(self, data_dir: Path, host: str = "127.0.0.1") -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        host: str = "127.0.0.1",
+        *,
+        responder: IResponder | None = None,
+    ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
+        self._responder = responder
         self.token = secrets.token_urlsafe(32)
         self.instance_id = uuid.uuid4().hex
         self.api_version = API_VERSION
@@ -59,6 +67,7 @@ class Runtime:
             "health",
             "capabilities",
             "sessions.lease",
+            "agents",
         )
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -85,6 +94,7 @@ class Runtime:
             model_root,
             lease_backend=lease_backend,
             archive_engine=archive_engine,
+            responder=self._responder,
         )
         if not await agent.list_roles():
             await agent.put_role(
@@ -115,11 +125,13 @@ class Runtime:
             ) = await self._worker.run(self._bootstrap(ledger_root, model_root, self._worker))
             assert self._leases is not None
             assert self._archive_engine is not None
+            assert self._agent is not None
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
                 instance_id=self.instance_id,
                 capabilities=self.capabilities,
+                agent_runtime=self._agent,
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
