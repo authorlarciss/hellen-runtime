@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+import uuid
 from collections.abc import Coroutine
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
@@ -19,6 +20,7 @@ from hellen_agora.psi.bootstrap import build_api
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
+from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.worker import RuntimeWorker
 
@@ -32,6 +34,10 @@ class RuntimeInfo:
     url: str
     token: str
     data_dir: Path
+    api_url: str = ""
+    instance_id: str = ""
+    api_version: str = API_VERSION
+    capabilities: tuple[str, ...] = ()
 
 
 class Runtime:
@@ -41,11 +47,19 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self.token = secrets.token_urlsafe(32)
+        self.instance_id = uuid.uuid4().hex
+        self.api_version = API_VERSION
+        self.capabilities: tuple[str, ...] = (
+            "health",
+            "capabilities",
+            "sessions.lease",
+        )
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
         self._agent: AgentRuntime | None = None
         self._worker: RuntimeWorker | None = None
         self._leases: SessionLeaseManager | None = None
+        self._api: RuntimeApi | None = None
         self.info: RuntimeInfo | None = None
 
     async def _bootstrap(
@@ -79,10 +93,21 @@ class Runtime:
             self._agent, self._leases = await self._worker.run(
                 self._bootstrap(ledger_root, model_root)
             )
+            assert self._leases is not None
+            self._api = RuntimeApi(
+                self._leases,
+                token=self.token,
+                instance_id=self.instance_id,
+                capabilities=self.capabilities,
+            )
+            api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
             self._worker.stop()
             self._worker = None
+            self._leases = None
+            self._api = None
             raise
+        api_url = f"http://{self.host}:{api_port}"
 
         agent = self._agent
         if agent is None:
@@ -109,6 +134,10 @@ class Runtime:
             url=f"http://{self.host}:{ui_port}/",
             token=self.token,
             data_dir=self.data_dir,
+            api_url=api_url,
+            instance_id=self.instance_id,
+            api_version=self.api_version,
+            capabilities=self.capabilities,
         )
         return self.info
 
@@ -187,6 +216,9 @@ class Runtime:
             thread.join(timeout=2)
         self._servers.clear()
         self._threads.clear()
+        if self._worker is not None and self._api is not None:
+            self._worker.submit(self._api.stop()).result(timeout=5)
+        self._api = None
         if self._worker is not None:
             self._worker.stop()
             self._worker = None
