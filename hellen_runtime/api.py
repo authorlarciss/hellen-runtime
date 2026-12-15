@@ -9,9 +9,15 @@ from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
 from hellen_harness.psi.contracts.alpha import (
+    ApprovalRequiredError,
+    BudgetExceededError,
+    LeaseMismatchError,
     PolicyDeniedError,
     RoleNotFoundError,
+    SessionBusyError,
+    SessionExistsError,
     SessionNotFoundError,
+    UnknownSessionError,
 )
 from hellen_harness.psi.core import AgentRuntime
 
@@ -21,6 +27,7 @@ from hellen_runtime.agents import (
 )
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
+from hellen_runtime.sessions import SessionApiError, SessionServiceApi
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
     SCOPE_AGENTS_WRITE,
@@ -61,6 +68,7 @@ class RuntimeApi:
         self._tools = tools
         self._agents = AgentService(agent_runtime) if agent_runtime is not None else None
         self._approvals = ApprovalService(agent_runtime) if agent_runtime is not None else None
+        self._sessions = SessionServiceApi(agent_runtime) if agent_runtime is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -389,35 +397,101 @@ class RuntimeApi:
         scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
             return scope_error
+        service = self._sessions
+        if service is None:
+            return 503, {
+                "code": "sessions_unavailable",
+                "message": "agent runtime is not configured",
+            }
         parts = [part for part in path.split("/") if part]
-        # /api/v1/sessions/{session_id}[/lease[/heartbeat]]
-        if len(parts) < 4 or parts[2] != "sessions":
+        if len(parts) < 3 or parts[2] != "sessions":
             return 404, {"code": "not_found"}
-        session_id = parts[3]
-        tail = parts[4:]
-
-        if tail == []:
-            if method != "GET":
+        try:
+            if len(parts) == 3:
+                if method == "GET":
+                    project_values = query.get("project")
+                    role_values = query.get("role")
+                    project = project_values[0] if project_values else None
+                    role = role_values[0] if role_values else None
+                    return 200, {"sessions": await service.list(project=project, role=role)}
+                if method == "POST":
+                    return 201, await service.create(_json_body(body))
                 return 405, {"code": "method_not_allowed"}
+            session_id = parts[3]
+            tail = parts[4:]
+            if tail == []:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                session = await service.get(session_id)
+                lease = await self._leases.status(session_id)
+                return 200, {**session, "lease": _lease_payload(lease)}
+            if tail == ["lease"]:
+                return await self._route_lease(method, session_id, query, body)
+            if tail == ["lease", "heartbeat"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return await self._heartbeat(session_id, body)
+            if tail in (["history"], ["line"], ["read"]):
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                if tail == ["history"] or tail == ["read"]:
+                    return 200, await service.history(session_id)
+                return 200, await service.line(session_id)
+            if tail == ["steps"]:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                turn_values = query.get("turn_id")
+                turn_id = turn_values[0] if turn_values else None
+                return 200, await service.steps(session_id, turn_id=turn_id)
+            if tail == ["messages"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.send(session_id, _json_body(body))
+            return 404, {"code": "not_found"}
+        except SessionApiError as error:
+            return error.http_status, error.to_problem()
+        except ApprovalRequiredError as error:
+            payload: dict[str, object] = {
+                "code": "approval_required",
+                "message": str(error),
+            }
+            if error.approval_id is not None:
+                payload["approval_id"] = error.approval_id
+            return 409, payload
+        except SessionBusyError as error:
+            return 409, {"code": "session_busy", "message": str(error)}
+        except SessionExistsError as error:
+            return 409, {"code": "session_exists", "message": str(error)}
+        except LeaseMismatchError as error:
+            return 409, {"code": "lease_lost", "message": str(error)}
+        except BudgetExceededError as error:
+            return 409, {"code": "budget_exceeded", "message": str(error)}
+        except PolicyDeniedError as error:
+            return 403, {"code": "policy_denied", "message": str(error)}
+        except (SessionNotFoundError, UnknownSessionError) as error:
+            return 404, {"code": "session_not_found", "message": str(error)}
+        except RoleNotFoundError as error:
+            return 404, {"code": "role_not_found", "message": str(error)}
+        except KeyError as error:
+            return 404, {"code": "not_found", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
+    async def _route_lease(
+        self,
+        method: str,
+        session_id: str,
+        query: dict[str, list[str]],
+        body: bytes,
+    ) -> tuple[int, dict[str, object]]:
+        if method == "GET":
             lease = await self._leases.status(session_id)
             return 200, {"session_id": session_id, "lease": _lease_payload(lease)}
-
-        if tail == ["lease"]:
-            if method == "GET":
-                lease = await self._leases.status(session_id)
-                return 200, {"session_id": session_id, "lease": _lease_payload(lease)}
-            if method == "POST":
-                return await self._acquire(session_id, body)
-            if method == "DELETE":
-                return await self._release(session_id, query)
-            return 405, {"code": "method_not_allowed"}
-
-        if tail == ["lease", "heartbeat"]:
-            if method != "POST":
-                return 405, {"code": "method_not_allowed"}
-            return await self._heartbeat(session_id, body)
-
-        return 404, {"code": "not_found"}
+        if method == "POST":
+            return await self._acquire(session_id, body)
+        if method == "DELETE":
+            return await self._release(session_id, query)
+        return 405, {"code": "method_not_allowed"}
 
     async def _acquire(self, session_id: str, body: bytes) -> tuple[int, dict[str, object]]:
         try:

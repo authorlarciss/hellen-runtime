@@ -1,0 +1,235 @@
+"""Session/chat API service over AgentRuntime."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from typing import Any
+
+from hellen_alphabet.psi.contracts.alpha import Actor
+from hellen_harness.psi.contracts.alpha import (
+    Budget,
+    ChatResult,
+    ContextMode,
+    Session,
+    SessionId,
+    ToolStep,
+    Turn,
+    TurnId,
+)
+from hellen_harness.psi.core import AgentRuntime
+
+
+class SessionApiError(Exception):
+    code = "session_error"
+    http_status = 400
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status: int | None = None,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if status is not None:
+            self.http_status = status
+        self.extra = extra or {}
+
+    def to_problem(self) -> dict[str, object]:
+        return {"code": self.code, "message": str(self), **self.extra}
+
+
+class SessionServiceApi:
+    """Thin JSON-facing wrapper around AgentRuntime session/chat methods."""
+
+    def __init__(self, runtime: AgentRuntime) -> None:
+        self._runtime = runtime
+
+    async def list(
+        self, *, project: str | None = None, role: str | None = None
+    ) -> list[dict[str, object]]:
+        sessions = await self._runtime.list_sessions()
+        if project is not None:
+            sessions = tuple(item for item in sessions if item.project == project)
+        if role is not None:
+            sessions = tuple(item for item in sessions if item.role == role)
+        return [_session_payload(item) for item in sessions]
+
+    async def create(self, payload: dict[str, object]) -> dict[str, object]:
+        role = _required_str(payload.get("role"), "role")
+        cwd = _required_str(payload.get("cwd"), "cwd")
+        project = _optional_str(payload.get("project"), "project")
+        context_mode = _context_mode(payload.get("context_mode"))
+        budget = _budget(payload.get("budget"))
+        approval_id = _optional_str(payload.get("approval_id"), "approval_id")
+        parent_raw = _optional_str(payload.get("parent_session_id"), "parent_session_id")
+        parent = SessionId(parent_raw) if parent_raw is not None else None
+        session = await self._runtime.create_session(
+            role,
+            cwd=cwd,
+            project=project,
+            context_mode=context_mode,
+            budget=budget,
+            actor=Actor.USER,
+            approval_id=approval_id,
+            parent_session=parent,
+        )
+        return _session_payload(session)
+
+    async def get(self, session_id: str) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        return _session_payload(session)
+
+    async def history(self, session_id: str) -> dict[str, object]:
+        turns = await self._runtime.history(SessionId(session_id))
+        return {"session_id": session_id, "turns": [_turn_payload(turn) for turn in turns]}
+
+    async def line(self, session_id: str) -> dict[str, object]:
+        turns = await self._runtime.line(SessionId(session_id))
+        return {"session_id": session_id, "turns": [_turn_payload(turn) for turn in turns]}
+
+    async def steps(self, session_id: str, *, turn_id: str | None = None) -> dict[str, object]:
+        steps = await self._runtime.steps(
+            SessionId(session_id),
+            turn_id=TurnId(turn_id) if turn_id is not None else None,
+        )
+        return {"session_id": session_id, "steps": [_step_payload(step) for step in steps]}
+
+    async def send(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise SessionApiError("text is required")
+        approval_id = _optional_str(payload.get("approval_id"), "approval_id")
+        result = await self._runtime.sessions.send(
+            SessionId(session_id),
+            text,
+            actor=Actor.USER,
+            approval_id=approval_id,
+        )
+        return _chat_result_payload(result)
+
+
+def _required_str(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SessionApiError(f"{name} must be a non-empty string")
+    return value
+
+
+def _optional_str(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SessionApiError(f"{name} must be a non-empty string or null")
+    return value
+
+
+def _context_mode(value: object) -> ContextMode:
+    if value is None:
+        return ContextMode.DYNAMIC
+    try:
+        return ContextMode(str(value))
+    except ValueError as error:
+        raise SessionApiError("context_mode must be dynamic|static") from error
+
+
+def _budget(value: object) -> Budget | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise SessionApiError("budget must be an object")
+    allowed = {"turns", "tokens_in", "minutes"}
+    unknown = set(value) - allowed
+    if unknown:
+        raise SessionApiError(f"unknown budget fields: {sorted(unknown)}")
+    try:
+        return Budget(**value)
+    except (TypeError, ValueError) as error:
+        raise SessionApiError(f"invalid budget: {error}") from error
+
+
+def _session_payload(session: Session) -> dict[str, object]:
+    return {
+        "id": str(session.id),
+        "session_id": str(session.id),
+        "role": session.role,
+        "cwd": session.cwd,
+        "created_at": session.created_at.isoformat(),
+        "project": session.project,
+        "context_mode": session.context_mode.value,
+        "parent_session_id": (
+            str(session.parent_session) if session.parent_session is not None else None
+        ),
+        "budget": asdict(session.budget) if session.budget is not None else None,
+        "role_rev": session.role_rev,
+    }
+
+
+def _turn_payload(turn: Turn) -> dict[str, object]:
+    return {
+        "id": str(turn.id),
+        "session_id": str(turn.session_id),
+        "author": turn.author.value,
+        "text": turn.text,
+        "created_at": turn.created_at.isoformat(),
+        "parent_id": str(turn.parent_id) if turn.parent_id is not None else None,
+        "branch": turn.branch,
+        "frame_id": turn.frame_id,
+    }
+
+
+def _step_payload(step: ToolStep) -> dict[str, object]:
+    call = step.tool_call
+    result = step.tool_result
+    return {
+        "iteration": step.iteration,
+        "tool_call": {
+            "id": call.id,
+            "name": call.name,
+            "arguments": _safe_json(call.arguments),
+        },
+        "tool_result": {
+            "call_id": result.call_id,
+            "name": result.name,
+            "ok": result.ok,
+            "output": _safe_json(result.output),
+            "error": result.error,
+        },
+        "model_text": step.model_text,
+    }
+
+
+def _chat_result_payload(result: ChatResult) -> dict[str, object]:
+    tool_loop = result.tool_loop
+    return {
+        "user_turn": _turn_payload(result.user_turn),
+        "agent_turn": _turn_payload(result.agent_turn),
+        "frame_id": result.frame_id,
+        "usage": asdict(result.usage) if result.usage is not None else None,
+        "tool_steps": [_step_payload(step) for step in result.tool_steps],
+        "tool_loop": (
+            {
+                "iterations": tool_loop.iterations,
+                "stop_reason": tool_loop.stop_reason,
+                "error": tool_loop.error,
+                "usage": asdict(tool_loop.usage) if tool_loop.usage is not None else None,
+                "text": tool_loop.text,
+            }
+            if tool_loop is not None
+            else None
+        ),
+    }
+
+
+def _safe_json(value: Any) -> Any:
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return value
+
+
+__all__ = ["SessionApiError", "SessionServiceApi"]

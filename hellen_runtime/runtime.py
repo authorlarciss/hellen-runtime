@@ -81,6 +81,7 @@ class Runtime:
         self.capabilities: tuple[str, ...] = (
             "health",
             "capabilities",
+            "sessions",
             "sessions.lease",
             "agents",
             "approvals",
