@@ -193,7 +193,12 @@ class Runtime:
 
         agent_url = f"http://{self.host}:{agent_port}"
         archive_url = f"http://{self.host}:{archive_port}"
-        ui_app = build_app(agora_url=archive_url, agent_url=agent_url, agent_token=self.token)
+        ui_app = build_app(
+            agora_url=archive_url,
+            runtime_url=api_url,
+            legacy_agent_url=agent_url,
+            agent_token=self.token,
+        )
         ui_server = serve_ui(ui_app, host=self.host, port=0)
         ui_port = int(ui_server.server_address[1])
 
