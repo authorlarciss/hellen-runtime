@@ -199,7 +199,6 @@ class Runtime:
         ui_app = build_app(
             agora_url=archive_url,
             runtime_url=api_url,
-            legacy_agent_url=agent_url,
             agent_token=self.token,
         )
         ui_server = serve_ui(ui_app, host=self.host, port=0)
