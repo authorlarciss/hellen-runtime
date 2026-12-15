@@ -8,6 +8,7 @@ from typing import Any
 
 from hellen_alphabet.psi.contracts.alpha import Actor
 from hellen_harness.psi.contracts.alpha import (
+    ApprovalRequiredError,
     Budget,
     ChatResult,
     ContextMode,
@@ -18,6 +19,8 @@ from hellen_harness.psi.contracts.alpha import (
     TurnId,
 )
 from hellen_harness.psi.core import AgentRuntime
+
+from hellen_runtime.events import RuntimeEventBus
 
 
 class SessionApiError(Exception):
@@ -46,8 +49,13 @@ class SessionApiError(Exception):
 class SessionServiceApi:
     """Thin JSON-facing wrapper around AgentRuntime session/chat methods."""
 
-    def __init__(self, runtime: AgentRuntime) -> None:
+    def __init__(self, runtime: AgentRuntime, event_bus: RuntimeEventBus | None = None) -> None:
         self._runtime = runtime
+        self._events = event_bus
+
+    async def _emit(self, event_type: str, data: dict[str, object]) -> None:
+        if self._events is not None:
+            await self._events.publish(event_type, data)
 
     async def list(
         self, *, project: str | None = None, role: str | None = None
@@ -68,17 +76,32 @@ class SessionServiceApi:
         approval_id = _optional_str(payload.get("approval_id"), "approval_id")
         parent_raw = _optional_str(payload.get("parent_session_id"), "parent_session_id")
         parent = SessionId(parent_raw) if parent_raw is not None else None
-        session = await self._runtime.create_session(
-            role,
-            cwd=cwd,
-            project=project,
-            context_mode=context_mode,
-            budget=budget,
-            actor=Actor.USER,
-            approval_id=approval_id,
-            parent_session=parent,
-        )
-        return _session_payload(session)
+        try:
+            session = await self._runtime.create_session(
+                role,
+                cwd=cwd,
+                project=project,
+                context_mode=context_mode,
+                budget=budget,
+                actor=Actor.USER,
+                approval_id=approval_id,
+                parent_session=parent,
+            )
+        except ApprovalRequiredError as error:
+            await self._emit(
+                "approval.created",
+                {
+                    "approval_id": error.approval_id,
+                    "role": role,
+                    "cwd": cwd,
+                    "project": project,
+                    "context_mode": context_mode.value,
+                },
+            )
+            raise
+        payload = _session_payload(session)
+        await self._emit("session.created", payload)
+        return payload
 
     async def get(self, session_id: str) -> dict[str, object]:
         session = await self._runtime.sessions.session(SessionId(session_id))
@@ -104,13 +127,30 @@ class SessionServiceApi:
         if not isinstance(text, str) or not text.strip():
             raise SessionApiError("text is required")
         approval_id = _optional_str(payload.get("approval_id"), "approval_id")
-        result = await self._runtime.sessions.send(
-            SessionId(session_id),
-            text,
-            actor=Actor.USER,
-            approval_id=approval_id,
+        try:
+            result = await self._runtime.sessions.send(
+                SessionId(session_id),
+                text,
+                actor=Actor.USER,
+                approval_id=approval_id,
+            )
+        except ApprovalRequiredError as error:
+            await self._emit(
+                "approval.created",
+                {"approval_id": error.approval_id, "session_id": session_id},
+            )
+            raise
+        payload = _chat_result_payload(result)
+        await self._emit(
+            "session.message_sent",
+            {
+                "session_id": session_id,
+                "user_turn_id": str(result.user_turn.id),
+                "agent_turn_id": str(result.agent_turn.id),
+                "text": result.agent_turn.text,
+            },
         )
-        return _chat_result_payload(result)
+        return payload
 
 
 def _required_str(value: object, name: str) -> str:

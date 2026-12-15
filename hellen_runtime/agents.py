@@ -19,6 +19,8 @@ from hellen_harness.psi.contracts.alpha import (
 )
 from hellen_harness.psi.core import AgentRuntime
 
+from hellen_runtime.events import RuntimeEventBus
+
 MAX_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_SECONDS = 30.0
 
@@ -79,9 +81,14 @@ class AgentRecord:
 class AgentService:
     """In-memory registry/control surface over existing orchestrator."""
 
-    def __init__(self, runtime: AgentRuntime) -> None:
+    def __init__(self, runtime: AgentRuntime, event_bus: RuntimeEventBus | None = None) -> None:
         self._runtime = runtime
+        self._events = event_bus
         self._records: dict[str, AgentRecord] = {}
+
+    async def _emit(self, event_type: str, data: dict[str, object]) -> None:
+        if self._events is not None:
+            await self._events.publish(event_type, data)
 
     async def list_agents(self, *, project: str | None = None) -> list[dict[str, object]]:
         records = list(self._records.values())
@@ -162,8 +169,9 @@ class AgentService:
                 cwd=cwd,
                 timeout_sec=timeout_sec,
             )
-            self._record_result(record, result)
+            await self._record_result(record, result)
             self._records[record.agent_id] = record
+            await self._emit("agent.created", self._payload(record))
             return self._payload(record)
 
         handle = await self._runtime.start_agent(
@@ -185,6 +193,7 @@ class AgentService:
             status=self._runtime.agent_status(handle.agent_id),
         )
         self._records[record.agent_id] = record
+        await self._emit("agent.created", self._payload(record))
         return self._payload(record)
 
     async def send(self, agent_id: str, payload: dict[str, object]) -> dict[str, object]:
@@ -199,6 +208,8 @@ class AgentService:
             raise AgentBusyError("agent is busy")
         if record.status is AgentStatus.STOPPED:
             raise AgentStoppedError("agent is stopped")
+        record.status = AgentStatus.RUNNING
+        await self._emit("agent.status", {"agent_id": record.agent_id, "status": "running"})
         record.send_task = asyncio.create_task(self._send_background(record, text))
         return {
             "agent_id": record.agent_id,
@@ -222,7 +233,7 @@ class AgentService:
                 "status": record.status.value,
                 "pending": True,
             }
-        self._record_result(record, result)
+        await self._record_result(record, result)
         return 200, {
             "agent_id": record.agent_id,
             "status": record.status.value,
@@ -237,6 +248,7 @@ class AgentService:
         except KeyError as error:
             raise AgentNotFoundError(f"unknown agent: {agent_id}") from error
         record.status = status
+        await self._emit("agent.status", {"agent_id": record.agent_id, "status": status.value})
         if record.send_task is not None and not record.send_task.done():
             record.send_task.cancel()
         return {"agent_id": record.agent_id, "status": status.value}
@@ -288,8 +300,9 @@ class AgentService:
             timeout_sec=timeout_sec,
         )
         record.report = report
-        self._record_result(record, result)
+        await self._record_result(record, result)
         self._records[record.agent_id] = record
+        await self._emit("agent.created", self._payload(record))
         return self._payload(record)
 
     async def _send_background(self, record: AgentRecord, text: str) -> None:
@@ -299,16 +312,15 @@ class AgentService:
             record.status = AgentStatus.STOPPED
             raise
         except Exception as error:  # noqa: BLE001 - preserve result for inbox
-            record.status = AgentStatus.FAILED
-            record.result = AgentResult(
+            failed = AgentResult(
                 agent_id=record.agent_id,
                 session_id=record.session_id,
                 status=AgentStatus.FAILED,
                 error=str(error),
             )
-            self._record_result(record, record.result)
+            await self._record_result(record, failed)
             return
-        self._record_result(record, result)
+        await self._record_result(record, result)
         record.send_task = None
 
     async def _parent_session(self, raw: object) -> Session:
@@ -340,7 +352,10 @@ class AgentService:
             status = self._runtime.agent_status(record.agent_id)
         except KeyError:
             return
+        previous_status = record.status
         record.status = status
+        if previous_status != status and record.result is None:
+            await self._emit("agent.status", {"agent_id": record.agent_id, "status": status.value})
         if record.result is None and status in {
             AgentStatus.DONE,
             AgentStatus.FAILED,
@@ -348,14 +363,29 @@ class AgentService:
         }:
             result = await self._runtime.wait_agent(record.agent_id, timeout_s=0.01)
             if result is not None:
-                self._record_result(record, result)
+                await self._record_result(record, result)
 
-    def _record_result(self, record: AgentRecord, result: AgentResult) -> None:
+    async def _record_result(self, record: AgentRecord, result: AgentResult) -> None:
+        previous_status = record.status
+        previous_result = record.result
         record.result = result
         record.status = result.status
         payload = _result_payload(result)
         if payload is not None and payload not in record.inbox:
             record.inbox.append(payload)
+        if previous_status != record.status:
+            await self._emit(
+                "agent.status", {"agent_id": record.agent_id, "status": record.status.value}
+            )
+        if previous_result != result:
+            await self._emit(
+                "agent.result",
+                {
+                    "agent_id": record.agent_id,
+                    "status": record.status.value,
+                    "result": payload,
+                },
+            )
 
     def _record_from_result(
         self,

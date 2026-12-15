@@ -26,6 +26,7 @@ from hellen_runtime.agents import (
     AgentService,
 )
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
+from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.sessions import SessionApiError, SessionServiceApi
 from hellen_runtime.tokens import (
@@ -34,6 +35,7 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL,
     SCOPE_APPROVAL_READ,
     SCOPE_APPROVAL_WRITE,
+    SCOPE_EVENTS_READ,
     SCOPE_SESSIONS_READ,
     SCOPE_SESSIONS_WRITE,
     ClientToken,
@@ -59,6 +61,8 @@ class RuntimeApi:
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
         token_registry: RuntimeTokenRegistry | None = None,
+        events: RuntimeEventBus | None = None,
+        sse_heartbeat_s: float = 15.0,
     ) -> None:
         self._leases = leases
         self._tokens = token_registry or RuntimeTokenRegistry(token)
@@ -66,9 +70,18 @@ class RuntimeApi:
         self._capabilities = capabilities
         self._models = models
         self._tools = tools
-        self._agents = AgentService(agent_runtime) if agent_runtime is not None else None
-        self._approvals = ApprovalService(agent_runtime) if agent_runtime is not None else None
-        self._sessions = SessionServiceApi(agent_runtime) if agent_runtime is not None else None
+        self._events = events or RuntimeEventBus()
+        self._sse_heartbeat_s = sse_heartbeat_s
+        self._sse_tasks: set[asyncio.Task[None]] = set()
+        self._agents = (
+            AgentService(agent_runtime, self._events) if agent_runtime is not None else None
+        )
+        self._approvals = (
+            ApprovalService(agent_runtime, self._events) if agent_runtime is not None else None
+        )
+        self._sessions = (
+            SessionServiceApi(agent_runtime, self._events) if agent_runtime is not None else None
+        )
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -83,6 +96,12 @@ class RuntimeApi:
             await self._server.wait_closed()
             self._server = None
             self.port = None
+        tasks = tuple(self._sse_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._events.close()
 
     # --- HTTP plumbing -------------------------------------------------
     async def _handle(
@@ -96,6 +115,21 @@ class RuntimeApi:
                 await self._write_json(writer, 400, {"code": "bad_request"})
                 return
             method, path, query, headers, body = request
+            if method == "GET" and path == "/api/v1/events":
+                auth = self._authenticate(headers)
+                if isinstance(auth, tuple):
+                    await self._write_json(writer, auth[0], auth[1])
+                    return
+                version_error = self._check_version(headers)
+                if version_error is not None:
+                    await self._write_json(writer, version_error[0], version_error[1])
+                    return
+                scope_error = self._require_scope(auth, SCOPE_EVENTS_READ)
+                if scope_error is not None:
+                    await self._write_json(writer, scope_error[0], scope_error[1])
+                    return
+                await self._serve_events(reader, writer)
+                return
             status, payload = await self._route(method, path, query, headers, body)
         except Exception:
             status, payload = 500, {"code": "internal_error"}
@@ -239,6 +273,78 @@ class RuntimeApi:
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _serve_events(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        subscription = await self._events.subscribe()
+        task = asyncio.current_task()
+        if task is not None:
+            self._sse_tasks.add(task)
+        disconnect = asyncio.create_task(self._wait_disconnect(reader))
+        try:
+            header = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: keep-alive\r\n"
+                "X-Accel-Buffering: no\r\n"
+                f"{API_HEADER}: {API_VERSION}\r\n"
+                "\r\n"
+            ).encode("latin-1")
+            writer.write(header + b": connected\n\n")
+            await writer.drain()
+            while True:
+                get_task = asyncio.create_task(subscription.get())
+                done, _ = await asyncio.wait(
+                    {get_task, disconnect},
+                    timeout=self._sse_heartbeat_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect in done:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    break
+                if get_task in done:
+                    event = get_task.result()
+                    if event is None:
+                        break
+                    await self._write_sse_event(writer, event)
+                else:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    writer.write(b": heartbeat\n\n")
+                    await writer.drain()
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            disconnect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnect
+            await subscription.aclose()
+            if task is not None:
+                self._sse_tasks.discard(task)
+
+    async def _write_sse_event(
+        self,
+        writer: asyncio.StreamWriter,
+        event: RuntimeEvent,
+    ) -> None:
+        data = json.dumps(event.to_payload(), ensure_ascii=False, separators=(",", ":"))
+        frame = f"id: {event.event_id}\nevent: {event.type}\ndata: {data}\n\n"
+        writer.write(frame.encode("utf-8"))
+        await writer.drain()
+
+    @staticmethod
+    async def _wait_disconnect(reader: asyncio.StreamReader) -> None:
+        while await reader.read(1):
+            pass
 
     async def _route_approvals(
         self,

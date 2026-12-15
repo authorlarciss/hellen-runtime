@@ -27,6 +27,7 @@ from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.archive_http import serve_archive
+from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
@@ -61,12 +62,15 @@ class Runtime:
         responder: IResponder | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
+        sse_heartbeat_s: float = 15.0,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._sse_heartbeat_s = sse_heartbeat_s
         self._models: tuple[dict[str, object], ...] = ()
         self._tools: tuple[dict[str, object], ...] = ()
+        self._events = RuntimeEventBus()
         if token_registry is not None and client_tokens is not None:
             raise ValueError("pass token_registry or client_tokens, not both")
         self.token = (
@@ -157,6 +161,8 @@ class Runtime:
                 models=self._models,
                 tools=self._tools,
                 token_registry=self._token_registry,
+                events=self._events,
+                sse_heartbeat_s=self._sse_heartbeat_s,
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
@@ -268,6 +274,13 @@ class Runtime:
             return await self._leases.status(session_id)
 
         return await self._call_on_loop(call())
+
+    @property
+    def events(self) -> RuntimeEventBus:
+        return self._events
+
+    async def publish_event(self, event_type: str, data: dict[str, object]) -> object:
+        return await self._call_on_loop(self._events.publish(event_type, data))
 
     def stop(self) -> None:
         for server in self._servers:

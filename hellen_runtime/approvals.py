@@ -11,6 +11,8 @@ from hellen_harness.psi.contracts.alpha import (
 )
 from hellen_harness.psi.core import AgentRuntime
 
+from hellen_runtime.events import RuntimeEventBus
+
 
 class ApprovalApiError(Exception):
     code = "approval_error"
@@ -40,8 +42,13 @@ class ApprovalConflictError(ApprovalApiError):
 class ApprovalService:
     """list/get/approve/deny over AgentRuntime; no approval state stored here."""
 
-    def __init__(self, runtime: AgentRuntime) -> None:
+    def __init__(self, runtime: AgentRuntime, event_bus: RuntimeEventBus | None = None) -> None:
         self._runtime = runtime
+        self._events = event_bus
+
+    async def _emit(self, event_type: str, data: dict[str, object]) -> None:
+        if self._events is not None:
+            await self._events.publish(event_type, data)
 
     async def list(self, *, status: str | None = None) -> list[dict[str, object]]:
         approvals = await self._runtime.list_approvals()
@@ -62,7 +69,9 @@ class ApprovalService:
             if "already" in str(error).lower():
                 raise ApprovalConflictError(str(error)) from error
             raise ApprovalApiError(str(error), code="policy_denied", status=403) from error
-        return _payload(approval)
+        payload = _payload(approval)
+        await self._emit("approval.decided", payload)
+        return payload
 
     async def deny(self, approval_id: str, *, reason: str = "") -> dict[str, object]:
         try:
@@ -73,7 +82,9 @@ class ApprovalService:
             if "already" in str(error).lower():
                 raise ApprovalConflictError(str(error)) from error
             raise ApprovalApiError(str(error), code="policy_denied", status=403) from error
-        return _payload(approval)
+        payload = _payload(approval)
+        await self._emit("approval.decided", payload)
+        return payload
 
     async def _find(self, approval_id: str) -> Approval:
         for approval in await self._runtime.list_approvals():
