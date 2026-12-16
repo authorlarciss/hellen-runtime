@@ -22,6 +22,8 @@ from hellen_runtime.tokens import SCOPE_APPROVAL_WRITE as SCOPE_APPROVAL_WRITE
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ as SCOPE_ARCHIVE_READ
 from hellen_runtime.tokens import SCOPE_ARCHIVE_WRITE as SCOPE_ARCHIVE_WRITE
 from hellen_runtime.tokens import SCOPE_EVENTS_READ as SCOPE_EVENTS_READ
+from hellen_runtime.tokens import SCOPE_ROLES_READ as SCOPE_ROLES_READ
+from hellen_runtime.tokens import SCOPE_ROLES_WRITE as SCOPE_ROLES_WRITE
 from hellen_runtime.tokens import SCOPE_SESSIONS_READ as SCOPE_SESSIONS_READ
 from hellen_runtime.tokens import SCOPE_SESSIONS_WRITE as SCOPE_SESSIONS_WRITE
 from hellen_runtime.tokens import ClientToken as ClientToken
@@ -49,6 +51,8 @@ __all__ = [
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
     "SCOPE_EVENTS_READ",
+    "SCOPE_ROLES_READ",
+    "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",
     "SCOPE_SESSIONS_WRITE",
     "SessionBusyError",

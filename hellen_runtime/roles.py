@@ -5,18 +5,144 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from hellen_axis.psi.contracts.alpha import Entity
+from hellen_harness.psi.contracts.alpha import RoleSpec
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.iota import facet_to_data
 
 
+class RoleApiError(Exception):
+    code = "bad_request"
+    http_status = 400
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+
+    def to_problem(self) -> dict[str, object]:
+        return {"code": self.code, "message": str(self)}
+
+
 class RoleServiceApi:
-    """Serialize role entities for runtime UI/API."""
+    """Serialize and write role entities for runtime UI/API."""
 
     def __init__(self, runtime: AgentRuntime) -> None:
         self._runtime = runtime
 
     async def list_roles(self) -> list[dict[str, object]]:
         return [_role_payload(role) for role in await self._runtime.list_roles()]
+
+    async def create(self, payload: dict[str, object]) -> dict[str, object]:
+        spec = _role_spec(payload, path_id=None)
+        entity = await self._runtime.put_role(spec)
+        return _role_payload(entity)
+
+    async def update(self, role_id: str, payload: dict[str, object]) -> dict[str, object]:
+        spec = _role_spec(payload, path_id=role_id)
+        entity = await self._runtime.put_role(spec)
+        return _role_payload(entity)
+
+
+ROLE_FIELDS = frozenset(
+    {
+        "id",
+        "model",
+        "tools",
+        "max_depth",
+        "interrupt",
+        "budget_turns",
+        "budget_tokens",
+        "persona",
+        "cwd",
+        "role_version",
+        "extends",
+    }
+)
+
+
+def _role_spec(payload: dict[str, object], *, path_id: str | None) -> RoleSpec:
+    if not isinstance(payload, dict):
+        raise RoleApiError("role body must be an object")
+    unknown = set(payload) - ROLE_FIELDS
+    if unknown:
+        raise RoleApiError(f"unknown role fields: {sorted(unknown)}")
+    if path_id is not None:
+        body_id = payload.get("id")
+        if body_id is not None and body_id != path_id:
+            raise RoleApiError("role id mismatch", code="id_mismatch")
+        role_id = path_id
+    else:
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise RoleApiError("id must be a non-empty string")
+        role_id = raw_id
+    if not role_id.strip():
+        raise RoleApiError("id must be a non-empty string")
+    raw_model = payload.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise RoleApiError("model must be a non-empty string")
+    tools = _tools(payload.get("tools", ()))
+    max_depth = _non_negative_int(payload.get("max_depth", 0), "max_depth")
+    interrupt = payload.get("interrupt", True)
+    if not isinstance(interrupt, bool):
+        raise RoleApiError("interrupt must be a boolean")
+    budget_turns = _optional_positive_int(payload.get("budget_turns"), "budget_turns")
+    budget_tokens = _optional_positive_int(payload.get("budget_tokens"), "budget_tokens")
+    persona = _string(payload.get("persona", ""), "persona")
+    cwd = _string(payload.get("cwd", ""), "cwd")
+    role_version = payload.get("role_version", "1")
+    if not isinstance(role_version, str) or not role_version.strip():
+        raise RoleApiError("role_version must be a non-empty string")
+    extends = payload.get("extends")
+    if extends is not None and not isinstance(extends, str):
+        raise RoleApiError("extends must be a string or null")
+    try:
+        return RoleSpec(
+            id=role_id,
+            model=raw_model,
+            tools=tools,
+            max_depth=max_depth,
+            interrupt=interrupt,
+            budget_turns=budget_turns,
+            budget_tokens=budget_tokens,
+            persona=persona,
+            cwd=cwd,
+            role_version=role_version,
+            extends=extends,
+        )
+    except (TypeError, ValueError) as error:
+        raise RoleApiError(str(error)) from error
+
+
+def _tools(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list | tuple):
+        raise RoleApiError("tools must be a list of strings")
+    tools: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise RoleApiError("tools must contain non-empty strings")
+        tools.append(item)
+    return tuple(tools)
+
+
+def _non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RoleApiError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _optional_positive_int(value: object, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise RoleApiError(f"{name} must be a positive integer or null")
+    return value
+
+
+def _string(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise RoleApiError(f"{name} must be a string")
+    return value
 
 
 def _role_payload(entity: Entity) -> dict[str, object]:
@@ -80,4 +206,4 @@ def _bool(facets: Mapping[str, Sequence[object]], axis: str) -> bool | None:
     return values[0] == "true"
 
 
-__all__ = ["RoleServiceApi"]
+__all__ = ["ROLE_FIELDS", "RoleApiError", "RoleServiceApi"]

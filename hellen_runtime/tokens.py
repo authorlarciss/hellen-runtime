@@ -16,6 +16,8 @@ SCOPE_APPROVAL_WRITE = "approval.write"
 SCOPE_EVENTS_READ = "events.read"
 SCOPE_ARCHIVE_READ = "archive.read"
 SCOPE_ARCHIVE_WRITE = "archive.write"
+SCOPE_ROLES_READ = "roles.read"
+SCOPE_ROLES_WRITE = "roles.write"
 ALL_SCOPES = frozenset(
     {
         SCOPE_SESSIONS_READ,
@@ -28,6 +30,8 @@ ALL_SCOPES = frozenset(
         SCOPE_EVENTS_READ,
         SCOPE_ARCHIVE_READ,
         SCOPE_ARCHIVE_WRITE,
+        SCOPE_ROLES_READ,
+        SCOPE_ROLES_WRITE,
     }
 )
 
@@ -131,6 +135,8 @@ __all__ = [
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
     "SCOPE_EVENTS_READ",
+    "SCOPE_ROLES_READ",
+    "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",
     "SCOPE_SESSIONS_WRITE",
 ]

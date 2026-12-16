@@ -19,6 +19,7 @@ from hellen_harness.psi.contracts.alpha import (
     PolicyDeniedError,
     ResponderError,
     RoleNotFoundError,
+    RoleStoreError,
     SessionBusyError,
     SessionExistsError,
     SessionNotFoundError,
@@ -35,7 +36,7 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
-from hellen_runtime.roles import RoleServiceApi
+from hellen_runtime.roles import RoleApiError, RoleServiceApi
 from hellen_runtime.sessions import SessionApiError, SessionServiceApi, stream_event_payload
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
@@ -45,6 +46,8 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL_WRITE,
     SCOPE_ARCHIVE_READ,
     SCOPE_EVENTS_READ,
+    SCOPE_ROLES_READ,
+    SCOPE_ROLES_WRITE,
     SCOPE_SESSIONS_READ,
     SCOPE_SESSIONS_WRITE,
     ClientToken,
@@ -318,7 +321,7 @@ class RuntimeApi:
             }
 
         if path == "/api/v1/roles" or path.startswith("/api/v1/roles/"):
-            return await self._route_roles(method, path, auth)
+            return await self._route_roles(method, path, body, auth)
 
         if path == "/api/v1/approvals" or path.startswith("/api/v1/approvals/"):
             return await self._route_approvals(method, path, query, body, auth)
@@ -653,18 +656,41 @@ class RuntimeApi:
         self,
         method: str,
         path: str,
+        body: bytes,
         principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
-        if path != "/api/v1/roles":
-            return 404, {"code": "not_found"}
-        if method != "GET":
-            return 405, {"code": "method_not_allowed"}
-        if self._roles is None:
+        service = self._roles
+        if service is None:
             return 503, {"code": "roles_unavailable", "message": "agent runtime is not configured"}
-        scope_error = self._require_scope(principal, SCOPE_SESSIONS_READ)
-        if scope_error is not None:
-            return scope_error
-        return 200, {"roles": await self._roles.list_roles()}
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[2] != "roles":
+            return 404, {"code": "not_found"}
+        try:
+            if len(parts) == 3:
+                if method == "GET":
+                    if not (
+                        principal.has_scope(SCOPE_ROLES_READ)
+                        or principal.has_scope(SCOPE_SESSIONS_READ)
+                    ):
+                        return self._forbidden_scope(principal, SCOPE_ROLES_READ)
+                    return 200, {"roles": await service.list_roles()}
+                if method == "POST":
+                    if not principal.has_scope(SCOPE_ROLES_WRITE):
+                        return self._forbidden_scope(principal, SCOPE_ROLES_WRITE)
+                    return 201, await service.create(_json_body(body))
+                return 405, {"code": "method_not_allowed"}
+            role_id = parts[3]
+            if len(parts) == 4 and method == "PUT":
+                if not principal.has_scope(SCOPE_ROLES_WRITE):
+                    return self._forbidden_scope(principal, SCOPE_ROLES_WRITE)
+                return 200, await service.update(role_id, _json_body(body))
+            return 405, {"code": "method_not_allowed"}
+        except RoleApiError as error:
+            return error.http_status, error.to_problem()
+        except RoleStoreError as error:
+            return 400, {"code": "role_rejected", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
 
     async def _route_approvals(
         self,
