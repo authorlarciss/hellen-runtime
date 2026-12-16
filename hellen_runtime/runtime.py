@@ -18,17 +18,21 @@ from hellen_agora.delta.public.axis_storage import StorageAdapter
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
-from hellen_harness.psi.contracts.alpha import IModelProvider
+from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
 from hellen_harness.psi.contracts.beta import AgentStore, ModelRegistry
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
+from hellen_storage.delta.public.blob_store import FileBlobStore
+from hellen_storage.psi.contracts.alpha import IBlobStore
 from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
+from hellen_runtime.blobs import MAX_BLOB_BYTES
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
+from hellen_runtime.image_config import ImageConfig
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
@@ -74,6 +78,12 @@ class Runtime:
         max_output: int | None = None,
         model_tokenizer: str | None = None,
         tokenizer: str | None = None,
+        blob_store: IBlobStore | None = None,
+        blob_max_bytes: int | None = None,
+        image_backend: ImageBackend | None = None,
+        image_url: str | None = None,
+        image_api_key: str | None = None,
+        image_timeout: float | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -82,6 +92,25 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
+        if self._blob_max_bytes < 1:
+            raise ValueError("blob_max_bytes must be positive")
+        self._blob_store: IBlobStore = (
+            blob_store
+            if blob_store is not None
+            else FileBlobStore(self.data_dir, max_blob_size=self._blob_max_bytes)
+        )
+        self._image_backend: ImageBackend | None = image_backend
+        self._image_config: ImageConfig | None = None
+        if self._image_backend is None:
+            self._image_config = ImageConfig.from_sources(
+                os.environ,
+                image_url=image_url,
+                image_api_key=image_api_key,
+                image_timeout=image_timeout,
+            )
+            if self._image_config.configured:
+                self._image_backend = self._image_config.make_backend()
         self._model_settings_store = ModelSettingsStore(self.data_dir)
         file_model_settings = self._model_settings_store.load()
         self._model_config = ModelConfig.from_sources(
@@ -142,6 +171,7 @@ class Runtime:
             "models",
             "model.settings",
             "tools",
+            "blobs",
             "archive",
             "archive.entities",
         )
@@ -173,6 +203,8 @@ class Runtime:
             responder=self._responder,
             model_provider=self._model_provider,
             model_registry=self._model_registry,
+            blob_store=self._blob_store,
+            image_backend=self._image_backend,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():
@@ -223,6 +255,8 @@ class Runtime:
                 model_settings_store=self._model_settings_store,
                 model_config=self._model_config,
                 model_provider_id=self._model_provider_id,
+                blob_store=self._blob_store,
+                blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -328,6 +362,10 @@ class Runtime:
             return await self._leases.status(session_id)
 
         return await self._call_on_loop(call())
+
+    @property
+    def blob_store(self) -> IBlobStore:
+        return self._blob_store
 
     @property
     def events(self) -> RuntimeEventBus:

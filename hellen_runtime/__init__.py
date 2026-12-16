@@ -5,6 +5,8 @@ from __future__ import annotations
 from hellen_runtime.api import API_HEADER as API_HEADER
 from hellen_runtime.api import API_VERSION as API_VERSION
 from hellen_runtime.api import RuntimeApi as RuntimeApi
+from hellen_runtime.blobs import MAX_BLOB_BYTES as MAX_BLOB_BYTES
+from hellen_runtime.blobs import BlobService as BlobService
 from hellen_runtime.harness_lease import RuntimeLeaseBackend as RuntimeLeaseBackend
 from hellen_runtime.lease import LeaseError as LeaseError
 from hellen_runtime.lease import LeaseLostError as LeaseLostError
@@ -24,6 +26,8 @@ from hellen_runtime.tokens import SCOPE_APPROVAL_READ as SCOPE_APPROVAL_READ
 from hellen_runtime.tokens import SCOPE_APPROVAL_WRITE as SCOPE_APPROVAL_WRITE
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ as SCOPE_ARCHIVE_READ
 from hellen_runtime.tokens import SCOPE_ARCHIVE_WRITE as SCOPE_ARCHIVE_WRITE
+from hellen_runtime.tokens import SCOPE_BLOBS_READ as SCOPE_BLOBS_READ
+from hellen_runtime.tokens import SCOPE_BLOBS_WRITE as SCOPE_BLOBS_WRITE
 from hellen_runtime.tokens import SCOPE_EVENTS_READ as SCOPE_EVENTS_READ
 from hellen_runtime.tokens import SCOPE_MODEL_READ as SCOPE_MODEL_READ
 from hellen_runtime.tokens import SCOPE_MODEL_WRITE as SCOPE_MODEL_WRITE
@@ -43,6 +47,8 @@ __all__ = [
     "ClientToken",
     "LeaseError",
     "LeaseLostError",
+    "MAX_BLOB_BYTES",
+    "BlobService",
     "ModelConfig",
     "ModelSettings",
     "ModelSettingsError",
@@ -60,6 +66,8 @@ __all__ = [
     "SCOPE_ARCHIVE_WRITE",
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
+    "SCOPE_BLOBS_READ",
+    "SCOPE_BLOBS_WRITE",
     "SCOPE_EVENTS_READ",
     "SCOPE_MODEL_READ",
     "SCOPE_MODEL_WRITE",

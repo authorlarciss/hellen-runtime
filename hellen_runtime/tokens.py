@@ -22,6 +22,8 @@ SCOPE_MODEL_READ = "model.read"
 SCOPE_MODEL_WRITE = "model.write"
 SCOPE_SETTINGS_READ = "settings.read"
 SCOPE_SETTINGS_WRITE = "settings.write"
+SCOPE_BLOBS_READ = "blobs.read"
+SCOPE_BLOBS_WRITE = "blobs.write"
 ALL_SCOPES = frozenset(
     {
         SCOPE_SESSIONS_READ,
@@ -40,6 +42,8 @@ ALL_SCOPES = frozenset(
         SCOPE_MODEL_WRITE,
         SCOPE_SETTINGS_READ,
         SCOPE_SETTINGS_WRITE,
+        SCOPE_BLOBS_READ,
+        SCOPE_BLOBS_WRITE,
     }
 )
 
@@ -147,6 +151,8 @@ __all__ = [
     "SCOPE_MODEL_WRITE",
     "SCOPE_SETTINGS_READ",
     "SCOPE_SETTINGS_WRITE",
+    "SCOPE_BLOBS_READ",
+    "SCOPE_BLOBS_WRITE",
     "SCOPE_ROLES_READ",
     "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",

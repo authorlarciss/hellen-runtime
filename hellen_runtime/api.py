@@ -28,12 +28,14 @@ from hellen_harness.psi.contracts.alpha import (
 )
 from hellen_harness.psi.contracts.beta import AgentStore
 from hellen_harness.psi.core import AgentRuntime
+from hellen_storage.psi.contracts.alpha import IBlobStore
 
 from hellen_runtime.agents import (
     AgentApiError,
     AgentService,
 )
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
+from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
@@ -51,6 +53,8 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL_READ,
     SCOPE_APPROVAL_WRITE,
     SCOPE_ARCHIVE_READ,
+    SCOPE_BLOBS_READ,
+    SCOPE_BLOBS_WRITE,
     SCOPE_EVENTS_READ,
     SCOPE_MODEL_READ,
     SCOPE_MODEL_WRITE,
@@ -67,6 +71,10 @@ from hellen_runtime.tokens import (
 API_VERSION = "1"
 API_HEADER = "X-Hellen-Api"
 MAX_REQUEST_BYTES = 64 * 1024
+
+
+class _RequestTooLarge(Exception):
+    pass
 
 
 class RuntimeApi:
@@ -86,6 +94,8 @@ class RuntimeApi:
         model_settings_store: ModelSettingsStore | None = None,
         model_config: ModelConfig | None = None,
         model_provider_id: str = "echo",
+        blob_store: IBlobStore | None = None,
+        blob_max_bytes: int = MAX_BLOB_BYTES,
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
         events: RuntimeEventBus | None = None,
@@ -126,6 +136,14 @@ class RuntimeApi:
             )
             if model_settings_store is not None
             else None
+        )
+        self._blobs = (
+            BlobService(blob_store, max_bytes=blob_max_bytes) if blob_store is not None else None
+        )
+        self._blob_max_bytes = blob_max_bytes
+        self._blob_request_limit = max(
+            MAX_REQUEST_BYTES,
+            (blob_max_bytes * 4 // 3) + 8192,
         )
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._server: asyncio.Server | None = None
@@ -169,7 +187,15 @@ class RuntimeApi:
         if task is not None:
             self._connection_tasks.add(task)
         try:
-            request = await self._read_request(reader)
+            try:
+                request = await self._read_request(reader)
+            except _RequestTooLarge:
+                await self._write_json(
+                    writer,
+                    413,
+                    {"code": "payload_too_large", "message": "request body too large"},
+                )
+                return
             if request is None:
                 await self._write_json(writer, 400, {"code": "bad_request"})
                 return
@@ -188,6 +214,9 @@ class RuntimeApi:
                     await self._write_json(writer, scope_error[0], scope_error[1])
                     return
                 await self._serve_events(reader, writer)
+                return
+            if path == "/api/v1/blobs" or path.startswith("/api/v1/blobs/"):
+                await self._serve_blob_request(writer, method, path, headers, body)
                 return
             if path == "/api/v1/entities" or path.startswith("/api/v1/entities/"):
                 await self._serve_archive_request(writer, method, path, query, headers)
@@ -250,10 +279,13 @@ class RuntimeApi:
             key, value = line.split(":", 1)
             headers[key.strip().lower()] = value.strip()
         length = int(headers.get("content-length", "0"))
-        if length < 0 or length > MAX_REQUEST_BYTES:
-            return None
-        body = await reader.readexactly(length) if length else b""
         parsed = urlparse(target)
+        limit = self._blob_request_limit if parsed.path == "/api/v1/blobs" else MAX_REQUEST_BYTES
+        if length < 0:
+            return None
+        if length > limit:
+            raise _RequestTooLarge
+        body = await reader.readexactly(length) if length else b""
         return method, parsed.path, parse_qs(parsed.query), headers, body
 
     async def _write_json(
@@ -286,6 +318,7 @@ class RuntimeApi:
             404: "Not Found",
             405: "Method Not Allowed",
             409: "Conflict",
+            413: "Payload Too Large",
             500: "Internal Server Error",
         }.get(status, "Error")
         head = (
@@ -383,6 +416,112 @@ class RuntimeApi:
                 "message": f"{API_HEADER}: {API_VERSION} required",
             }
         return None
+
+    async def _serve_blob_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> None:
+        auth = self._authenticate(headers)
+        if isinstance(auth, tuple):
+            await self._write_json(writer, auth[0], auth[1])
+            return
+        version_error = self._check_version(headers)
+        if version_error is not None:
+            await self._write_json(writer, version_error[0], version_error[1])
+            return
+        service = self._blobs
+        if service is None:
+            await self._write_json(
+                writer,
+                503,
+                {"code": "blobs_unavailable", "message": "blob store is not configured"},
+            )
+            return
+        parts = [part for part in path.split("/") if part]
+        is_meta = len(parts) == 5 and parts[4] == "meta"
+        if len(parts) not in {3, 4, 5} or parts[2] != "blobs":
+            await self._write_json(writer, 404, {"code": "not_found"})
+            return
+        if len(parts) == 3:
+            if method != "POST":
+                await self._write_json(writer, 405, {"code": "method_not_allowed"})
+                return
+            if not auth.has_scope(SCOPE_BLOBS_WRITE):
+                await self._write_json(
+                    writer,
+                    *self._forbidden_scope(auth, SCOPE_BLOBS_WRITE),
+                )
+                return
+            try:
+                payload = _json_body(body)
+                result = await service.put(payload)
+            except BlobApiError as error:
+                await self._write_json(writer, error.http_status, error.to_problem())
+                return
+            except (TypeError, ValueError) as error:
+                await self._write_json(
+                    writer,
+                    400,
+                    {"code": "bad_request", "message": str(error)},
+                )
+                return
+            await self._write_json(
+                writer,
+                201,
+                result,
+                headers={"Location": f"/api/v1/blobs/{result['sha256']}"},
+            )
+            return
+        if method != "GET":
+            await self._write_json(writer, 405, {"code": "method_not_allowed"})
+            return
+        if not auth.has_scope(SCOPE_BLOBS_READ):
+            await self._write_json(
+                writer,
+                *self._forbidden_scope(auth, SCOPE_BLOBS_READ),
+            )
+            return
+        sha256 = parts[3]
+        if is_meta:
+            try:
+                result = await service.meta(sha256)
+            except BlobApiError as error:
+                await self._write_json(writer, error.http_status, error.to_problem())
+                return
+            await self._write_json(writer, 200, result)
+            return
+        if len(parts) == 5:
+            await self._write_json(writer, 404, {"code": "not_found"})
+            return
+        try:
+            ref, data = await service.get(sha256)
+        except BlobApiError as error:
+            await self._write_json(writer, error.http_status, error.to_problem())
+            return
+        await self._write_bytes(writer, 200, data, ref.media_type)
+
+    async def _write_bytes(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        data: bytes,
+        content_type: str,
+    ) -> None:
+        reason = {200: "OK", 206: "Partial Content"}.get(status, "OK")
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(data)}\r\n"
+            f"{API_HEADER}: {API_VERSION}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("latin-1")
+        writer.write(head + data)
+        await writer.drain()
 
     async def _serve_archive_request(
         self,
