@@ -45,7 +45,13 @@ from hellen_runtime.model_settings import (
     ModelSettingsStore,
 )
 from hellen_runtime.roles import RoleApiError, RoleServiceApi
-from hellen_runtime.sessions import SessionApiError, SessionServiceApi, stream_event_payload
+from hellen_runtime.sessions import (
+    SessionApiError,
+    SessionServiceApi,
+    parse_attachments,
+    parse_blocks,
+    stream_event_payload,
+)
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
     SCOPE_AGENTS_WRITE,
@@ -125,7 +131,13 @@ class RuntimeApi:
             ApprovalService(agent_runtime, self._events) if agent_runtime is not None else None
         )
         self._sessions = (
-            SessionServiceApi(agent_runtime, self._events) if agent_runtime is not None else None
+            SessionServiceApi(
+                agent_runtime,
+                self._events,
+                blob_store=blob_store,
+            )
+            if agent_runtime is not None
+            else None
         )
         self._roles = RoleServiceApi(agent_runtime) if agent_runtime is not None else None
         self._model_settings = (
@@ -615,6 +627,12 @@ class RuntimeApi:
                     "approval_id must be a non-empty string or null",
                 )
                 return
+            try:
+                attachments = parse_attachments(payload.get("attachments"))
+                blocks = parse_blocks(payload.get("blocks"))
+            except SessionApiError as error:
+                await self._write_chat_error(writer, session_id, error.code, str(error))
+                return
             service = self._sessions
             if service is None:
                 await self._write_chat_error(
@@ -624,7 +642,13 @@ class RuntimeApi:
                     "agent runtime is not configured",
                 )
                 return
-            iterator = service.stream(session_id, text, approval_id=approval_id)
+            iterator = service.stream(
+                session_id,
+                text,
+                approval_id=approval_id,
+                attachments=attachments,
+                blocks=blocks,
+            )
             seq = 0
             while True:
                 next_task = asyncio.create_task(iterator.__anext__())
@@ -736,6 +760,8 @@ class RuntimeApi:
             return "session_busy", str(error), None
         if isinstance(error, LeaseMismatchError):
             return "lease_lost", str(error), None
+        if isinstance(error, SessionApiError):
+            return error.code, str(error), error.extra or None
         if isinstance(error, ResponderError):
             return "responder_error", str(error), None
         if isinstance(error, AgentError):

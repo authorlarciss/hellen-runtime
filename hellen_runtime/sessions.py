@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 from hellen_alphabet.psi.contracts.alpha import Actor
 from hellen_harness.psi.contracts.alpha import (
     ApprovalRequiredError,
+    BlobRefBlock,
     Budget,
     ChatResult,
+    ContentBlock,
     ContextMode,
     Session,
     SessionId,
@@ -23,14 +25,17 @@ from hellen_harness.psi.contracts.alpha import (
     ToolStep,
     Turn,
     TurnId,
+    blocks_from_data,
 )
 from hellen_harness.psi.core import AgentRuntime
+from hellen_storage.psi.contracts.alpha import BlobRef, IBlobStore
+from hellen_storage.psi.contracts.delta import BlobError
 
 from hellen_runtime.events import RuntimeEventBus
 
 
 class SessionApiError(Exception):
-    code = "session_error"
+    code = "bad_request"
     http_status = 400
 
     def __init__(
@@ -55,9 +60,15 @@ class SessionApiError(Exception):
 class SessionServiceApi:
     """Thin JSON-facing wrapper around AgentRuntime session/chat methods."""
 
-    def __init__(self, runtime: AgentRuntime, event_bus: RuntimeEventBus | None = None) -> None:
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        event_bus: RuntimeEventBus | None = None,
+        blob_store: IBlobStore | None = None,
+    ) -> None:
         self._runtime = runtime
         self._events = event_bus
+        self._blob_store = blob_store
 
     async def _emit(self, event_type: str, data: dict[str, object]) -> None:
         if self._events is not None:
@@ -190,15 +201,20 @@ class SessionServiceApi:
         text: str,
         *,
         approval_id: str | None = None,
+        attachments: tuple[BlobRef, ...] = (),
+        blocks: tuple[ContentBlock, ...] = (),
     ) -> AsyncGenerator[StreamEvent]:
-        """Потоковый чат через AgentRuntime.stream с tool_loop и approval_id."""
+        """Потоковый чат через AgentRuntime.stream с tool_loop/attachments/blocks."""
         final_turn: Turn | None = None
+        await self._validate_blob_refs(attachments, blocks)
         try:
             async for event in self._runtime.stream(
                 SessionId(session_id),
                 text,
                 actor=Actor.USER,
                 approval_id=approval_id,
+                blocks=blocks,
+                attachments=attachments,
                 tool_loop=self._runtime.tool_loop,
             ):
                 if event.kind is StreamKind.DONE and event.turn is not None:
@@ -229,17 +245,44 @@ class SessionServiceApi:
                 },
             )
 
+    async def _validate_blob_refs(
+        self,
+        attachments: tuple[BlobRef, ...],
+        blocks: tuple[ContentBlock, ...],
+    ) -> None:
+        if self._blob_store is None:
+            return
+        refs = list(attachments)
+        refs.extend(block.blob_ref for block in blocks if isinstance(block, BlobRefBlock))
+        for ref in refs:
+            try:
+                stored = await self._blob_store.stat(ref.sha256)
+            except (BlobError, ValueError) as error:
+                raise SessionApiError(str(error), code="bad_request") from error
+            if stored is None:
+                raise SessionApiError("attachment blob not found", code="bad_request")
+            if stored != ref:
+                raise SessionApiError(
+                    "attachment blob metadata mismatch",
+                    code="bad_request",
+                )
+
     async def send(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
             raise SessionApiError("text is required")
         approval_id = _optional_str(payload.get("approval_id"), "approval_id")
+        attachments = parse_attachments(payload.get("attachments"))
+        blocks = parse_blocks(payload.get("blocks"))
+        await self._validate_blob_refs(attachments, blocks)
         try:
-            result = await self._runtime.sessions.send(
+            result = await self._runtime.send(
                 SessionId(session_id),
                 text,
                 actor=Actor.USER,
                 approval_id=approval_id,
+                blocks=blocks,
+                attachments=attachments,
             )
         except ApprovalRequiredError as error:
             await self._emit(
@@ -258,6 +301,55 @@ class SessionServiceApi:
             },
         )
         return payload
+
+
+def _blob_ref_data(ref: BlobRef) -> dict[str, object]:
+    return {
+        "sha256": ref.sha256,
+        "media_type": ref.media_type,
+        "size": ref.size,
+        "uri": f"blob://{ref.sha256}",
+    }
+
+
+def parse_attachments(raw: object) -> tuple[BlobRef, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SessionApiError("attachments must be a list")
+    refs: list[BlobRef] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SessionApiError("attachment must be an object")
+        nested = item.get("blob_ref")
+        data = nested if isinstance(nested, dict) else item
+        sha256 = data.get("sha256")
+        media_type = data.get("media_type")
+        size = data.get("size")
+        if not isinstance(sha256, str) or not isinstance(media_type, str):
+            raise SessionApiError("attachment sha256/media_type must be strings")
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise SessionApiError("attachment size must be an integer")
+        try:
+            refs.append(BlobRef(sha256=sha256, media_type=media_type, size=size))
+        except (TypeError, ValueError) as error:
+            raise SessionApiError(f"invalid attachment: {error}") from error
+    return tuple(refs)
+
+
+def parse_blocks(raw: object) -> tuple[ContentBlock, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SessionApiError("blocks must be a list")
+    if not all(isinstance(item, dict) for item in raw):
+        raise SessionApiError("block must be an object")
+    if any("data_base64" in item for item in raw if isinstance(item, dict)):
+        raise SessionApiError("blocks must not carry inline bytes/base64")
+    try:
+        return blocks_from_data(cast(list[Mapping[str, Any]], raw))
+    except (KeyError, TypeError, ValueError) as error:
+        raise SessionApiError(f"invalid blocks: {error}") from error
 
 
 def _required_str(value: object, name: str) -> str:
@@ -325,6 +417,7 @@ def _turn_payload(turn: Turn) -> dict[str, object]:
         "parent_id": str(turn.parent_id) if turn.parent_id is not None else None,
         "branch": turn.branch,
         "frame_id": turn.frame_id,
+        "attachments": [_blob_ref_data(ref) for ref in turn.attachments],
     }
 
 
@@ -373,9 +466,11 @@ def _summary_payload(summary: Summary) -> dict[str, object]:
 
 def _chat_result_payload(result: ChatResult) -> dict[str, object]:
     tool_loop = result.tool_loop
+    user_turn = _turn_payload(result.user_turn)
     return {
-        "user_turn": _turn_payload(result.user_turn),
+        "user_turn": user_turn,
         "agent_turn": _turn_payload(result.agent_turn),
+        "attachments": user_turn["attachments"],
         "frame_id": result.frame_id,
         "usage": asdict(result.usage) if result.usage is not None else None,
         "tool_steps": [_step_payload(step) for step in result.tool_steps],
@@ -465,4 +560,10 @@ def _safe_json(value: Any) -> Any:
     return value
 
 
-__all__ = ["SessionApiError", "SessionServiceApi", "stream_event_payload"]
+__all__ = [
+    "SessionApiError",
+    "SessionServiceApi",
+    "parse_attachments",
+    "parse_blocks",
+    "stream_event_payload",
+]
