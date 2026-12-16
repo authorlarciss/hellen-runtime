@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import threading
 import uuid
@@ -18,7 +19,7 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import IModelProvider
-from hellen_harness.psi.contracts.beta import AgentStore
+from hellen_harness.psi.contracts.beta import AgentStore, ModelRegistry
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.delta import StorageResolver
@@ -29,6 +30,7 @@ from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
+from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker
 
@@ -60,6 +62,17 @@ class Runtime:
         *,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
+        model_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        model_timeout: float | None = None,
+        timeout: float | None = None,
+        model_context_window: int | None = None,
+        context_window: int | None = None,
+        model_max_output: int | None = None,
+        max_output: int | None = None,
+        model_tokenizer: str | None = None,
+        tokenizer: str | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -68,7 +81,28 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
-        self._model_provider = model_provider
+        self._model_config = ModelConfig.from_sources(
+            os.environ,
+            model_url=model_url,
+            model=model,
+            api_key=api_key,
+            model_timeout=model_timeout,
+            timeout=timeout,
+            model_context_window=model_context_window,
+            context_window=context_window,
+            model_max_output=model_max_output,
+            max_output=max_output,
+            model_tokenizer=model_tokenizer,
+            tokenizer=tokenizer,
+        )
+        self._model_provider: IModelProvider | None = model_provider
+        if self._model_provider is None and self._model_config.configured:
+            self._model_provider = self._model_config.make_provider()
+        self._model_registry: ModelRegistry | None = (
+            ModelRegistry(builtins=[self._model_provider])
+            if self._model_provider is not None
+            else None
+        )
         self._sse_heartbeat_s = sse_heartbeat_s
         self._chat_stream_timeout_s = chat_stream_timeout_s
         self._models: tuple[dict[str, object], ...] = ()
@@ -128,6 +162,7 @@ class Runtime:
             archive_engine=archive_engine,
             responder=self._responder,
             model_provider=self._model_provider,
+            model_registry=self._model_registry,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():

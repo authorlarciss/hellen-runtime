@@ -11,6 +11,7 @@ from hellen_runtime.lease import LeaseLostError as LeaseLostError
 from hellen_runtime.lease import SessionBusyError as SessionBusyError
 from hellen_runtime.lease import SessionLease as SessionLease
 from hellen_runtime.lease import SessionLeaseManager as SessionLeaseManager
+from hellen_runtime.model_config import ModelConfig as ModelConfig
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
 from hellen_runtime.tokens import SCOPE_AGENTS_READ as SCOPE_AGENTS_READ
@@ -33,6 +34,7 @@ __all__ = [
     "ClientToken",
     "LeaseError",
     "LeaseLostError",
+    "ModelConfig",
     "Runtime",
     "RuntimeLeaseBackend",
     "RuntimeApi",
