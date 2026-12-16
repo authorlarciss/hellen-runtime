@@ -12,6 +12,9 @@ from hellen_runtime.lease import SessionBusyError as SessionBusyError
 from hellen_runtime.lease import SessionLease as SessionLease
 from hellen_runtime.lease import SessionLeaseManager as SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig as ModelConfig
+from hellen_runtime.model_settings import ModelSettings as ModelSettings
+from hellen_runtime.model_settings import ModelSettingsError as ModelSettingsError
+from hellen_runtime.model_settings import ModelSettingsStore as ModelSettingsStore
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
 from hellen_runtime.tokens import SCOPE_AGENTS_READ as SCOPE_AGENTS_READ
@@ -22,10 +25,14 @@ from hellen_runtime.tokens import SCOPE_APPROVAL_WRITE as SCOPE_APPROVAL_WRITE
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ as SCOPE_ARCHIVE_READ
 from hellen_runtime.tokens import SCOPE_ARCHIVE_WRITE as SCOPE_ARCHIVE_WRITE
 from hellen_runtime.tokens import SCOPE_EVENTS_READ as SCOPE_EVENTS_READ
+from hellen_runtime.tokens import SCOPE_MODEL_READ as SCOPE_MODEL_READ
+from hellen_runtime.tokens import SCOPE_MODEL_WRITE as SCOPE_MODEL_WRITE
 from hellen_runtime.tokens import SCOPE_ROLES_READ as SCOPE_ROLES_READ
 from hellen_runtime.tokens import SCOPE_ROLES_WRITE as SCOPE_ROLES_WRITE
 from hellen_runtime.tokens import SCOPE_SESSIONS_READ as SCOPE_SESSIONS_READ
 from hellen_runtime.tokens import SCOPE_SESSIONS_WRITE as SCOPE_SESSIONS_WRITE
+from hellen_runtime.tokens import SCOPE_SETTINGS_READ as SCOPE_SETTINGS_READ
+from hellen_runtime.tokens import SCOPE_SETTINGS_WRITE as SCOPE_SETTINGS_WRITE
 from hellen_runtime.tokens import ClientToken as ClientToken
 from hellen_runtime.tokens import RuntimeTokenRegistry as RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker as RuntimeWorker
@@ -37,6 +44,9 @@ __all__ = [
     "LeaseError",
     "LeaseLostError",
     "ModelConfig",
+    "ModelSettings",
+    "ModelSettingsError",
+    "ModelSettingsStore",
     "Runtime",
     "RuntimeLeaseBackend",
     "RuntimeApi",
@@ -51,6 +61,10 @@ __all__ = [
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
     "SCOPE_EVENTS_READ",
+    "SCOPE_MODEL_READ",
+    "SCOPE_MODEL_WRITE",
+    "SCOPE_SETTINGS_READ",
+    "SCOPE_SETTINGS_WRITE",
     "SCOPE_ROLES_READ",
     "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",

@@ -18,6 +18,10 @@ SCOPE_ARCHIVE_READ = "archive.read"
 SCOPE_ARCHIVE_WRITE = "archive.write"
 SCOPE_ROLES_READ = "roles.read"
 SCOPE_ROLES_WRITE = "roles.write"
+SCOPE_MODEL_READ = "model.read"
+SCOPE_MODEL_WRITE = "model.write"
+SCOPE_SETTINGS_READ = "settings.read"
+SCOPE_SETTINGS_WRITE = "settings.write"
 ALL_SCOPES = frozenset(
     {
         SCOPE_SESSIONS_READ,
@@ -32,6 +36,10 @@ ALL_SCOPES = frozenset(
         SCOPE_ARCHIVE_WRITE,
         SCOPE_ROLES_READ,
         SCOPE_ROLES_WRITE,
+        SCOPE_MODEL_READ,
+        SCOPE_MODEL_WRITE,
+        SCOPE_SETTINGS_READ,
+        SCOPE_SETTINGS_WRITE,
     }
 )
 
@@ -135,6 +143,10 @@ __all__ = [
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
     "SCOPE_EVENTS_READ",
+    "SCOPE_MODEL_READ",
+    "SCOPE_MODEL_WRITE",
+    "SCOPE_SETTINGS_READ",
+    "SCOPE_SETTINGS_WRITE",
     "SCOPE_ROLES_READ",
     "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",

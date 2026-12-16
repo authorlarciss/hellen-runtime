@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.delta import AgentResolver
+
+if TYPE_CHECKING:
+    from hellen_runtime.model_settings import ModelSettings
 
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_CONTEXT_WINDOW = 8192
@@ -25,6 +29,7 @@ class ModelConfig:
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output: int = DEFAULT_MAX_OUTPUT
     tokenizer: str | None = DEFAULT_TOKENIZER
+    tools: tuple[str, ...] | bool = ()
 
     @property
     def configured(self) -> bool:
@@ -46,34 +51,56 @@ class ModelConfig:
         max_output: int | None = None,
         model_tokenizer: str | None = None,
         tokenizer: str | None = None,
+        settings: ModelSettings | None = None,
     ) -> ModelConfig:
-        raw_url = model_url if model_url is not None else env.get("HELLEN_MODEL_URL")
-        raw_model = model if model is not None else env.get("HELLEN_MODEL_MODEL")
+        raw_url = _pick(
+            model_url,
+            _env_value(env, "HELLEN_MODEL_URL"),
+            settings.url if settings is not None else None,
+        )
+        raw_model = _pick(
+            model,
+            _env_value(env, "HELLEN_MODEL_MODEL"),
+            settings.model if settings is not None else None,
+        )
         url = _optional_text(raw_url)
         model_name = _optional_text(raw_model)
         if not url or not model_name:
             return cls(url=url, model=model_name)
-        raw_key = api_key if api_key is not None else env.get("HELLEN_MODEL_API_KEY")
-        raw_timeout = _first_not_none(
+        raw_key = _pick(
+            api_key,
+            _env_value(env, "HELLEN_MODEL_API_KEY"),
+            settings.api_key if settings is not None else None,
+        )
+        raw_timeout = _pick(
             model_timeout,
             timeout,
             _env_value(env, "HELLEN_MODEL_TIMEOUT"),
+            settings.timeout if settings is not None else None,
         )
-        raw_context = _first_not_none(
+        raw_context = _pick(
             model_context_window,
             context_window,
             _env_value(env, "HELLEN_MODEL_CONTEXT_WINDOW"),
+            settings.context_window if settings is not None else None,
         )
-        raw_output = _first_not_none(
+        raw_output = _pick(
             model_max_output,
             max_output,
             _env_value(env, "HELLEN_MODEL_MAX_OUTPUT"),
+            settings.max_output if settings is not None else None,
         )
-        raw_tokenizer = _first_not_none(
-            model_tokenizer,
-            tokenizer,
-            _env_value(env, "HELLEN_MODEL_TOKENIZER"),
-        )
+        env_tokenizer = _env_value(env, "HELLEN_MODEL_TOKENIZER")
+        if model_tokenizer is not None:
+            token = _optional_text(model_tokenizer, default=DEFAULT_TOKENIZER)
+        elif tokenizer is not None:
+            token = _optional_text(tokenizer, default=DEFAULT_TOKENIZER)
+        elif env_tokenizer is not None:
+            token = _optional_text(env_tokenizer, default=DEFAULT_TOKENIZER)
+        elif settings is not None:
+            token = settings.tokenizer
+        else:
+            token = DEFAULT_TOKENIZER
 
         resolved_timeout = _positive_float(raw_timeout, "model timeout", DEFAULT_TIMEOUT)
         resolved_context = _positive_int(
@@ -84,7 +111,6 @@ class ModelConfig:
         resolved_output = _positive_int(raw_output, "model max_output", DEFAULT_MAX_OUTPUT)
         if resolved_output > resolved_context:
             raise ValueError("model max_output cannot exceed context_window")
-        token = _optional_text(raw_tokenizer, default=DEFAULT_TOKENIZER)
         secret = _optional_text(raw_key)
         return cls(
             url=url,
@@ -94,6 +120,7 @@ class ModelConfig:
             context_window=resolved_context,
             max_output=resolved_output,
             tokenizer=token,
+            tools=settings.tools if settings is not None else (),
         )
 
     def make_provider(self) -> IModelProvider:
@@ -116,7 +143,7 @@ def _env_value(env: Mapping[str, str], name: str) -> str | None:
     return value if value is not None and value.strip() else None
 
 
-def _first_not_none(*values: object) -> object:
+def _pick(*values: object) -> object:
     for value in values:
         if value is not None:
             return value

@@ -31,6 +31,7 @@ from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
+from hellen_runtime.model_settings import ModelSettingsStore
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker
 
@@ -81,8 +82,11 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._model_settings_store = ModelSettingsStore(self.data_dir)
+        file_model_settings = self._model_settings_store.load()
         self._model_config = ModelConfig.from_sources(
             os.environ,
+            settings=file_model_settings,
             model_url=model_url,
             model=model,
             api_key=api_key,
@@ -102,6 +106,11 @@ class Runtime:
             ModelRegistry(builtins=[self._model_provider])
             if self._model_provider is not None
             else None
+        )
+        self._model_provider_id = (
+            self._model_provider.manifest.provider_id
+            if self._model_provider is not None
+            else "echo"
         )
         self._sse_heartbeat_s = sse_heartbeat_s
         self._chat_stream_timeout_s = chat_stream_timeout_s
@@ -131,6 +140,7 @@ class Runtime:
             "agents",
             "approvals",
             "models",
+            "model.settings",
             "tools",
             "archive",
             "archive.entities",
@@ -210,6 +220,9 @@ class Runtime:
                 models=self._models,
                 tools=self._tools,
                 token_registry=self._token_registry,
+                model_settings_store=self._model_settings_store,
+                model_config=self._model_config,
+                model_provider_id=self._model_provider_id,
                 archive_engine=self._archive_engine,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,

@@ -36,6 +36,12 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
+from hellen_runtime.model_config import ModelConfig
+from hellen_runtime.model_settings import (
+    ModelSettingsError,
+    ModelSettingsService,
+    ModelSettingsStore,
+)
 from hellen_runtime.roles import RoleApiError, RoleServiceApi
 from hellen_runtime.sessions import SessionApiError, SessionServiceApi, stream_event_payload
 from hellen_runtime.tokens import (
@@ -46,10 +52,14 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL_WRITE,
     SCOPE_ARCHIVE_READ,
     SCOPE_EVENTS_READ,
+    SCOPE_MODEL_READ,
+    SCOPE_MODEL_WRITE,
     SCOPE_ROLES_READ,
     SCOPE_ROLES_WRITE,
     SCOPE_SESSIONS_READ,
     SCOPE_SESSIONS_WRITE,
+    SCOPE_SETTINGS_READ,
+    SCOPE_SETTINGS_WRITE,
     ClientToken,
     RuntimeTokenRegistry,
 )
@@ -72,9 +82,12 @@ class RuntimeApi:
         agent_runtime: AgentRuntime | None = None,
         agent_store: AgentStore | None = None,
         archive_engine: ArchiveEngine | None = None,
+        token_registry: RuntimeTokenRegistry | None = None,
+        model_settings_store: ModelSettingsStore | None = None,
+        model_config: ModelConfig | None = None,
+        model_provider_id: str = "echo",
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
-        token_registry: RuntimeTokenRegistry | None = None,
         events: RuntimeEventBus | None = None,
         sse_heartbeat_s: float = 15.0,
         chat_stream_timeout_s: float = 60.0,
@@ -105,6 +118,15 @@ class RuntimeApi:
             SessionServiceApi(agent_runtime, self._events) if agent_runtime is not None else None
         )
         self._roles = RoleServiceApi(agent_runtime) if agent_runtime is not None else None
+        self._model_settings = (
+            ModelSettingsService(
+                model_settings_store,
+                model_config or ModelConfig(),
+                provider_id=model_provider_id,
+            )
+            if model_settings_store is not None
+            else None
+        )
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._server: asyncio.Server | None = None
         self.port: int | None = None
@@ -319,6 +341,9 @@ class RuntimeApi:
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
             }
+
+        if path == "/api/v1/model-settings":
+            return await self._route_model_settings(method, body, auth)
 
         if path == "/api/v1/roles" or path.startswith("/api/v1/roles/"):
             return await self._route_roles(method, path, body, auth)
@@ -651,6 +676,45 @@ class RuntimeApi:
     async def _wait_disconnect(reader: asyncio.StreamReader) -> None:
         while await reader.read(1):
             pass
+
+    async def _route_model_settings(
+        self,
+        method: str,
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        service = self._model_settings
+        if service is None:
+            return 503, {
+                "code": "model_settings_unavailable",
+                "message": "model settings store is not configured",
+            }
+        if method == "GET":
+            if not (
+                principal.has_scope(SCOPE_MODEL_READ) or principal.has_scope(SCOPE_SETTINGS_READ)
+            ):
+                return self._forbidden_scope(principal, SCOPE_MODEL_READ)
+            try:
+                return 200, service.get_safe()
+            except ModelSettingsError as error:
+                return error.http_status, error.to_problem()
+            except OSError:
+                return 500, {"code": "settings_io_error", "message": "cannot read model settings"}
+        if method == "PUT":
+            if not (
+                principal.has_scope(SCOPE_MODEL_WRITE) or principal.has_scope(SCOPE_SETTINGS_WRITE)
+            ):
+                return self._forbidden_scope(principal, SCOPE_MODEL_WRITE)
+            try:
+                payload = _json_body(body)
+                return 200, service.put(payload)
+            except ModelSettingsError as error:
+                return error.http_status, error.to_problem()
+            except OSError:
+                return 500, {"code": "settings_io_error", "message": "cannot save model settings"}
+            except (TypeError, ValueError) as error:
+                return 400, {"code": "bad_request", "message": str(error)}
+        return 405, {"code": "method_not_allowed"}
 
     async def _route_roles(
         self,
