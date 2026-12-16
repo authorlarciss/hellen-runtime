@@ -17,6 +17,7 @@ from hellen_harness.psi.contracts.alpha import (
     ContextMode,
     Session,
     SessionId,
+    SessionProfile,
     StreamEvent,
     StreamKind,
     Summary,
@@ -93,6 +94,7 @@ class SessionServiceApi:
         approval_id = _optional_str(payload.get("approval_id"), "approval_id")
         parent_raw = _optional_str(payload.get("parent_session_id"), "parent_session_id")
         parent = SessionId(parent_raw) if parent_raw is not None else None
+        profile = parse_profile(payload.get("profile"))
         try:
             session = await self._runtime.create_session(
                 role,
@@ -103,6 +105,7 @@ class SessionServiceApi:
                 actor=Actor.USER,
                 approval_id=approval_id,
                 parent_session=parent,
+                profile=profile,
             )
         except ApprovalRequiredError as error:
             await self._emit(
@@ -125,16 +128,24 @@ class SessionServiceApi:
         return _session_payload(session)
 
     async def history(self, session_id: str) -> dict[str, object]:
-        turns = await self._runtime.history(SessionId(session_id))
-        return {"session_id": session_id, "turns": [_turn_payload(turn) for turn in turns]}
+        sid = SessionId(session_id)
+        turns = await self._runtime.history(sid)
+        session = await self._runtime.sessions.session(sid)
+        return {
+            "session_id": session_id,
+            "profile": _profile_payload(session.profile),
+            "turns": [_turn_payload(turn) for turn in turns],
+        }
 
     async def line(self, session_id: str) -> dict[str, object]:
         sid = SessionId(session_id)
         turns = await self._runtime.line(sid)
         tip = await self._runtime.line_tip(sid)
+        session = await self._runtime.sessions.session(sid)
         turn_payloads = [_turn_payload(turn) for turn in turns]
         return {
             "session_id": session_id,
+            "profile": _profile_payload(session.profile),
             "tip": str(tip) if tip is not None else None,
             "turn_ids": [str(turn.id) for turn in turns],
             "turns": turn_payloads,
@@ -352,6 +363,81 @@ def parse_blocks(raw: object) -> tuple[ContentBlock, ...]:
         raise SessionApiError(f"invalid blocks: {error}") from error
 
 
+PROFILE_FIELDS = frozenset(
+    {
+        "tools",
+        "capabilities",
+        "context_limit",
+        "architecture",
+        "workspace_scope",
+        "max_depth",
+    }
+)
+
+
+def parse_profile(raw: object) -> SessionProfile | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SessionApiError("profile must be an object")
+    unknown = set(raw) - PROFILE_FIELDS
+    if unknown:
+        raise SessionApiError(f"unknown profile fields: {sorted(unknown)}")
+    tools = _profile_strings(raw.get("tools", []), "tools")
+    capabilities = _profile_strings(raw.get("capabilities", []), "capabilities")
+    context_limit = raw.get("context_limit")
+    if context_limit is not None and (
+        isinstance(context_limit, bool) or not isinstance(context_limit, int) or context_limit < 1
+    ):
+        raise SessionApiError("profile context_limit must be a positive integer or null")
+    architecture = raw.get("architecture", "")
+    if not isinstance(architecture, str):
+        raise SessionApiError("profile architecture must be a string")
+    workspace_scope = raw.get("workspace_scope")
+    if workspace_scope is not None and not isinstance(workspace_scope, str):
+        raise SessionApiError("profile workspace_scope must be a string or null")
+    max_depth = raw.get("max_depth")
+    if max_depth is not None and (
+        isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0
+    ):
+        raise SessionApiError("profile max_depth must be a non-negative integer or null")
+    try:
+        return SessionProfile(
+            tools=tools,
+            capabilities=capabilities,
+            context_limit=context_limit,
+            architecture=architecture,
+            workspace_scope=workspace_scope,
+            max_depth=max_depth,
+        )
+    except (TypeError, ValueError) as error:
+        raise SessionApiError(f"invalid profile: {error}") from error
+
+
+def _profile_strings(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, list | tuple):
+        raise SessionApiError(f"profile {name} must be a list of strings")
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise SessionApiError(f"profile {name} must contain non-empty strings")
+        items.append(item)
+    return tuple(items)
+
+
+def _profile_payload(profile: SessionProfile | None) -> dict[str, object] | None:
+    if profile is None:
+        return None
+    return {
+        "tools": list(profile.tools),
+        "capabilities": list(profile.capabilities),
+        "context_limit": profile.context_limit,
+        "architecture": profile.architecture,
+        "workspace_scope": profile.workspace_scope,
+        "max_depth": profile.max_depth,
+    }
+
+
 def _required_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise SessionApiError(f"{name} must be a non-empty string")
@@ -404,6 +490,7 @@ def _session_payload(session: Session) -> dict[str, object]:
         ),
         "budget": asdict(session.budget) if session.budget is not None else None,
         "role_rev": session.role_rev,
+        "profile": _profile_payload(session.profile),
     }
 
 
@@ -561,9 +648,11 @@ def _safe_json(value: Any) -> Any:
 
 
 __all__ = [
+    "PROFILE_FIELDS",
     "SessionApiError",
     "SessionServiceApi",
     "parse_attachments",
     "parse_blocks",
+    "parse_profile",
     "stream_event_payload",
 ]

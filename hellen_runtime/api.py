@@ -100,6 +100,7 @@ class RuntimeApi:
         model_settings_store: ModelSettingsStore | None = None,
         model_config: ModelConfig | None = None,
         model_provider_id: str = "echo",
+        max_agent_depth: int | None = 4,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
         models: tuple[dict[str, object], ...] = (),
@@ -112,6 +113,7 @@ class RuntimeApi:
         self._tokens = token_registry or RuntimeTokenRegistry(token)
         self._instance_id = instance_id
         self._capabilities = capabilities
+        self._max_agent_depth = max_agent_depth
         self._models = models
         self._tools = tools
         self._events = events or RuntimeEventBus()
@@ -385,6 +387,8 @@ class RuntimeApi:
                 "client_id": auth.client_id,
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
+                "max_agent_depth": self._max_agent_depth,
+                "config": {"max_agent_depth": self._max_agent_depth},
             }
 
         if path == "/api/v1/model-settings":

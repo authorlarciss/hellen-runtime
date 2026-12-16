@@ -40,6 +40,37 @@ from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker
 
 T = TypeVar("T")
+DEFAULT_MAX_AGENT_DEPTH = 4
+
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+def _resolve_max_agent_depth(value: object) -> int | None:
+    if value is not _UNSET:
+        resolved = value
+    else:
+        raw = os.environ.get("HELLEN_MAX_AGENT_DEPTH")
+        if raw is None or not raw.strip():
+            resolved = DEFAULT_MAX_AGENT_DEPTH
+        elif raw.strip().lower() in {"none", "null", "unlimited"}:
+            resolved = None
+        else:
+            try:
+                resolved = int(raw)
+            except ValueError as error:
+                raise ValueError(
+                    "max_agent_depth must be a non-negative integer or None"
+                ) from error
+    if resolved is not None and (
+        isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0
+    ):
+        raise ValueError("max_agent_depth must be a non-negative integer or None")
+    return resolved
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +86,7 @@ class RuntimeInfo:
     capabilities: tuple[str, ...] = ()
     models: tuple[dict[str, object], ...] = ()
     tools: tuple[dict[str, object], ...] = ()
+    max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
 
 
 class Runtime:
@@ -84,6 +116,7 @@ class Runtime:
         image_url: str | None = None,
         image_api_key: str | None = None,
         image_timeout: float | None = None,
+        max_agent_depth: int | None | _Unset = _UNSET,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -92,6 +125,7 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
         self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
         if self._blob_max_bytes < 1:
             raise ValueError("blob_max_bytes must be positive")
@@ -170,6 +204,7 @@ class Runtime:
             "approvals",
             "models",
             "model.settings",
+            "profiles",
             "tools",
             "blobs",
             "archive",
@@ -205,6 +240,7 @@ class Runtime:
             model_registry=self._model_registry,
             blob_store=self._blob_store,
             image_backend=self._image_backend,
+            max_agent_depth=self._max_agent_depth,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():
@@ -255,6 +291,7 @@ class Runtime:
                 model_settings_store=self._model_settings_store,
                 model_config=self._model_config,
                 model_provider_id=self._model_provider_id,
+                max_agent_depth=self._max_agent_depth,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
@@ -293,6 +330,7 @@ class Runtime:
             capabilities=self.capabilities,
             models=self._models,
             tools=self._tools,
+            max_agent_depth=self._max_agent_depth,
         )
         return self.info
 
@@ -362,6 +400,10 @@ class Runtime:
             return await self._leases.status(session_id)
 
         return await self._call_on_loop(call())
+
+    @property
+    def max_agent_depth(self) -> int | None:
+        return self._max_agent_depth
 
     @property
     def blob_store(self) -> IBlobStore:
