@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.delta import AgentResolver
+from hellen_storage.psi.contracts.alpha import IBlobStore
 
 if TYPE_CHECKING:
     from hellen_runtime.model_settings import ModelSettings
@@ -123,7 +124,7 @@ class ModelConfig:
             tools=settings.tools if settings is not None else (),
         )
 
-    def make_provider(self) -> IModelProvider:
+    def make_provider(self, *, blob_store: IBlobStore | None = None) -> IModelProvider:
         if not self.configured:
             raise ValueError("HTTP model provider requires both url and model")
         assert self.url is not None and self.model is not None
@@ -135,6 +136,8 @@ class ModelConfig:
             context_window=self.context_window,
             max_output=self.max_output,
             tokenizer=self.tokenizer,
+            tools=self.tools if isinstance(self.tools, bool) else True,
+            blob_store=blob_store,
         )
 
 

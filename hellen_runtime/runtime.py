@@ -130,7 +130,7 @@ class Runtime:
         )
         self._model_provider: IModelProvider | None = model_provider
         if self._model_provider is None and self._model_config.configured:
-            self._model_provider = self._model_config.make_provider()
+            self._model_provider = self._model_config.make_provider(blob_store=self._blob_store)
         self._model_registry: ModelRegistry | None = (
             ModelRegistry(builtins=[self._model_provider])
             if self._model_provider is not None
