@@ -14,7 +14,7 @@ dependencies = [
     "hellen-harness==0.1.0",
     "hellen-agora==0.1.0",
     "hellen-storage==0.1.0",
-    "hellen-ui==0.3.0",
+    "hellen-ui==0.3.1",
 ]
 
 [tool.uv.sources]
