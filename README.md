@@ -66,6 +66,30 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Mixed tool and user-input steps
+
+Runtime API serializes archive steps polymorphically:
+
+- tool steps carry `kind: "tool_call"` (or `tool_result`) plus
+  tool call/result/status/error fields;
+- immutable user-input steps carry `kind: "user_input"`, `message_id`,
+  `inbox_id`, `actor`, `text`, `input`, `attachments`, `status` and optional
+  owner/exchange ids.
+
+`/steps`, `/history`, `/line`, ChatResult (`agent_turn.steps` / `steps`) and
+stream tool events preserve mixed ordering. Append a user-input step:
+
+```bash
+curl -X POST "$API/api/v1/sessions/$SESSION/turns/$TURN/user-input" \
+  -H "Authorization: Bearer $TOKEN" -H "X-Hellen-Api: 1" \
+  -H "Content-Type: application/json" \
+  -d '{"message_id":"m1","text":"injected","inbox_id":"inbox-1"}'
+```
+
+Aliases: `POST /api/v1/sessions/{id}/user-input` with `turn_id` in body,
+`POST /api/v1/sessions/{id}/user-inputs`, `GET .../user-inputs?turn_id=...`;
+Runtime also exposes `append_user_input()` / `user_inputs()` passthroughs.
+
 ## Durable tool audit log (opt-in)
 
 Tool audit events can be persisted as append-only JSONL:

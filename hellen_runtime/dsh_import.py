@@ -534,7 +534,11 @@ async def import_dsh(
             if agent_id in existing_ids:
                 parent = agent_id
                 existing_steps = await store.list_steps(session_id, turn_id=agent_id)
-                existing_keys = {(step.iteration, step.tool_call.id) for step in existing_steps}
+                existing_keys = {
+                    (step.iteration, step.tool_call.id)
+                    for step in existing_steps
+                    if isinstance(step, ToolStep)
+                }
                 missing = [
                     step
                     for step in step_items

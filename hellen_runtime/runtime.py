@@ -22,7 +22,13 @@ from hellen_agora.delta.public.axis_storage import StorageAdapter
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
-from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
+from hellen_harness.psi.contracts.alpha import (
+    ImageBackend,
+    IModelProvider,
+    SessionId,
+    TurnId,
+    UserInputStep,
+)
 from hellen_harness.psi.contracts.beta import (
     DEFAULT_MAX_RESULT_TOKENS,
     AgentStore,
@@ -1074,6 +1080,40 @@ class Runtime:
     @property
     def mcp_adapters(self) -> tuple[McpToolAdapter, ...]:
         return self._mcp_adapters
+
+    async def append_user_input(
+        self,
+        session_id: str | SessionId,
+        turn_id: str | TurnId,
+        step: UserInputStep,
+        *,
+        exchange_id: str | None = None,
+    ) -> UserInputStep:
+        async def call() -> UserInputStep:
+            assert self._agent is not None
+            return await self._agent.append_user_input(
+                SessionId(str(session_id)),
+                TurnId(str(turn_id)),
+                step,
+                exchange_id=exchange_id,
+            )
+
+        return await self._call_on_loop(call())
+
+    async def user_inputs(
+        self,
+        session_id: str | SessionId,
+        *,
+        turn_id: str | TurnId | None = None,
+    ) -> tuple[UserInputStep, ...]:
+        async def call() -> tuple[UserInputStep, ...]:
+            assert self._agent is not None
+            return await self._agent.user_inputs(
+                SessionId(str(session_id)),
+                turn_id=TurnId(str(turn_id)) if turn_id is not None else None,
+            )
+
+        return await self._call_on_loop(call())
 
     @property
     def tool_audit_sink(self) -> ToolAuditSink | None:

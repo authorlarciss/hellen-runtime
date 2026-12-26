@@ -20,15 +20,16 @@ from hellen_harness.psi.contracts.alpha import (
     Session,
     SessionId,
     SessionProfile,
+    Step,
     StreamEvent,
     StreamKind,
     Summary,
     ToolCall,
     ToolResult,
-    ToolStep,
     Turn,
-    TurnAuthor,
     TurnId,
+    UserInputStatus,
+    UserInputStep,
     blocks_from_data,
     resolve_tool_step_description,
 )
@@ -138,9 +139,7 @@ class SessionServiceApi:
     ) -> builtins.list[dict[str, object]]:
         payloads: builtins.list[dict[str, object]] = []
         for turn in turns:
-            steps: tuple[ToolStep, ...] = ()
-            if turn.author is TurnAuthor.AGENT:
-                steps = await self._runtime.steps(sid, turn_id=turn.id)
+            steps: tuple[Step, ...] = await self._runtime.steps(sid, turn_id=turn.id)
             payloads.append(_turn_payload(turn, steps=steps))
         return payloads
 
@@ -221,6 +220,86 @@ class SessionServiceApi:
             turn_id=TurnId(turn_id) if turn_id is not None else None,
         )
         return {"session_id": session_id, "steps": [_step_payload(step) for step in steps]}
+
+    async def user_inputs(
+        self,
+        session_id: str,
+        *,
+        turn_id: str | None = None,
+    ) -> dict[str, object]:
+        inputs = await self._runtime.user_inputs(
+            SessionId(session_id),
+            turn_id=TurnId(turn_id) if turn_id is not None else None,
+        )
+        return {
+            "session_id": session_id,
+            "user_inputs": [_step_payload(step) for step in inputs],
+        }
+
+    async def append_user_input(
+        self,
+        session_id: str,
+        turn_id: str | Mapping[str, object] | None = None,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        body: Mapping[str, object]
+        if payload is None and isinstance(turn_id, Mapping):
+            body = turn_id
+            turn_id = None
+        else:
+            body = payload or {}
+        raw_turn = turn_id if turn_id is not None else body.get("turn_id")
+        if not isinstance(raw_turn, str) or not raw_turn.strip():
+            raise SessionApiError("turn_id is required")
+        if turn_id is not None and "turn_id" in body and body.get("turn_id") != turn_id:
+            raise SessionApiError("turn_id does not match path")
+        turn_id_value = raw_turn.strip()
+        step, exchange_id = _parse_user_input_payload(
+            session_id,
+            turn_id_value,
+            body,
+        )
+        try:
+            appended = await self._runtime.append_user_input(
+                SessionId(session_id),
+                TurnId(turn_id_value),
+                step,
+                exchange_id=exchange_id,
+            )
+        except (TypeError, ValueError) as error:
+            raise SessionApiError(str(error)) from error
+        except RuntimeError as error:
+            message = str(error)
+            if "turn" in message and "not found" in message:
+                raise SessionApiError(
+                    message,
+                    code="turn_not_found",
+                    status=404,
+                ) from error
+            if "session" in message and "not found" in message:
+                raise SessionApiError(
+                    message,
+                    code="session_not_found",
+                    status=404,
+                ) from error
+            raise SessionApiError(message) from error
+        step_payload = _step_payload(appended)
+        response: dict[str, object] = {
+            **step_payload,
+            "session_id": session_id,
+            "turn_id": turn_id_value,
+            "step": dict(step_payload),
+            "user_input": dict(step_payload),
+        }
+        await self._emit(
+            "session.user_input",
+            {
+                "session_id": session_id,
+                "turn_id": turn_id_value,
+                "message_id": appended.message_id,
+            },
+        )
+        return response
 
     def _resolve_tool_description(self, call: ToolCall) -> tuple[str, str]:
         if call.description is not None and call.description.strip():
@@ -390,7 +469,11 @@ class SessionServiceApi:
                 {"approval_id": error.approval_id, "session_id": session_id},
             )
             raise
-        payload = _chat_result_payload(result)
+        agent_steps = await self._runtime.steps(
+            SessionId(session_id),
+            turn_id=result.agent_turn.id,
+        )
+        payload = _chat_result_payload(result, steps=agent_steps)
         await self._emit(
             "session.message_sent",
             {
@@ -586,7 +669,7 @@ def _session_payload(session: Session) -> dict[str, object]:
 def _turn_payload(
     turn: Turn,
     *,
-    steps: tuple[ToolStep, ...] = (),
+    steps: tuple[Step, ...] = (),
 ) -> dict[str, object]:
     return {
         "id": str(turn.id),
@@ -623,8 +706,31 @@ def _tool_result_payload(result: ToolResult) -> dict[str, object]:
     }
 
 
-def _step_payload(step: ToolStep) -> dict[str, object]:
+def _step_payload(step: Step) -> dict[str, object]:
+    kind_value = getattr(getattr(step, "kind", None), "value", "tool_call")
+    if isinstance(step, UserInputStep) or str(kind_value) == "user_input":
+        if not isinstance(step, UserInputStep):
+            raise SessionApiError("invalid user_input step")
+        payload: dict[str, object] = {
+            "kind": "user_input",
+            "iteration": step.iteration,
+            "status": step.status.value,
+            "message_id": step.message_id,
+            "inbox_id": step.inbox_id,
+            "actor": step.actor.value,
+            "text": step.text,
+            "input": _safe_json(step.input) if step.input is not None else None,
+            "attachments": [_blob_ref_data(ref) for ref in step.attachments],
+        }
+        if step.session_id is not None:
+            payload["session_id"] = str(step.session_id)
+        if step.turn_id is not None:
+            payload["turn_id"] = str(step.turn_id)
+        if step.exchange_id is not None:
+            payload["exchange_id"] = step.exchange_id
+        return payload
     return {
+        "kind": str(kind_value),
         "iteration": step.iteration,
         "status": step.tool_result.status.value,
         "error_code": step.tool_result.error_code,
@@ -634,6 +740,73 @@ def _step_payload(step: ToolStep) -> dict[str, object]:
         "description": step.description,
         "description_source": step.description_source.value,
     }
+
+
+def _parse_user_input_payload(
+    session_id: str,
+    turn_id: str,
+    payload: Mapping[str, object],
+) -> tuple[UserInputStep, str | None]:
+    allowed = {
+        "turn_id",
+        "session_id",
+        "message_id",
+        "inbox_id",
+        "actor",
+        "text",
+        "input",
+        "attachments",
+        "status",
+        "iteration",
+        "exchange_id",
+    }
+    unknown = set(payload) - allowed
+    if unknown:
+        raise SessionApiError(f"unknown user input fields: {sorted(unknown)}")
+    if "session_id" in payload and payload.get("session_id") != session_id:
+        raise SessionApiError("session_id does not match path")
+    if "turn_id" in payload and payload.get("turn_id") != turn_id:
+        raise SessionApiError("turn_id does not match path")
+    message_id = _required_str(payload.get("message_id"), "message_id")
+    inbox_id = _optional_str(payload.get("inbox_id"), "inbox_id")
+    raw_text = payload.get("text")
+    if raw_text is not None and not isinstance(raw_text, str):
+        raise SessionApiError("text must be a string or null")
+    raw_input = payload.get("input")
+    attachments = parse_attachments(payload.get("attachments"))
+    raw_actor = payload.get("actor", Actor.USER.value)
+    try:
+        actor = Actor(str(raw_actor))
+    except ValueError as error:
+        raise SessionApiError("actor must be 'user'") from error
+    raw_status = payload.get("status")
+    try:
+        status = (
+            UserInputStatus.DELIVERED if raw_status is None else UserInputStatus(str(raw_status))
+        )
+    except ValueError as error:
+        raise SessionApiError("status must be delivered|cancelled") from error
+    raw_iteration = payload.get("iteration", 1)
+    if isinstance(raw_iteration, bool) or not isinstance(raw_iteration, int):
+        raise SessionApiError("iteration must be a positive integer")
+    exchange_id = _optional_str(payload.get("exchange_id"), "exchange_id")
+    try:
+        step = UserInputStep(
+            message_id=message_id,
+            inbox_id=inbox_id,
+            text=raw_text,
+            input=raw_input,
+            attachments=attachments,
+            actor=actor,
+            status=status,
+            iteration=raw_iteration,
+            session_id=SessionId(session_id),
+            turn_id=TurnId(turn_id),
+            exchange_id=exchange_id,
+        )
+    except (TypeError, ValueError) as error:
+        raise SessionApiError(f"invalid user input: {error}") from error
+    return step, exchange_id
 
 
 def _summary_payload(summary: Summary) -> dict[str, object]:
@@ -652,15 +825,22 @@ def _summary_payload(summary: Summary) -> dict[str, object]:
     }
 
 
-def _chat_result_payload(result: ChatResult) -> dict[str, object]:
+def _chat_result_payload(
+    result: ChatResult,
+    *,
+    steps: tuple[Step, ...] | None = None,
+) -> dict[str, object]:
     tool_loop = result.tool_loop
     user_turn = _turn_payload(result.user_turn)
+    agent_steps: tuple[Step, ...] = result.tool_steps if steps is None else steps
+    agent_step_payloads = [_step_payload(step) for step in agent_steps]
     return {
         "user_turn": user_turn,
-        "agent_turn": _turn_payload(result.agent_turn, steps=result.tool_steps),
+        "agent_turn": _turn_payload(result.agent_turn, steps=agent_steps),
         "attachments": user_turn["attachments"],
         "frame_id": result.frame_id,
         "usage": asdict(result.usage) if result.usage is not None else None,
+        "steps": agent_step_payloads,
         "tool_steps": [_step_payload(step) for step in result.tool_steps],
         "tool_loop": (
             {

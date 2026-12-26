@@ -1192,6 +1192,25 @@ class RuntimeApi:
                 turn_values = query.get("turn_id")
                 turn_id = turn_values[0] if turn_values else None
                 return 200, await service.steps(session_id, turn_id=turn_id)
+            if tail in (["user-input"], ["user-inputs"], ["steps", "user-input"]):
+                if method == "POST":
+                    return 201, await service.append_user_input(
+                        session_id,
+                        payload=_json_body(body),
+                    )
+                if tail == ["user-inputs"] and method == "GET":
+                    turn_values = query.get("turn_id")
+                    turn_id = turn_values[0] if turn_values else None
+                    return 200, await service.user_inputs(session_id, turn_id=turn_id)
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) == 3 and tail[0] == "turns" and tail[2] in {"user-input", "user-inputs"}:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 201, await service.append_user_input(
+                    session_id,
+                    tail[1],
+                    _json_body(body),
+                )
             if tail == ["messages"]:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}

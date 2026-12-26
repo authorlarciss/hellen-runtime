@@ -17,6 +17,7 @@ from hellen_harness.psi.contracts.alpha import (
     ContextMode,
     Session,
     SessionId,
+    ToolStep,
     Turn,
     TurnAuthor,
     TurnId,
@@ -283,7 +284,7 @@ async def test_partial_existing_session_recovers_turns_and_steps(tmp_path: Path)
         SessionId(SESSION_ID),
         turn_id=TurnId(f"{SESSION_ID}-dsh-t1-a"),
     )
-    assert [step.tool_call.id for step in steps] == ["call-1"]
+    assert [step.tool_call.id for step in steps if isinstance(step, ToolStep)] == ["call-1"]
 
 
 async def test_with_reasoning_flag_saves_reasoning_steps(tmp_path: Path) -> None:
