@@ -174,6 +174,9 @@ class Runtime:
             max_output=max_output,
             model_tokenizer=model_tokenizer,
             tokenizer=tokenizer,
+            description_model=description_model,
+            description_max_chars=description_max_chars,
+            description_timeout=description_timeout,
         )
         self._model_provider: IModelProvider | None = model_provider
         if self._model_provider is None and self._model_config.configured:
@@ -188,11 +191,10 @@ class Runtime:
             if self._model_provider is not None
             else "echo"
         )
-        self._description_config = DescriptionConfig.from_sources(
-            os.environ,
-            description_model=description_model,
-            description_max_chars=description_max_chars,
-            description_timeout=description_timeout,
+        self._description_config = DescriptionConfig(
+            model=self._model_config.description_model,
+            max_chars=self._model_config.description_max_chars,
+            timeout=self._model_config.description_timeout,
         )
         self._description_generator: ToolDescriptionGenerator | None = description_generator
         if self._description_generator is None and self._description_config.enabled:

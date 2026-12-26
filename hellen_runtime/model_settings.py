@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from hellen_runtime.description_config import (
+    DEFAULT_DESCRIPTION_MAX_CHARS,
+    DEFAULT_DESCRIPTION_TIMEOUT,
+)
 from hellen_runtime.model_config import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_OUTPUT,
@@ -32,6 +36,9 @@ SETTINGS_FIELDS = frozenset(
         "max_output",
         "tokenizer",
         "tools",
+        "description_model",
+        "description_max_chars",
+        "description_timeout",
     }
 )
 
@@ -61,10 +68,17 @@ class ModelSettings:
     max_output: int = DEFAULT_MAX_OUTPUT
     tokenizer: str | None = DEFAULT_TOKENIZER
     tools: tuple[str, ...] | bool = ()
+    description_model: str | None = None
+    description_max_chars: int = DEFAULT_DESCRIPTION_MAX_CHARS
+    description_timeout: float = DEFAULT_DESCRIPTION_TIMEOUT
 
     @property
     def configured(self) -> bool:
         return bool(self.url and self.model)
+
+    @property
+    def description_configured(self) -> bool:
+        return bool(self.description_model)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -76,6 +90,9 @@ class ModelSettings:
             "max_output": self.max_output,
             "tokenizer": self.tokenizer,
             "tools": list(self.tools) if isinstance(self.tools, tuple) else self.tools,
+            "description_model": self.description_model,
+            "description_max_chars": self.description_max_chars,
+            "description_timeout": self.description_timeout,
         }
 
     @classmethod
@@ -89,12 +106,17 @@ class ModelSettings:
         unknown = set(payload) - SETTINGS_FIELDS
         if unknown:
             raise ModelSettingsError(f"unknown model settings fields: {sorted(unknown)}")
-        if (
-            require_config_on_create
-            and base is None
-            and not ("url" in payload and "model" in payload)
-        ):
-            raise ModelSettingsError("url and model are required")
+        if require_config_on_create and base is None:
+            raw_description_model = payload.get("description_model")
+            has_description = (
+                "description_model" in payload
+                and raw_description_model is not None
+                and not (
+                    isinstance(raw_description_model, str) and not raw_description_model.strip()
+                )
+            )
+            if not (("url" in payload and "model" in payload) or has_description):
+                raise ModelSettingsError("url and model are required, or description_model")
         raw_url = payload.get("url", base.url if base is not None else None)
         raw_model = payload.get("model", base.model if base is not None else None)
         url = _optional_url(raw_url)
@@ -127,6 +149,27 @@ class ModelSettings:
         tokenizer = _optional_text(raw_tokenizer, "tokenizer")
         raw_tools = payload.get("tools", base.tools if base is not None else ())
         tools = _parse_tools(raw_tools)
+        raw_description_model = payload.get(
+            "description_model",
+            base.description_model if base is not None else None,
+        )
+        description_model = _optional_text(raw_description_model, "description_model")
+        raw_description_chars = payload.get(
+            "description_max_chars",
+            base.description_max_chars if base is not None else DEFAULT_DESCRIPTION_MAX_CHARS,
+        )
+        description_max_chars = _positive_int(
+            raw_description_chars,
+            "description_max_chars",
+        )
+        raw_description_timeout = payload.get(
+            "description_timeout",
+            base.description_timeout if base is not None else DEFAULT_DESCRIPTION_TIMEOUT,
+        )
+        description_timeout = _positive_finite(
+            raw_description_timeout,
+            "description_timeout",
+        )
         return cls(
             url=url,
             model=model,
@@ -136,6 +179,9 @@ class ModelSettings:
             max_output=max_output,
             tokenizer=tokenizer,
             tools=tools,
+            description_model=description_model,
+            description_max_chars=description_max_chars,
+            description_timeout=description_timeout,
         )
 
 
@@ -236,6 +282,10 @@ def _safe_payload(
         "max_output": display.max_output,
         "tokenizer": display.tokenizer,
         "tools": list(tools) if isinstance(tools, tuple) else tools,
+        "description_model": display.description_model,
+        "description_max_chars": display.description_max_chars,
+        "description_timeout": display.description_timeout,
+        "description_configured": bool(display.description_model),
         "saved": saved,
         "applied": not restart_required,
         "restart_required": restart_required,
@@ -252,6 +302,9 @@ def _same_settings(left: ModelSettings, right: ModelConfig) -> bool:
         and left.max_output == right.max_output
         and left.tokenizer == right.tokenizer
         and left.tools == right.tools
+        and left.description_model == right.description_model
+        and left.description_max_chars == right.description_max_chars
+        and left.description_timeout == right.description_timeout
     )
 
 

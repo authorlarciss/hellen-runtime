@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.beta import (
@@ -14,6 +15,9 @@ from hellen_harness.psi.contracts.beta import (
     ModelRegistry,
     ToolDescriptionGenerator,
 )
+
+if TYPE_CHECKING:
+    from hellen_runtime.model_settings import ModelSettings
 
 DEFAULT_DESCRIPTION_MAX_CHARS = 120
 DEFAULT_DESCRIPTION_TIMEOUT = 5.0
@@ -37,23 +41,45 @@ class DescriptionConfig:
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
+        settings: ModelSettings | None = None,
     ) -> DescriptionConfig:
-        raw_model = (
-            description_model
-            if description_model is not None
-            else env.get("HELLEN_DESCRIPTION_MODEL")
-        )
+        raw_model: object
+        if description_model is not None:
+            raw_model = description_model
+        else:
+            env_model = _env_value(env, "HELLEN_DESCRIPTION_MODEL")
+            raw_model = (
+                env_model
+                if env_model is not None
+                else settings.description_model
+                if settings is not None
+                else None
+            )
         model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
-        raw_chars = (
-            description_max_chars
-            if description_max_chars is not None
-            else _env_value(env, "HELLEN_DESCRIPTION_MAX_CHARS")
-        )
-        raw_timeout = (
-            description_timeout
-            if description_timeout is not None
-            else _env_value(env, "HELLEN_DESCRIPTION_TIMEOUT")
-        )
+        raw_chars: object
+        if description_max_chars is not None:
+            raw_chars = description_max_chars
+        else:
+            env_chars = _env_value(env, "HELLEN_DESCRIPTION_MAX_CHARS")
+            raw_chars = (
+                env_chars
+                if env_chars is not None
+                else settings.description_max_chars
+                if settings is not None
+                else None
+            )
+        raw_timeout: object
+        if description_timeout is not None:
+            raw_timeout = description_timeout
+        else:
+            env_timeout = _env_value(env, "HELLEN_DESCRIPTION_TIMEOUT")
+            raw_timeout = (
+                env_timeout
+                if env_timeout is not None
+                else settings.description_timeout
+                if settings is not None
+                else None
+            )
         max_chars = _positive_int(
             raw_chars,
             "description max_chars",

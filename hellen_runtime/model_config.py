@@ -10,6 +10,12 @@ from hellen_harness.psi.contracts.alpha import IModelProvider
 from hellen_harness.psi.contracts.delta import AgentResolver
 from hellen_storage.psi.contracts.alpha import IBlobStore
 
+from hellen_runtime.description_config import (
+    DEFAULT_DESCRIPTION_MAX_CHARS,
+    DEFAULT_DESCRIPTION_TIMEOUT,
+    DescriptionConfig,
+)
+
 if TYPE_CHECKING:
     from hellen_runtime.model_settings import ModelSettings
 
@@ -31,6 +37,9 @@ class ModelConfig:
     max_output: int = DEFAULT_MAX_OUTPUT
     tokenizer: str | None = DEFAULT_TOKENIZER
     tools: tuple[str, ...] | bool = ()
+    description_model: str | None = None
+    description_max_chars: int = DEFAULT_DESCRIPTION_MAX_CHARS
+    description_timeout: float = DEFAULT_DESCRIPTION_TIMEOUT
 
     @property
     def configured(self) -> bool:
@@ -52,8 +61,18 @@ class ModelConfig:
         max_output: int | None = None,
         model_tokenizer: str | None = None,
         tokenizer: str | None = None,
+        description_model: str | None = None,
+        description_max_chars: int | None = None,
+        description_timeout: float | None = None,
         settings: ModelSettings | None = None,
     ) -> ModelConfig:
+        description = DescriptionConfig.from_sources(
+            env,
+            description_model=description_model,
+            description_max_chars=description_max_chars,
+            description_timeout=description_timeout,
+            settings=settings,
+        )
         raw_url = _pick(
             model_url,
             _env_value(env, "HELLEN_MODEL_URL"),
@@ -67,7 +86,13 @@ class ModelConfig:
         url = _optional_text(raw_url)
         model_name = _optional_text(raw_model)
         if not url or not model_name:
-            return cls(url=url, model=model_name)
+            return cls(
+                url=url,
+                model=model_name,
+                description_model=description.model,
+                description_max_chars=description.max_chars,
+                description_timeout=description.timeout,
+            )
         raw_key = _pick(
             api_key,
             _env_value(env, "HELLEN_MODEL_API_KEY"),
@@ -122,6 +147,9 @@ class ModelConfig:
             max_output=resolved_output,
             tokenizer=token,
             tools=settings.tools if settings is not None else (),
+            description_model=description.model,
+            description_max_chars=description.max_chars,
+            description_timeout=description.timeout,
         )
 
     def make_provider(self, *, blob_store: IBlobStore | None = None) -> IModelProvider:

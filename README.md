@@ -101,5 +101,18 @@ uv run python -m hellen_runtime \
 - `/steps`, `/history` и SSE `message.tool_call`/`message.tool_result`
   несут `description` и `description_source`.
 
+Настройки description generator также сохраняются в `model.json` и доступны
+через `GET/PUT /api/v1/model-settings` полями:
+
+- `description_model` (`provider/model`; `null`/пустая строка отключает);
+- `description_max_chars` (positive int, default 120);
+- `description_timeout` (positive number, default 5.0).
+
+Приоритет источников: явные аргументы Runtime/CLI → env
+`HELLEN_DESCRIPTION_*` → `model.json`. PUT поддерживает partial update;
+изменения применяются после restart (`restart_required`/`applied` в
+безопасном ответе). Если сохранённая модель не найдена в model registry,
+Runtime завершается явной ошибкой конфигурации.
+
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.
