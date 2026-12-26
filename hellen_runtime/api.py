@@ -1186,10 +1186,26 @@ class RuntimeApi:
             if tail in (["history"], ["read"]):
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
-                return 200, await service.history(session_id)
+                participant_values = query.get("participant_id")
+                participant_id = participant_values[0] if participant_values else None
+                owner_values = query.get("owner")
+                owner = owner_values[0] if owner_values else None
+                return 200, await service.history(
+                    session_id,
+                    participant_id=participant_id,
+                    owner=owner,
+                )
             if tail == ["line"]:
                 if method == "GET":
-                    return 200, await service.line(session_id)
+                    participant_values = query.get("participant_id")
+                    participant_id = participant_values[0] if participant_values else None
+                    owner_values = query.get("owner")
+                    owner = owner_values[0] if owner_values else None
+                    return 200, await service.line(
+                        session_id,
+                        participant_id=participant_id,
+                        owner=owner,
+                    )
                 if method == "POST":
                     return 200, await service.set_line_tip(session_id, _json_body(body))
                 return 405, {"code": "method_not_allowed"}

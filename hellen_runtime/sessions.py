@@ -36,6 +36,7 @@ from hellen_harness.psi.contracts.alpha import (
     ToolCall,
     ToolResult,
     Turn,
+    TurnAuthor,
     TurnId,
     UserInputStatus,
     UserInputStep,
@@ -206,21 +207,45 @@ class SessionServiceApi:
             payloads.append(_turn_payload(turn, steps=steps))
         return payloads
 
-    async def history(self, session_id: str) -> dict[str, object]:
+    async def history(
+        self,
+        session_id: str,
+        *,
+        participant_id: str | None = None,
+        owner: str | None = None,
+    ) -> dict[str, object]:
         sid = SessionId(session_id)
         turns = await self._runtime.history(sid)
         session = await self._runtime.sessions.session(sid)
+        turns = await self._filter_turns_for_participant(
+            session_id,
+            turns,
+            participant_id,
+            owner=owner,
+        )
         return {
             "session_id": session_id,
             "profile": _profile_payload(session.profile),
             "turns": await self._turns_with_steps(sid, turns),
         }
 
-    async def line(self, session_id: str) -> dict[str, object]:
+    async def line(
+        self,
+        session_id: str,
+        *,
+        participant_id: str | None = None,
+        owner: str | None = None,
+    ) -> dict[str, object]:
         sid = SessionId(session_id)
         turns = await self._runtime.line(sid)
         tip = await self._runtime.line_tip(sid)
         session = await self._runtime.sessions.session(sid)
+        turns = await self._filter_turns_for_participant(
+            session_id,
+            turns,
+            participant_id,
+            owner=owner,
+        )
         return {
             "session_id": session_id,
             "profile": _profile_payload(session.profile),
@@ -372,6 +397,57 @@ class SessionServiceApi:
     async def _ensure_session(self, session_id: str) -> None:
         await self._runtime.sessions.session(SessionId(session_id))
 
+    async def _filter_turns_for_participant(
+        self,
+        session_id: str,
+        turns: tuple[Turn, ...],
+        participant_id: str | None,
+        *,
+        owner: str | None = None,
+    ) -> tuple[Turn, ...]:
+        if participant_id is not None and owner is not None:
+            raise SessionApiError("participant_id and owner are mutually exclusive")
+        if participant_id is None and owner is None:
+            return turns
+        wanted_owner: str | None = None
+        if owner is not None:
+            raw_owner = owner.strip()
+            if not raw_owner:
+                raise SessionApiError("owner must be non-empty")
+            if raw_owner == "shared":
+                wanted_owner = "shared"
+            elif raw_owner.startswith("participant:"):
+                pid = raw_owner[len("participant:") :].strip()
+                if not pid or any(character.isspace() for character in pid):
+                    raise SessionApiError("owner must be shared or participant:<id>")
+                participant_id = pid
+            else:
+                raise SessionApiError("owner must be shared or participant:<id>")
+        if participant_id is not None:
+            pid = participant_id.strip()
+            if not pid:
+                raise SessionApiError("participant_id must be non-empty")
+            store = self._require_participant_store()
+            await self._ensure_session(session_id)
+            participant = await store.get_participant(SessionId(session_id), pid)
+            if participant is None:
+                raise SessionApiError(
+                    f"participant {pid!r} not found",
+                    code="participant_not_found",
+                    status=404,
+                )
+            wanted_owner = f"participant:{pid}"
+        visible: list[Turn] = []
+        for turn in turns:
+            turn_owner_raw = getattr(turn, "owner", None)
+            turn_owner = str(getattr(turn_owner_raw, "value", turn_owner_raw or "shared"))
+            if wanted_owner == "shared":
+                if turn_owner == "shared":
+                    visible.append(turn)
+            elif turn_owner == "shared" or turn_owner == wanted_owner:
+                visible.append(turn)
+        return tuple(visible)
+
     def _begin_inbox_run(self, session_id: str) -> str | None:
         if self._inbox_tracker is None:
             return None
@@ -477,10 +553,13 @@ class SessionServiceApi:
             )
             for item in participants
         ]
+        by_id = {str(item["participant_id"]): item for item in payloads}
         return {
             "session_id": session_id,
             "participants": payloads,
             "items": payloads,
+            "participants_by_id": by_id,
+            "by_id": by_id,
         }
 
     async def get_participant(self, session_id: str, participant_id: str) -> dict[str, object]:
@@ -1286,10 +1365,25 @@ def _turn_payload(
     *,
     steps: tuple[Step, ...] = (),
 ) -> dict[str, object]:
+    default_kind = "user_message" if turn.author is TurnAuthor.USER else "agent_run"
+    raw_kind = getattr(turn, "kind", None)
+    kind = str(getattr(raw_kind, "value", raw_kind or default_kind))
+    raw_owner = getattr(turn, "owner", None)
+    owner = str(getattr(raw_owner, "value", raw_owner or "shared"))
+    sender = getattr(turn, "sender_participant_id", None)
+    if sender is None:
+        sender = "user" if turn.author is TurnAuthor.USER else "agent"
+    target = getattr(turn, "target_participant_id", None)
+    exchange_id = getattr(turn, "exchange_id", None)
     return {
         "id": str(turn.id),
         "session_id": str(turn.session_id),
         "author": turn.author.value,
+        "kind": kind,
+        "owner": owner,
+        "sender_participant_id": str(sender),
+        "target_participant_id": target,
+        "exchange_id": exchange_id,
         "text": turn.text,
         "created_at": turn.created_at.isoformat(),
         "parent_id": str(turn.parent_id) if turn.parent_id is not None else None,

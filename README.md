@@ -106,6 +106,27 @@ Delivery behavior:
   `session.user_input.queued`, `session.user_input.delivered` and
   `session.user_input.cancelled`.
 
+## Turn participant fields and owner context (ADR-0011)
+
+Every serialized Turn in `/messages`, `/history`, `/line`, `/read`, SSE
+(`message.start`/`message.done`) and ChatResult includes:
+
+```text
+kind                    user_message | agent_run
+owner                   shared | participant:<id>
+sender_participant_id   default user for user turns, agent for agent turns
+target_participant_id   optional addressed recipient
+exchange_id             optional exchange identifier
+```
+
+Legacy turns default to `kind` from author, `owner=shared`,
+`sender_participant_id=user|agent`, and `null` target/exchange.
+`GET /history` and `/line` accept optional `participant_id=<id>` (validated
+against session participants) or `owner=shared|participant:<id>` context
+filtering: shared turns plus the selected participant's private turns (or
+shared only for `owner=shared`). Participant responses/session payloads also
+include `participants_by_id`/`by_id` maps.
+
 ## Session participants (ADR-0011)
 
 Runtime exposes archive-backed participant management (capability
