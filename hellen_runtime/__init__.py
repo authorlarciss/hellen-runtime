@@ -16,6 +16,14 @@ from hellen_runtime.dsh_import import import_dsh as import_dsh
 from hellen_runtime.dsh_import import import_dsh_session as import_dsh_session
 from hellen_runtime.dsh_import import import_dsh_sync as import_dsh_sync
 from hellen_runtime.harness_lease import RuntimeLeaseBackend as RuntimeLeaseBackend
+from hellen_runtime.inbox import InboxConflictError as InboxConflictError
+from hellen_runtime.inbox import InboxError as InboxError
+from hellen_runtime.inbox import InboxInputSource as InboxInputSource
+from hellen_runtime.inbox import InboxItem as InboxItem
+from hellen_runtime.inbox import InboxNotFoundError as InboxNotFoundError
+from hellen_runtime.inbox import InboxStatus as InboxStatus
+from hellen_runtime.inbox import InboxStore as InboxStore
+from hellen_runtime.inbox import InboxStoreError as InboxStoreError
 from hellen_runtime.lease import LeaseError as LeaseError
 from hellen_runtime.lease import LeaseLostError as LeaseLostError
 from hellen_runtime.lease import SessionBusyError as SessionBusyError
@@ -74,6 +82,14 @@ __all__ = [
     "ModelSettingsStore",
     "BrowserConfigError",
     "McpConfigError",
+    "InboxConflictError",
+    "InboxError",
+    "InboxInputSource",
+    "InboxItem",
+    "InboxNotFoundError",
+    "InboxStatus",
+    "InboxStore",
+    "InboxStoreError",
     "Runtime",
     "ShellConfigError",
     "RuntimeLeaseBackend",

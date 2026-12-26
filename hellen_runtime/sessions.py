@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 from collections.abc import AsyncGenerator, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, cast
 
 from hellen_alphabet.psi.contracts.alpha import Actor
@@ -38,6 +39,17 @@ from hellen_storage.psi.contracts.alpha import BlobRef, IBlobStore
 from hellen_storage.psi.contracts.delta import BlobError
 
 from hellen_runtime.events import RuntimeEventBus
+from hellen_runtime.inbox import (
+    InboxConflictError,
+    InboxError,
+    InboxInputSource,
+    InboxItem,
+    InboxNotFoundError,
+    InboxStatus,
+    InboxStore,
+    inbox_payload,
+    item_to_user_input,
+)
 
 
 class SessionApiError(Exception):
@@ -63,6 +75,13 @@ class SessionApiError(Exception):
         return {"code": self.code, "message": str(self), **self.extra}
 
 
+@dataclass(frozen=True, slots=True)
+class UserInputStreamEvent:
+    """Runtime-only SSE event emitted when inbox input is delivered."""
+
+    step: UserInputStep
+
+
 class SessionServiceApi:
     """Thin JSON-facing wrapper around AgentRuntime session/chat methods."""
 
@@ -71,10 +90,14 @@ class SessionServiceApi:
         runtime: AgentRuntime,
         event_bus: RuntimeEventBus | None = None,
         blob_store: IBlobStore | None = None,
+        inbox_store: InboxStore | None = None,
+        inbox_source: InboxInputSource | None = None,
     ) -> None:
         self._runtime = runtime
         self._events = event_bus
         self._blob_store = blob_store
+        self._inbox_store = inbox_store
+        self._inbox_source = inbox_source
 
     async def _emit(self, event_type: str, data: dict[str, object]) -> None:
         if self._events is not None:
@@ -301,6 +324,120 @@ class SessionServiceApi:
         )
         return response
 
+    def _require_inbox_store(self) -> InboxStore:
+        if self._inbox_store is None:
+            raise SessionApiError("inbox is unavailable", code="inbox_unavailable", status=503)
+        return self._inbox_store
+
+    async def _ensure_session(self, session_id: str) -> None:
+        await self._runtime.sessions.session(SessionId(session_id))
+
+    async def queue_inbox(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        store = self._require_inbox_store()
+        await self._ensure_session(session_id)
+        allowed = {
+            "message_id",
+            "inbox_id",
+            "text",
+            "input",
+            "attachments",
+            "actor",
+            "exchange_id",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown inbox fields: {sorted(unknown)}")
+        message_id = _required_str(payload.get("message_id"), "message_id")
+        inbox_id = _optional_str(payload.get("inbox_id"), "inbox_id")
+        raw_text = payload.get("text")
+        if raw_text is not None and not isinstance(raw_text, str):
+            raise SessionApiError("text must be a string or null")
+        raw_actor = payload.get("actor", Actor.USER.value)
+        try:
+            actor = Actor(str(raw_actor))
+        except ValueError as error:
+            raise SessionApiError("actor must be 'user'") from error
+        exchange_id = _optional_str(payload.get("exchange_id"), "exchange_id")
+        attachments = parse_attachments(payload.get("attachments"))
+        try:
+            item = store.enqueue(
+                session_id,
+                message_id=message_id,
+                inbox_id=inbox_id,
+                text=raw_text,
+                input=payload.get("input"),
+                attachments=attachments,
+                actor=actor,
+                exchange_id=exchange_id,
+            )
+        except InboxConflictError as error:
+            raise SessionApiError(
+                str(error),
+                code="inbox_duplicate",
+                status=409,
+            ) from error
+        except InboxError as error:
+            raise SessionApiError(str(error)) from error
+        item_payload = inbox_payload(item)
+        await self._emit(
+            "session.user_input.queued",
+            {**item_payload, "session_id": session_id, "status": "queued"},
+        )
+        return {**item_payload, "item": dict(item_payload)}
+
+    async def list_inbox(
+        self,
+        session_id: str,
+        *,
+        status: str | None = None,
+    ) -> dict[str, object]:
+        store = self._require_inbox_store()
+        await self._ensure_session(session_id)
+        parsed_status: InboxStatus | None = None
+        if status is not None:
+            try:
+                parsed_status = InboxStatus(str(status))
+            except ValueError as error:
+                raise SessionApiError("status must be queued|delivered|cancelled") from error
+        items = [inbox_payload(item) for item in store.list(session_id, status=parsed_status)]
+        return {"session_id": session_id, "items": items, "inbox": items}
+
+    async def get_inbox_item(self, session_id: str, message_id: str) -> dict[str, object]:
+        store = self._require_inbox_store()
+        await self._ensure_session(session_id)
+        try:
+            item = store.get(session_id, message_id)
+        except InboxNotFoundError as error:
+            raise SessionApiError(str(error), code="not_found", status=404) from error
+        payload = inbox_payload(item)
+        return {**payload, "item": dict(payload)}
+
+    async def cancel_inbox(self, session_id: str, message_id: str) -> dict[str, object]:
+        store = self._require_inbox_store()
+        await self._ensure_session(session_id)
+        try:
+            item = store.cancel(session_id, message_id)
+        except InboxNotFoundError as error:
+            raise SessionApiError(str(error), code="not_found", status=404) from error
+        except InboxConflictError as error:
+            raise SessionApiError(
+                str(error),
+                code="inbox_already_delivered",
+                status=409,
+            ) from error
+        except InboxError as error:
+            raise SessionApiError(str(error)) from error
+        payload = inbox_payload(item)
+        await self._emit(
+            "session.user_input.cancelled",
+            {**payload, "session_id": session_id, "status": "cancelled"},
+        )
+        return {**payload, "item": dict(payload)}
+
     def _resolve_tool_description(self, call: ToolCall) -> tuple[str, str]:
         if call.description is not None and call.description.strip():
             return call.description.strip(), DescriptionSource.AGENT.value
@@ -325,8 +462,10 @@ class SessionServiceApi:
     def stream_event_payload(
         self,
         session_id: str,
-        event: StreamEvent,
+        event: StreamEvent | UserInputStreamEvent,
     ) -> dict[str, object]:
+        if isinstance(event, UserInputStreamEvent):
+            return _user_input_stream_payload(session_id, event.step)
         description: str | None = None
         description_source: str | None = None
         if (
@@ -349,12 +488,14 @@ class SessionServiceApi:
         approval_id: str | None = None,
         attachments: tuple[BlobRef, ...] = (),
         blocks: tuple[ContentBlock, ...] = (),
-    ) -> AsyncGenerator[StreamEvent]:
+    ) -> AsyncGenerator[StreamEvent | UserInputStreamEvent]:
         """Потоковый чат через AgentRuntime.stream с tool_loop/attachments/blocks."""
         final_turn: Turn | None = None
         loop = self._runtime.tool_loop
         generator_enabled = loop is not None and loop.description_generator is not None
         pending_tool_calls: list[StreamEvent] = []
+        source = self._inbox_source
+        delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         await self._validate_blob_refs(attachments, blocks)
         try:
             async for event in self._runtime.stream(
@@ -366,6 +507,10 @@ class SessionServiceApi:
                 attachments=attachments,
                 tool_loop=loop,
             ):
+                if delivery_queue is not None:
+                    for delivered_batch in _drain_delivery_queue(delivery_queue):
+                        for delivered_item in delivered_batch:
+                            yield UserInputStreamEvent(item_to_user_input(delivered_item))
                 if event.kind is StreamKind.DONE and event.turn is not None:
                     final_turn = event.turn
                 if (
@@ -408,12 +553,19 @@ class SessionServiceApi:
                         {"approval_id": event.approval_id, "session_id": session_id},
                     )
                 yield event
+            if delivery_queue is not None:
+                for delivered_batch in _drain_delivery_queue(delivery_queue):
+                    for delivered_item in delivered_batch:
+                        yield UserInputStreamEvent(item_to_user_input(delivered_item))
         except ApprovalRequiredError as error:
             await self._emit(
                 "approval.created",
                 {"approval_id": error.approval_id, "session_id": session_id},
             )
             raise
+        finally:
+            if source is not None and delivery_queue is not None:
+                source.unbind_delivery_queue(session_id, delivery_queue)
         if final_turn is not None:
             await self._emit(
                 "session.message_sent",
@@ -856,14 +1008,42 @@ def _chat_result_payload(
     }
 
 
+def _drain_delivery_queue(
+    queue: asyncio.Queue[tuple[InboxItem, ...]],
+) -> list[tuple[InboxItem, ...]]:
+    batches: list[tuple[InboxItem, ...]] = []
+    while True:
+        try:
+            batches.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            return batches
+
+
+def _user_input_stream_payload(
+    session_id: str,
+    step: UserInputStep,
+) -> dict[str, object]:
+    step_payload = _step_payload(step)
+    return {
+        **step_payload,
+        "type": "message.user_input",
+        "session_id": session_id,
+        "status": step.status.value,
+        "step": dict(step_payload),
+        "user_input": dict(step_payload),
+    }
+
+
 def stream_event_payload(
     session_id: str,
-    event: StreamEvent,
+    event: StreamEvent | UserInputStreamEvent,
     *,
     description: str | None = None,
     description_source: str | None = None,
 ) -> dict[str, object]:
     """JSON payload для SSE-событий streaming chat."""
+    if isinstance(event, UserInputStreamEvent):
+        return _user_input_stream_payload(session_id, event.step)
     if event.kind is StreamKind.USER and event.turn is not None:
         return {
             "type": "message.start",
@@ -946,6 +1126,7 @@ __all__ = [
     "PROFILE_FIELDS",
     "SessionApiError",
     "SessionServiceApi",
+    "UserInputStreamEvent",
     "parse_attachments",
     "parse_blocks",
     "parse_profile",

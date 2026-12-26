@@ -37,6 +37,7 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
+from hellen_runtime.inbox import InboxInputSource, InboxStore
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import (
@@ -48,6 +49,7 @@ from hellen_runtime.roles import RoleApiError, RoleServiceApi
 from hellen_runtime.sessions import (
     SessionApiError,
     SessionServiceApi,
+    UserInputStreamEvent,
     parse_attachments,
     parse_blocks,
 )
@@ -106,6 +108,8 @@ class RuntimeApi:
         browser: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
         tool_audit: Mapping[str, object] | None = None,
+        inbox_store: InboxStore | None = None,
+        inbox_source: InboxInputSource | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -150,6 +154,8 @@ class RuntimeApi:
                 agent_runtime,
                 self._events,
                 blob_store=blob_store,
+                inbox_store=inbox_store,
+                inbox_source=inbox_source,
             )
             if agent_runtime is not None
             else None
@@ -646,8 +652,8 @@ class RuntimeApi:
         if task is not None:
             self._sse_tasks.add(task)
         disconnect = asyncio.create_task(self._wait_disconnect(reader))
-        iterator: AsyncGenerator[StreamEvent] | None = None
-        next_task: asyncio.Task[StreamEvent] | None = None
+        iterator: AsyncGenerator[StreamEvent | UserInputStreamEvent] | None = None
+        next_task: asyncio.Task[StreamEvent | UserInputStreamEvent] | None = None
         try:
             header = (
                 "HTTP/1.1 200 OK\r\n"
@@ -1211,6 +1217,38 @@ class RuntimeApi:
                     tail[1],
                     _json_body(body),
                 )
+            if tail == ["inbox"] or tail == ["messages", "inbox"]:
+                if method == "GET":
+                    status_values = query.get("status")
+                    status_filter = status_values[0] if status_values else None
+                    return 200, await service.list_inbox(session_id, status=status_filter)
+                if method == "POST":
+                    return 201, await service.queue_inbox(session_id, _json_body(body))
+                if method == "DELETE":
+                    delete_payload = _json_body(body) if body else {}
+                    message_values = query.get("message_id")
+                    message_id = delete_payload.get("message_id")
+                    if message_id is None and message_values:
+                        message_id = message_values[0]
+                    if not isinstance(message_id, str) or not message_id.strip():
+                        raise SessionApiError("message_id is required")
+                    return 200, await service.cancel_inbox(session_id, message_id.strip())
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) == 2 and tail[0] == "inbox":
+                message_id = tail[1]
+                if method == "GET":
+                    return 200, await service.get_inbox_item(session_id, message_id)
+                if method == "DELETE":
+                    return 200, await service.cancel_inbox(session_id, message_id)
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) == 3 and tail[0] == "inbox" and tail[2] == "cancel":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.cancel_inbox(session_id, tail[1])
+            if tail == ["messages", "queue"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 201, await service.queue_inbox(session_id, _json_body(body))
             if tail == ["messages"]:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}

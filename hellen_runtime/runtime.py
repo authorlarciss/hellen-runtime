@@ -66,6 +66,12 @@ from hellen_runtime.description_config import (
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.image_config import ImageConfig
+from hellen_runtime.inbox import (
+    InboxInputSource,
+    InboxItem,
+    InboxStore,
+    inbox_payload,
+)
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
@@ -721,6 +727,11 @@ class Runtime:
         self._models: tuple[dict[str, object], ...] = ()
         self._tools: tuple[dict[str, object], ...] = ()
         self._events = RuntimeEventBus()
+        self._inbox_store = InboxStore(self.data_dir)
+        self._inbox_input_source = InboxInputSource(
+            self._inbox_store,
+            on_delivered=self._on_inbox_delivered,
+        )
         if token_registry is not None and client_tokens is not None:
             raise ValueError("pass token_registry or client_tokens, not both")
         self.token = (
@@ -760,6 +771,7 @@ class Runtime:
             capabilities.append("mcp")
         if self._tool_audit_sink is not None:
             capabilities.append("tool.audit")
+        capabilities.append("sessions.inbox")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -815,6 +827,10 @@ class Runtime:
             audit_sink=self._tool_audit_sink,
             discover_plugins=self._responder is None,
         )
+        if agent.tool_loop is not None:
+            # ToolLoop accepts input_source/pending_inputs on run/stream; the
+            # runtime attaches the durable inbox provider for all active runs.
+            agent.tool_loop._input_source = self._inbox_input_source
         if not await agent.list_roles():
             await agent.put_role(
                 RoleSpec(
@@ -918,6 +934,8 @@ class Runtime:
                 browser=self._browser_metadata,
                 mcp=self._mcp_metadata,
                 tool_audit=self._tool_audit_metadata,
+                inbox_store=self._inbox_store,
+                inbox_source=self._inbox_input_source,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -1114,6 +1132,27 @@ class Runtime:
             )
 
         return await self._call_on_loop(call())
+
+    async def _on_inbox_delivered(
+        self,
+        session_id: str,
+        items: tuple[InboxItem, ...],
+    ) -> None:
+        payloads = [inbox_payload(item) for item in items]
+        await self._events.publish(
+            "session.user_input.delivered",
+            {
+                "session_id": session_id,
+                "status": "delivered",
+                "items": payloads,
+                "message_ids": [item.message_id for item in items],
+                "inbox_ids": [item.inbox_id for item in items],
+            },
+        )
+
+    @property
+    def inbox_store(self) -> InboxStore:
+        return self._inbox_store
 
     @property
     def tool_audit_sink(self) -> ToolAuditSink | None:

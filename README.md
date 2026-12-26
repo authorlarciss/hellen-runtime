@@ -66,6 +66,40 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Durable inbox and safe-point delivery (ADR-0011)
+
+Session inbox items are persisted atomically in `<data_dir>/inbox.json`
+(owner-scoped, statuses `queued|delivered|cancelled`, message_id/inbox_id,
+text/input/attachments, actor `user`, timestamps; durable reopen).
+
+API:
+
+```text
+POST   /api/v1/sessions/{id}/inbox              queue item
+POST   /api/v1/sessions/{id}/messages/inbox     alias
+POST   /api/v1/sessions/{id}/messages/queue     alias
+GET    /api/v1/sessions/{id}/inbox[?status=...] list items
+GET    /api/v1/sessions/{id}/inbox/{message_id} get item
+DELETE /api/v1/sessions/{id}/inbox/{message_id} cancel
+DELETE /api/v1/sessions/{id}/inbox              cancel via body/query message_id
+POST   /api/v1/sessions/{id}/inbox/{message_id}/cancel
+```
+
+Delivery behavior:
+
+- active ToolLoop runs receive queued items through `input_source` only at
+  safe points (between model calls / after a whole tool batch), never splitting
+  a tool batch or streaming response;
+- queued items are atomically marked `delivered`, converted to
+  `UserInputStep` and persisted in the active agent Turn;
+- `cancelled` and duplicate `message_id`/`inbox_id` items are never delivered;
+- if a run completes before a safe point, the item stays `queued` (no implicit
+  top-level Turn); the next active run delivers it as a `user_input` step in
+  its agent Turn;
+- SSE: chat stream emits `message.user_input`; `/api/v1/events` emits
+  `session.user_input.queued`, `session.user_input.delivered` and
+  `session.user_input.cancelled`.
+
 ## Mixed tool and user-input steps
 
 Runtime API serializes archive steps polymorphically:
