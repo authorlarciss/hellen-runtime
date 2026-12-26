@@ -33,6 +33,7 @@ from hellen_harness.psi.contracts.beta import (
     ModelRegistry,
     PlaywrightBrowserBackend,
     SandboxBackend,
+    ToolAuditSink,
     ToolDescriptionGenerator,
     ToolDispatcher,
     ToolRegistry,
@@ -46,6 +47,11 @@ from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
+from hellen_runtime.audit_log import (
+    DEFAULT_MAX_AUDIT_BYTES,
+    DEFAULT_MAX_AUDIT_FILES,
+    JsonlToolAuditSink,
+)
 from hellen_runtime.blobs import MAX_BLOB_BYTES
 from hellen_runtime.description_config import (
     DescriptionConfig,
@@ -166,6 +172,72 @@ def _resolve_shell_root(
     if not text:
         return None
     return Path(text).expanduser().resolve()
+
+
+def _resolve_tool_audit_log(
+    value: object,
+    alias: object,
+    *,
+    env: Mapping[str, str],
+    data_dir: Path,
+) -> Path | None:
+    if value is not _UNSET:
+        raw: object = value
+    elif alias is not _UNSET:
+        raw = alias
+    elif "HELLEN_TOOL_AUDIT_LOG" in env:
+        raw = env.get("HELLEN_TOOL_AUDIT_LOG")
+    else:
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return (data_dir / "tool_audit.jsonl").resolve() if raw else None
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+        if not path.is_absolute():
+            path = data_dir / path
+        return path.resolve()
+    if not isinstance(raw, str):
+        raise ValueError("tool_audit_log must be a path, bool, or null")
+    text = raw.strip()
+    if not text or text.lower() in {"0", "false", "off", "none", "no"}:
+        return None
+    if text.lower() in {"1", "true", "on", "yes"}:
+        return (data_dir / "tool_audit.jsonl").resolve()
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = data_dir / path
+    return path.resolve()
+
+
+def _resolve_audit_positive_int(
+    value: int | None,
+    env_name: str,
+    default: int,
+    *,
+    env: Mapping[str, str],
+    label: str,
+) -> int:
+    raw: object = value
+    if raw is None:
+        raw = env.get(env_name)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be a positive integer")
+    if isinstance(raw, str):
+        try:
+            parsed = int(raw.strip())
+        except ValueError as error:
+            raise ValueError(f"{label} must be a positive integer") from error
+    elif isinstance(raw, int):
+        parsed = raw
+    else:
+        raise ValueError(f"{label} must be a positive integer")
+    if parsed < 1:
+        raise ValueError(f"{label} must be a positive integer")
+    return parsed
 
 
 class BrowserConfigError(ValueError):
@@ -409,6 +481,10 @@ class RuntimeInfo:
     browser_allow_private: bool = False
     mcp_enabled: bool = False
     mcp_servers: tuple[dict[str, object], ...] = ()
+    tool_audit: dict[str, object] = field(default_factory=dict)
+    audit: dict[str, object] = field(default_factory=dict)
+    tool_audit_log: str | None = None
+    tool_audit_enabled: bool = False
 
 
 class Runtime:
@@ -448,6 +524,11 @@ class Runtime:
         mcp_servers: (
             Sequence[McpServerConfig | Mapping[str, object]] | str | Path | None | _Unset
         ) = _UNSET,
+        tool_audit_log: Path | str | bool | None | _Unset = _UNSET,
+        audit_log: Path | str | bool | None | _Unset = _UNSET,
+        tool_audit_max_bytes: int | None = None,
+        tool_audit_max_files: int | None = None,
+        audit_sink: ToolAuditSink | None = None,
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
@@ -523,6 +604,51 @@ class Runtime:
             self._mcp_configs,
             bool(self._mcp_adapters),
         )
+        self._audit_max_bytes = _resolve_audit_positive_int(
+            tool_audit_max_bytes,
+            "HELLEN_TOOL_AUDIT_MAX_BYTES",
+            DEFAULT_MAX_AUDIT_BYTES,
+            env=os.environ,
+            label="tool_audit_max_bytes",
+        )
+        self._audit_max_files = _resolve_audit_positive_int(
+            tool_audit_max_files,
+            "HELLEN_TOOL_AUDIT_MAX_FILES",
+            DEFAULT_MAX_AUDIT_FILES,
+            env=os.environ,
+            label="tool_audit_max_files",
+        )
+        resolved_audit_path = _resolve_tool_audit_log(
+            tool_audit_log,
+            audit_log,
+            env=os.environ,
+            data_dir=self.data_dir,
+        )
+        if audit_sink is not None:
+            self._tool_audit_sink: ToolAuditSink | None = audit_sink
+            self._audit_source: str | None = "custom"
+        elif resolved_audit_path is not None:
+            self._tool_audit_sink = JsonlToolAuditSink(
+                resolved_audit_path,
+                max_bytes=self._audit_max_bytes,
+                max_files=self._audit_max_files,
+            )
+            self._audit_source = "jsonl"
+        else:
+            self._tool_audit_sink = None
+            self._audit_source = None
+        self._tool_audit_log_path = (
+            resolved_audit_path if self._tool_audit_sink is not None else None
+        )
+        self._tool_audit_metadata: dict[str, object] = {
+            "enabled": self._tool_audit_sink is not None,
+            "path": (
+                str(self._tool_audit_log_path) if self._tool_audit_log_path is not None else None
+            ),
+            "source": self._audit_source,
+            "max_bytes": self._audit_max_bytes,
+            "max_files": self._audit_max_files,
+        }
         self._image_backend: ImageBackend | None = image_backend
         self._image_config: ImageConfig | None = None
         if self._image_backend is None:
@@ -626,6 +752,8 @@ class Runtime:
             capabilities.append("browser")
         if self._mcp_adapters:
             capabilities.append("mcp")
+        if self._tool_audit_sink is not None:
+            capabilities.append("tool.audit")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -678,6 +806,7 @@ class Runtime:
             browser_tool=self._browser_tool,
             description_generator=self._description_generator,
             tool_dispatcher=self._tool_dispatcher,
+            audit_sink=self._tool_audit_sink,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():
@@ -782,6 +911,7 @@ class Runtime:
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
                 browser=self._browser_metadata,
                 mcp=self._mcp_metadata,
+                tool_audit=self._tool_audit_metadata,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -841,6 +971,12 @@ class Runtime:
             browser_allow_private=bool(self._browser_metadata.get("allow_private", False)),
             mcp_enabled=bool(self._mcp_metadata.get("enabled", False)),
             mcp_servers=tuple(mcp_servers_meta),
+            tool_audit=dict(self._tool_audit_metadata),
+            audit=dict(self._tool_audit_metadata),
+            tool_audit_log=(
+                str(self._tool_audit_log_path) if self._tool_audit_log_path is not None else None
+            ),
+            tool_audit_enabled=self._tool_audit_sink is not None,
         )
         return self.info
 
@@ -940,6 +1076,18 @@ class Runtime:
         return self._mcp_adapters
 
     @property
+    def tool_audit_sink(self) -> ToolAuditSink | None:
+        return self._tool_audit_sink
+
+    @property
+    def audit_sink(self) -> ToolAuditSink | None:
+        return self._tool_audit_sink
+
+    @property
+    def tool_audit_log(self) -> Path | None:
+        return self._tool_audit_log_path
+
+    @property
     def blob_store(self) -> IBlobStore:
         return self._blob_store
 
@@ -1018,6 +1166,7 @@ def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
 
 __all__ = [
     "BrowserConfigError",
+    "JsonlToolAuditSink",
     "McpConfigError",
     "Runtime",
     "RuntimeInfo",

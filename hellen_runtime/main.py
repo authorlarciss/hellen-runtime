@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 from hellen_runtime.dsh_import import DSHImportError, import_dsh
 from hellen_runtime.runtime import Runtime, RuntimeInfo
@@ -79,6 +80,16 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="optional workspace root for shell.exec",
     )
+    parser.add_argument(
+        "--tool-audit-log",
+        "--audit-log",
+        dest="tool_audit_log",
+        type=Path,
+        default=None,
+        help="opt-in durable JSONL tool audit log path",
+    )
+    parser.add_argument("--tool-audit-max-bytes", type=int, default=None)
+    parser.add_argument("--tool-audit-max-files", type=int, default=None)
     return parser
 
 
@@ -124,55 +135,33 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "mcp": dict(info.mcp),
         "mcp_enabled": bool(info.mcp.get("enabled", False)),
         "mcp_servers": mcp_servers,
+        "tool_audit": dict(info.tool_audit),
+        "audit": dict(info.audit),
+        "tool_audit_log": info.tool_audit_log,
+        "tool_audit_enabled": info.tool_audit_enabled,
         "description_generator": dict(info.description_generator),
     }
 
 
 async def _run(namespace: argparse.Namespace) -> int:
+    runtime_kwargs: dict[str, Any] = {
+        "host": namespace.host,
+        "description_model": namespace.description_model,
+        "description_max_chars": namespace.description_max_chars,
+        "description_timeout": namespace.description_timeout,
+        "shell_root": namespace.shell_root,
+        "tool_audit_max_bytes": namespace.tool_audit_max_bytes,
+        "tool_audit_max_files": namespace.tool_audit_max_files,
+    }
+    if namespace.tool_audit_log is not None:
+        runtime_kwargs["tool_audit_log"] = namespace.tool_audit_log
     max_tokens = getattr(namespace, "max_result_tokens", _CLI_UNSET)
-    shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if max_tokens is None or isinstance(max_tokens, int):
-        if shell_sandbox is None or isinstance(shell_sandbox, str):
-            runtime = Runtime(
-                namespace.data_dir,
-                host=namespace.host,
-                description_model=namespace.description_model,
-                description_max_chars=namespace.description_max_chars,
-                description_timeout=namespace.description_timeout,
-                max_result_tokens=max_tokens,
-                shell_sandbox=shell_sandbox,
-                shell_root=namespace.shell_root,
-            )
-        else:
-            runtime = Runtime(
-                namespace.data_dir,
-                host=namespace.host,
-                description_model=namespace.description_model,
-                description_max_chars=namespace.description_max_chars,
-                description_timeout=namespace.description_timeout,
-                max_result_tokens=max_tokens,
-                shell_root=namespace.shell_root,
-            )
-    else:
-        if shell_sandbox is None or isinstance(shell_sandbox, str):
-            runtime = Runtime(
-                namespace.data_dir,
-                host=namespace.host,
-                description_model=namespace.description_model,
-                description_max_chars=namespace.description_max_chars,
-                description_timeout=namespace.description_timeout,
-                shell_sandbox=shell_sandbox,
-                shell_root=namespace.shell_root,
-            )
-        else:
-            runtime = Runtime(
-                namespace.data_dir,
-                host=namespace.host,
-                description_model=namespace.description_model,
-                description_max_chars=namespace.description_max_chars,
-                description_timeout=namespace.description_timeout,
-                shell_root=namespace.shell_root,
-            )
+        runtime_kwargs["max_result_tokens"] = max_tokens
+    shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
+    if shell_sandbox is None or isinstance(shell_sandbox, str):
+        runtime_kwargs["shell_sandbox"] = shell_sandbox
+    runtime = Runtime(namespace.data_dir, **runtime_kwargs)
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)
     stop = asyncio.Event()

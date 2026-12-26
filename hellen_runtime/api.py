@@ -105,6 +105,7 @@ class RuntimeApi:
         shell_root: str | None = None,
         browser: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
+        tool_audit: Mapping[str, object] | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -124,6 +125,7 @@ class RuntimeApi:
         self._shell_root = shell_root
         self._browser = dict(browser or {})
         self._mcp = dict(mcp or {})
+        self._tool_audit = dict(tool_audit or {})
         self._description_generator = dict(description_generator or {})
         self._models = models
         self._tools = tools
@@ -420,6 +422,10 @@ class RuntimeApi:
                 "mcp": dict(self._mcp),
                 "mcp_enabled": bool(self._mcp.get("enabled", False)),
                 "mcp_servers": mcp_servers,
+                "tool_audit": dict(self._tool_audit),
+                "audit": dict(self._tool_audit),
+                "tool_audit_log": self._tool_audit.get("path"),
+                "tool_audit_enabled": bool(self._tool_audit.get("enabled", False)),
                 "description_generator": dict(self._description_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
@@ -428,6 +434,8 @@ class RuntimeApi:
                     "shell_root": self._shell_root,
                     "browser": dict(self._browser),
                     "mcp": dict(self._mcp),
+                    "tool_audit": dict(self._tool_audit),
+                    "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),
                 },
             }

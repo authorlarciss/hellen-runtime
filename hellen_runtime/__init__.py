@@ -5,6 +5,9 @@ from __future__ import annotations
 from hellen_runtime.api import API_HEADER as API_HEADER
 from hellen_runtime.api import API_VERSION as API_VERSION
 from hellen_runtime.api import RuntimeApi as RuntimeApi
+from hellen_runtime.audit_log import DEFAULT_MAX_AUDIT_BYTES as DEFAULT_MAX_AUDIT_BYTES
+from hellen_runtime.audit_log import DEFAULT_MAX_AUDIT_FILES as DEFAULT_MAX_AUDIT_FILES
+from hellen_runtime.audit_log import JsonlToolAuditSink as JsonlToolAuditSink
 from hellen_runtime.blobs import MAX_BLOB_BYTES as MAX_BLOB_BYTES
 from hellen_runtime.blobs import BlobService as BlobService
 from hellen_runtime.dsh_import import DSHImportError as DSHImportError
@@ -51,6 +54,9 @@ from hellen_runtime.worker import RuntimeWorker as RuntimeWorker
 
 __all__ = [
     "API_HEADER",
+    "DEFAULT_MAX_AUDIT_BYTES",
+    "DEFAULT_MAX_AUDIT_FILES",
+    "JsonlToolAuditSink",
     "DSHImportError",
     "DshImportResult",
     "API_VERSION",

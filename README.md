@@ -66,6 +66,44 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Durable tool audit log (opt-in)
+
+Tool audit events can be persisted as append-only JSONL:
+
+```bash
+HELLEN_TOOL_AUDIT_LOG=~/.local/share/hellen/tool_audit.jsonl \
+HELLEN_TOOL_AUDIT_MAX_BYTES=10485760 \
+HELLEN_TOOL_AUDIT_MAX_FILES=5 \
+uv run python -m hellen_runtime
+```
+
+or via Runtime/CLI:
+
+```python
+Runtime(
+    data_dir,
+    tool_audit_log=data_dir / "tool_audit.jsonl",
+    tool_audit_max_bytes=10 * 1024 * 1024,
+    tool_audit_max_files=5,
+)
+```
+
+```bash
+uv run python -m hellen_runtime --tool-audit-log /path/tool_audit.jsonl
+```
+
+- events include call/tool/actor/decision/reason/input_hash/input_redacted,
+  status/error_code, `at`/`recorded_at` timestamps;
+- append writes are locked, single-line and fsynced; rotation keeps bounded
+  `max_files` backups (`<name>.1`, ...);
+- raw tool arguments/output/error are not logged; `input_redacted` comes from
+  harness redaction; secrets are not exposed in metadata/capabilities;
+- `Runtime.stop()` does not need explicit sink close (writes are durable per
+  event); sink supports sync call, `await sink.record(event)` and
+  `await sink.arecord(event)`;
+- runtime metadata `tool_audit`/`audit`, path and capability `tool.audit` are
+  exposed in RuntimeInfo/ready JSON/`/api/v1/capabilities` and `config`.
+
 ## Browser and MCP (opt-in)
 
 Browser tools are disabled by default. Enable them with an allowlist:
