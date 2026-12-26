@@ -66,6 +66,58 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Browser and MCP (opt-in)
+
+Browser tools are disabled by default. Enable them with an allowlist:
+
+```python
+Runtime(
+    data_dir,
+    browser_allowed_domains="example.com,*.example.org",
+    browser_allow_private=False,  # test-only opt-in
+)
+```
+
+or env:
+
+```bash
+HELLEN_BROWSER_ALLOWED_DOMAINS="example.com,*.example.org" \
+HELLEN_BROWSER_ALLOW_PRIVATE=0 \
+uv run python -m hellen_runtime
+```
+
+- `allowed_domains` is a comma-list; default deny-all when browser is enabled
+  with an empty allowlist;
+- `HELLEN_BROWSER_ALLOW_PRIVATE` / `browser_allow_private` is a test-only
+  opt-in and does not bypass the domain allowlist;
+- `browser.*` tools register when browser is enabled; availability is checked
+  lazily at call time and unavailable browser fails closed as
+  `browser_unavailable`.
+
+MCP servers are also opt-in and configured through Runtime arg or env
+(`HELLEN_MCP_SERVERS`, JSON string or path to JSON file):
+
+```json
+[
+  {
+    "server_id": "demo",
+    "command": ["python", "server.py"],
+    "args": [],
+    "env": {"TOKEN": "..."},
+    "cwd": "/path",
+    "allowed": true,
+    "timeout": 5
+  }
+]
+```
+
+- `Runtime(..., mcp_servers=[...] or "/path/to/mcp.json")`;
+- `allowed` is fail-closed: omitted/false servers are denied before process
+  spawn (`McpServerNotAllowedError`);
+- config/env values are never exposed in metadata; only safe server metadata
+  (`server_id`, `allowed`, `timeout_s`, tool names) is published;
+- `Runtime.stop()` closes MCP adapters/browser tools via registry cleanup.
+
 ## Shell sandbox (opt-in)
 
 `shell.exec` по умолчанию не регистрируется. Включение через bubblewrap:

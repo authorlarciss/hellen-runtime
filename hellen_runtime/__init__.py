@@ -22,6 +22,8 @@ from hellen_runtime.model_config import ModelConfig as ModelConfig
 from hellen_runtime.model_settings import ModelSettings as ModelSettings
 from hellen_runtime.model_settings import ModelSettingsError as ModelSettingsError
 from hellen_runtime.model_settings import ModelSettingsStore as ModelSettingsStore
+from hellen_runtime.runtime import BrowserConfigError as BrowserConfigError
+from hellen_runtime.runtime import McpConfigError as McpConfigError
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
 from hellen_runtime.runtime import ShellConfigError as ShellConfigError
@@ -64,6 +66,8 @@ __all__ = [
     "ModelSettings",
     "ModelSettingsError",
     "ModelSettingsStore",
+    "BrowserConfigError",
+    "McpConfigError",
     "Runtime",
     "ShellConfigError",
     "RuntimeLeaseBackend",

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import json
+import math
 import os
 import secrets
 import threading
 import uuid
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -23,8 +26,12 @@ from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
 from hellen_harness.psi.contracts.beta import (
     DEFAULT_MAX_RESULT_TOKENS,
     AgentStore,
+    BrowserTool,
     BwrapSandbox,
+    McpServerConfig,
+    McpToolAdapter,
     ModelRegistry,
+    PlaywrightBrowserBackend,
     SandboxBackend,
     ToolDescriptionGenerator,
     ToolDispatcher,
@@ -161,6 +168,222 @@ def _resolve_shell_root(
     return Path(text).expanduser().resolve()
 
 
+class BrowserConfigError(ValueError):
+    """Invalid browser runtime configuration."""
+
+
+class McpConfigError(ValueError):
+    """Invalid MCP servers runtime configuration."""
+
+
+_MCP_SERVER_FIELDS = frozenset(
+    {
+        "server_id",
+        "name",
+        "id",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "allowed",
+        "timeout",
+        "timeout_s",
+        "trusted",
+        "protocol_version",
+        "protocolVersion",
+    }
+)
+
+
+def _parse_env_bool(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise BrowserConfigError(f"{name} must be a boolean")
+
+
+def _parse_domains(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, bytes | bytearray):
+        items = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise BrowserConfigError("browser_allowed_domains must contain non-empty strings")
+            items.append(item.strip())
+    else:
+        raise BrowserConfigError("browser_allowed_domains must be a comma-list or string list")
+    domains: list[str] = []
+    for item in items:
+        value = item.strip().lower().rstrip(".")
+        if not value:
+            continue
+        domains.append(value)
+    return tuple(domains)
+
+
+def _resolve_browser_config(
+    domains_value: object,
+    allow_private_value: object,
+    *,
+    env: Mapping[str, str],
+) -> tuple[bool, tuple[str, ...], bool]:
+    domains: tuple[str, ...] = ()
+    enabled = False
+    if domains_value is not _UNSET:
+        if domains_value is not None:
+            domains = _parse_domains(domains_value)
+            enabled = True
+    elif "HELLEN_BROWSER_ALLOWED_DOMAINS" in env:
+        domains = _parse_domains(env.get("HELLEN_BROWSER_ALLOWED_DOMAINS") or "")
+        enabled = True
+    if allow_private_value is None:
+        allow_private = _parse_env_bool(env, "HELLEN_BROWSER_ALLOW_PRIVATE", default=False)
+    elif isinstance(allow_private_value, bool):
+        allow_private = allow_private_value
+    else:
+        raise BrowserConfigError("browser_allow_private must be bool or None")
+    return enabled, domains, allow_private
+
+
+def _load_mcp_payload(raw: object) -> object:
+    if isinstance(raw, McpServerConfig):
+        return [raw]
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes | bytearray):
+        return list(raw)
+    if not isinstance(raw, str | Path):
+        raise McpConfigError("MCP config must be JSON, a file path, or a list of servers")
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise McpConfigError(f"cannot read MCP config file: {error}") from error
+    else:
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("[") or text.startswith("{"):
+            pass
+        else:
+            path = Path(text).expanduser()
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                # A non-JSON string is treated as a path; report config error, not JSON.
+                raise McpConfigError(
+                    "MCP config must be valid JSON or an existing file path"
+                ) from None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise McpConfigError(f"invalid MCP config JSON at line {error.lineno}") from error
+
+
+def _parse_mcp_server(item: object) -> McpServerConfig:
+    if isinstance(item, McpServerConfig):
+        return item
+    if not isinstance(item, Mapping):
+        raise McpConfigError("MCP server entry must be an object or McpServerConfig")
+    unknown = set(item) - _MCP_SERVER_FIELDS
+    if unknown:
+        raise McpConfigError(f"unknown MCP server fields: {sorted(unknown)}")
+    data = dict(item)
+    if "timeout" in data and "timeout_s" not in data:
+        data["timeout_s"] = data.pop("timeout")
+    if "args" in data:
+        raw_args = data["args"]
+        if isinstance(raw_args, str | bytes | bytearray) or not isinstance(raw_args, Sequence):
+            raise McpConfigError("MCP args must be a list of strings")
+        if any(not isinstance(part, str) for part in raw_args):
+            raise McpConfigError("MCP args must contain strings")
+    if "allowed" in data and data["allowed"] is not None and not isinstance(data["allowed"], bool):
+        raise McpConfigError("MCP allowed must be bool or null")
+    if "trusted" in data and not isinstance(data["trusted"], bool):
+        raise McpConfigError("MCP trusted must be bool")
+    if "env" in data and data["env"] is not None:
+        raw_env = data["env"]
+        if not isinstance(raw_env, Mapping):
+            raise McpConfigError("MCP env must be an object")
+        if any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in raw_env.items()
+        ):
+            raise McpConfigError("MCP env must contain string keys and values")
+    if "timeout_s" in data:
+        timeout = data["timeout_s"]
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not math.isfinite(float(timeout))
+            or float(timeout) <= 0
+        ):
+            raise McpConfigError("MCP timeout_s must be a positive finite number")
+    try:
+        return McpServerConfig.from_mapping(data)
+    except (TypeError, ValueError) as error:
+        raise McpConfigError(f"invalid MCP server config: {error}") from error
+
+
+def _resolve_mcp_servers(value: object, *, env: Mapping[str, str]) -> tuple[McpServerConfig, ...]:
+    raw: object = value
+    if raw is _UNSET:
+        raw = None
+        for name in ("HELLEN_MCP_SERVERS", "HELLEN_MCP_CONFIG", "HELLEN_MCP_SERVERS_FILE"):
+            if name in env:
+                raw = env.get(name)
+                break
+    if raw is None:
+        return ()
+    payload = _load_mcp_payload(raw)
+    if isinstance(payload, Mapping):
+        if "servers" in payload:
+            items = payload["servers"]
+        elif "mcp_servers" in payload:
+            items = payload["mcp_servers"]
+        elif "mcpServers" in payload:
+            items = payload["mcpServers"]
+        elif any(key in payload for key in ("command", "server_id", "id", "name")):
+            items = [payload]
+        else:
+            raise McpConfigError("MCP config object must contain servers or a server entry")
+    elif isinstance(payload, Sequence) and not isinstance(payload, str | bytes | bytearray):
+        items = list(payload)
+    else:
+        raise McpConfigError("MCP config must be a list of servers")
+    if not isinstance(items, Sequence) or isinstance(items, str | bytes | bytearray):
+        raise McpConfigError("MCP servers must be a list")
+    configs: list[McpServerConfig] = []
+    seen: set[str] = set()
+    for item in items:
+        config = _parse_mcp_server(item)
+        if config.server_id in seen:
+            raise McpConfigError(f"duplicate MCP server_id: {config.server_id!r}")
+        seen.add(config.server_id)
+        configs.append(config)
+    return tuple(configs)
+
+
+def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str, object]:
+    return {
+        "enabled": enabled,
+        "servers": [
+            {
+                "server_id": config.server_id,
+                "allowed": config.allowed is True,
+                "timeout_s": config.timeout_s,
+            }
+            for config in configs
+        ],
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeInfo:
     """Что shell должен знать о запущенном sidecar."""
@@ -179,6 +402,13 @@ class RuntimeInfo:
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
+    browser: dict[str, object] = field(default_factory=dict)
+    mcp: dict[str, object] = field(default_factory=dict)
+    browser_enabled: bool = False
+    browser_allowed_domains: tuple[str, ...] = ()
+    browser_allow_private: bool = False
+    mcp_enabled: bool = False
+    mcp_servers: tuple[dict[str, object], ...] = ()
 
 
 class Runtime:
@@ -212,6 +442,12 @@ class Runtime:
         max_result_tokens: int | None | _Unset = _UNSET,
         shell_sandbox: str | SandboxBackend | None | _Unset = _UNSET,
         shell_root: Path | str | None = None,
+        browser_allowed_domains: Sequence[str] | str | None | _Unset = _UNSET,
+        browser_allow_private: bool | None = None,
+        browser_tool: BrowserTool | None = None,
+        mcp_servers: (
+            Sequence[McpServerConfig | Mapping[str, object]] | str | Path | None | _Unset
+        ) = _UNSET,
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
@@ -240,6 +476,52 @@ class Runtime:
             blob_store
             if blob_store is not None
             else FileBlobStore(self.data_dir, max_blob_size=self._blob_max_bytes)
+        )
+        browser_configured, browser_domains, resolved_browser_private = _resolve_browser_config(
+            browser_allowed_domains,
+            browser_allow_private,
+            env=os.environ,
+        )
+        if browser_tool is not None:
+            self._browser_tool: BrowserTool | None = browser_tool
+            if not browser_configured:
+                raw_domains = getattr(browser_tool, "_allowed_domains", ())
+                if isinstance(raw_domains, Sequence) and not isinstance(raw_domains, str):
+                    browser_domains = tuple(str(item) for item in raw_domains)
+                raw_private = getattr(browser_tool, "_allow_private", resolved_browser_private)
+                if isinstance(raw_private, bool):
+                    resolved_browser_private = raw_private
+        elif browser_configured:
+            browser_backend = PlaywrightBrowserBackend(
+                allowed_domains=browser_domains,
+                allow_private=resolved_browser_private,
+            )
+            self._browser_tool = BrowserTool(
+                backend=browser_backend,
+                blob_store=self._blob_store,
+                allowed_domains=browser_domains,
+                allow_private=resolved_browser_private,
+            )
+        else:
+            self._browser_tool = None
+        self._browser_metadata: dict[str, object] = {
+            "enabled": self._browser_tool is not None,
+            "allowed_domains": list(browser_domains),
+            "allow_private": resolved_browser_private,
+        }
+        self._mcp_configs = _resolve_mcp_servers(mcp_servers, env=os.environ)
+        if self._mcp_configs:
+            try:
+                self._mcp_adapters: tuple[McpToolAdapter, ...] = (
+                    McpToolAdapter(self._mcp_configs, allowed_servers=set()),
+                )
+            except Exception as error:  # noqa: BLE001 - surface config errors
+                raise McpConfigError(f"invalid MCP adapter config: {error}") from error
+        else:
+            self._mcp_adapters = ()
+        self._mcp_metadata: dict[str, object] = _mcp_metadata(
+            self._mcp_configs,
+            bool(self._mcp_adapters),
         )
         self._image_backend: ImageBackend | None = image_backend
         self._image_config: ImageConfig | None = None
@@ -340,6 +622,10 @@ class Runtime:
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.append("shell.exec")
+        if self._browser_tool is not None:
+            capabilities.append("browser")
+        if self._mcp_adapters:
+            capabilities.append("mcp")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -369,6 +655,8 @@ class Runtime:
                 or self._model_provider is not None
                 or self._description_generator is not None
                 or self._tool_dispatcher is not None
+                or self._browser_tool is not None
+                or bool(self._mcp_adapters)
             )
             else None
         )
@@ -386,6 +674,8 @@ class Runtime:
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_backend,
             shell_root=self._shell_root,
+            mcp_adapters=self._mcp_adapters,
+            browser_tool=self._browser_tool,
             description_generator=self._description_generator,
             tool_dispatcher=self._tool_dispatcher,
             discover_plugins=self._responder is None,
@@ -461,6 +751,18 @@ class Runtime:
             assert self._agent is not None
             self._models = _models_payload(self._agent)
             self._tools = _tools_payload(self._agent)
+            if self._browser_tool is not None:
+                self._browser_metadata["tools"] = [
+                    str(item.get("name"))
+                    for item in self._tools
+                    if str(item.get("name", "")).startswith("browser.")
+                ]
+            if self._mcp_adapters:
+                self._mcp_metadata["tools"] = [
+                    str(item.get("name"))
+                    for item in self._tools
+                    if str(item.get("name", "")).startswith("mcp.")
+                ]
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
@@ -478,6 +780,8 @@ class Runtime:
                 max_result_tokens=self._max_result_tokens,
                 shell_sandbox=self._shell_sandbox_name,
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
+                browser=self._browser_metadata,
+                mcp=self._mcp_metadata,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -507,6 +811,14 @@ class Runtime:
         self._servers.append(ui_server)
         self._threads.append(thread)
 
+        raw_browser_domains = self._browser_metadata.get("allowed_domains", [])
+        browser_domains_meta = raw_browser_domains if isinstance(raw_browser_domains, list) else []
+        raw_mcp_servers = self._mcp_metadata.get("servers", [])
+        mcp_servers_meta = (
+            [dict(item) for item in raw_mcp_servers if isinstance(item, Mapping)]
+            if isinstance(raw_mcp_servers, list)
+            else []
+        )
         self.info = RuntimeInfo(
             url=f"http://{self.host}:{ui_port}/",
             token=self.token,
@@ -522,6 +834,13 @@ class Runtime:
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,
+            browser=dict(self._browser_metadata),
+            mcp=dict(self._mcp_metadata),
+            browser_enabled=bool(self._browser_metadata.get("enabled", False)),
+            browser_allowed_domains=tuple(str(item) for item in browser_domains_meta),
+            browser_allow_private=bool(self._browser_metadata.get("allow_private", False)),
+            mcp_enabled=bool(self._mcp_metadata.get("enabled", False)),
+            mcp_servers=tuple(mcp_servers_meta),
         )
         return self.info
 
@@ -613,6 +932,14 @@ class Runtime:
         return self._shell_root
 
     @property
+    def browser_tool(self) -> BrowserTool | None:
+        return self._browser_tool
+
+    @property
+    def mcp_adapters(self) -> tuple[McpToolAdapter, ...]:
+        return self._mcp_adapters
+
+    @property
     def blob_store(self) -> IBlobStore:
         return self._blob_store
 
@@ -633,6 +960,11 @@ class Runtime:
         self._threads.clear()
         if self._worker is not None and self._api is not None:
             self._worker.submit(self._api.stop()).result(timeout=5)
+        if self._worker is not None and self._agent is not None:
+            registry = self._agent.tool_registry
+            if registry is not None:
+                with contextlib.suppress(Exception):
+                    self._worker.submit(registry.aclose()).result(timeout=5)
         self._api = None
         if self._worker is not None:
             self._worker.stop()
@@ -684,4 +1016,10 @@ def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
     )
 
 
-__all__ = ["Runtime", "RuntimeInfo", "ShellConfigError"]
+__all__ = [
+    "BrowserConfigError",
+    "McpConfigError",
+    "Runtime",
+    "RuntimeInfo",
+    "ShellConfigError",
+]

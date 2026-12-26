@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -103,6 +103,8 @@ class RuntimeApi:
         max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         shell_sandbox: str | None = None,
         shell_root: str | None = None,
+        browser: Mapping[str, object] | None = None,
+        mcp: Mapping[str, object] | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -120,6 +122,8 @@ class RuntimeApi:
         self._max_result_tokens = max_result_tokens
         self._shell_sandbox = shell_sandbox
         self._shell_root = shell_root
+        self._browser = dict(browser or {})
+        self._mcp = dict(mcp or {})
         self._description_generator = dict(description_generator or {})
         self._models = models
         self._tools = tools
@@ -385,6 +389,12 @@ class RuntimeApi:
         if path == "/api/v1/capabilities":
             if method != "GET":
                 return 405, {"code": "method_not_allowed"}
+            browser_domains_raw = self._browser.get("allowed_domains", [])
+            browser_domains = (
+                list(browser_domains_raw) if isinstance(browser_domains_raw, list) else []
+            )
+            mcp_servers_raw = self._mcp.get("servers", [])
+            mcp_servers = list(mcp_servers_raw) if isinstance(mcp_servers_raw, list) else []
             return 200, {
                 "api_version": API_VERSION,
                 "instance_id": self._instance_id,
@@ -403,12 +413,21 @@ class RuntimeApi:
                     "sandbox": self._shell_sandbox,
                     "root": self._shell_root,
                 },
+                "browser": dict(self._browser),
+                "browser_enabled": bool(self._browser.get("enabled", False)),
+                "browser_allowed_domains": browser_domains,
+                "browser_allow_private": bool(self._browser.get("allow_private", False)),
+                "mcp": dict(self._mcp),
+                "mcp_enabled": bool(self._mcp.get("enabled", False)),
+                "mcp_servers": mcp_servers,
                 "description_generator": dict(self._description_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
                     "max_result_tokens": self._max_result_tokens,
                     "shell_sandbox": self._shell_sandbox,
                     "shell_root": self._shell_root,
+                    "browser": dict(self._browser),
+                    "mcp": dict(self._mcp),
                     "description_generator": dict(self._description_generator),
                 },
             }

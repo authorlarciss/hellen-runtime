@@ -99,6 +99,10 @@ def _import_parser() -> argparse.ArgumentParser:
 
 def ready_payload(info: RuntimeInfo) -> dict[str, object]:
     """Additive ready JSON; старые url/token/data_dir сохранены."""
+    browser_domains_raw = info.browser.get("allowed_domains", [])
+    browser_domains = list(browser_domains_raw) if isinstance(browser_domains_raw, list) else []
+    mcp_servers_raw = info.mcp.get("servers", [])
+    mcp_servers = list(mcp_servers_raw) if isinstance(mcp_servers_raw, list) else []
     return {
         "url": info.url,
         "token": info.token,
@@ -113,6 +117,13 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "max_result_tokens": info.max_result_tokens,
         "shell_sandbox": info.shell_sandbox,
         "shell_root": info.shell_root,
+        "browser": dict(info.browser),
+        "browser_enabled": bool(info.browser.get("enabled", False)),
+        "browser_allowed_domains": browser_domains,
+        "browser_allow_private": bool(info.browser.get("allow_private", False)),
+        "mcp": dict(info.mcp),
+        "mcp_enabled": bool(info.mcp.get("enabled", False)),
+        "mcp_servers": mcp_servers,
         "description_generator": dict(info.description_generator),
     }
 
