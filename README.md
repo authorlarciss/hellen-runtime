@@ -69,7 +69,7 @@ uv run python -m hellen_runtime import-dsh \
 ## Durable inbox and safe-point delivery (ADR-0011)
 
 Session inbox items are persisted atomically in `<data_dir>/inbox.json`
-(owner-scoped, statuses `queued|delivered|cancelled`, message_id/inbox_id,
+(owner-scoped, statuses `queued|pending|delivered|cancelled`, message_id/inbox_id,
 text/input/attachments, actor `user`, timestamps; durable reopen).
 
 API:
@@ -87,15 +87,21 @@ POST   /api/v1/sessions/{id}/inbox/{message_id}/cancel
 
 Delivery behavior:
 
-- active ToolLoop runs receive queued items through `input_source` only at
-  safe points (between model calls / after a whole tool batch), never splitting
-  a tool batch or streaming response;
-- queued items are atomically marked `delivered`, converted to
-  `UserInputStep` and persisted in the active agent Turn;
+- only items queued **while a run is active** are eligible for safe-point
+  injection; active ToolLoop runs receive them through `input_source` at safe
+  points (between model calls / after a whole tool batch), never splitting a
+  tool batch or streaming response;
+- delivery is pending/ack based: safe-point claim moves the item to `pending`,
+  the harness persists `UserInputStep` in the active agent Turn, and only after
+  the archived step is observed does the inbox mark it `delivered`; a crash
+  before archive releases it to `queued` (retryable), a crash after archive is
+  reconciled to `delivered` without duplication;
 - `cancelled` and duplicate `message_id`/`inbox_id` items are never delivered;
-- if a run completes before a safe point, the item stays `queued` (no implicit
-  top-level Turn); the next active run delivers it as a `user_input` step in
-  its agent Turn;
+- if a run completes before a safe point, the item stays `queued` and is **not**
+  silently injected into the next agent Turn; it remains available for an
+  explicit next top-level user Turn / new Exchange (ADR-0011);
+- inbox JSON mutations use thread lock + POSIX `flock` (`inbox.json.lock`);
+  attachments are validated against blob storage;
 - SSE: chat stream emits `message.user_input`; `/api/v1/events` emits
   `session.user_input.queued`, `session.user_input.delivered` and
   `session.user_input.cancelled`.

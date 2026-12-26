@@ -1,4 +1,4 @@
-"""Durable per-session inbox for ADR-0011 safe-point user input delivery."""
+"""Durable per-session inbox and safe-point user input delivery (ADR-0011)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import contextlib
 import json
 import os
 import threading
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -23,12 +25,18 @@ from hellen_harness.psi.contracts.alpha import (
 )
 from hellen_storage.psi.contracts.alpha import BlobRef
 
+try:  # POSIX advisory file lock for cross-process mutations.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback is documented
+    fcntl = None  # type: ignore[assignment]
+
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
 
 
 class InboxStatus(StrEnum):
     QUEUED = "queued"
+    PENDING = "pending"
     DELIVERED = "delivered"
     CANCELLED = "cancelled"
 
@@ -60,6 +68,8 @@ class InboxItem:
     attachments: tuple[BlobRef, ...] = ()
     actor: str = Actor.USER.value
     exchange_id: str | None = None
+    run_id: str | None = None
+    retryable: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     delivered_at: datetime | None = None
@@ -83,6 +93,8 @@ class InboxItem:
                 for ref in self.attachments
             ],
             "exchange_id": self.exchange_id,
+            "run_id": self.run_id,
+            "retryable": self.retryable,
             "created_at": self.created_at.astimezone(UTC).isoformat(),
             "updated_at": self.updated_at.astimezone(UTC).isoformat(),
             "delivered_at": (
@@ -141,6 +153,12 @@ class InboxItem:
             not isinstance(exchange_id, str) or not exchange_id.strip()
         ):
             raise InboxStoreError("inbox item exchange_id must be non-empty string or null")
+        run_id = raw.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            raise InboxStoreError("inbox item run_id must be non-empty string or null")
+        retryable_raw = raw.get("retryable", False)
+        if not isinstance(retryable_raw, bool):
+            raise InboxStoreError("inbox item retryable must be bool")
         created_at = _parse_dt(raw.get("created_at"), "created_at")
         updated_at = _parse_dt(raw.get("updated_at", created_at.isoformat()), "updated_at")
         delivered_at = _parse_optional_dt(raw.get("delivered_at"), "delivered_at")
@@ -169,6 +187,8 @@ class InboxItem:
             attachments=normalized.attachments,
             actor=normalized.actor.value,
             exchange_id=exchange_id,
+            run_id=run_id,
+            retryable=retryable_raw,
             created_at=created_at,
             updated_at=updated_at,
             delivered_at=delivered_at,
@@ -225,8 +245,31 @@ def item_to_user_input(item: InboxItem) -> UserInputStep:
         raise InboxError(f"cannot build user input step: {error}") from error
 
 
+class InboxRunTracker:
+    """Tracks the single active agent run per session for inbox targeting."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[str, str] = {}
+
+    def begin(self, session_id: str) -> str:
+        run_id = f"run-{uuid.uuid4().hex}"
+        with self._lock:
+            self._active[session_id] = run_id
+        return run_id
+
+    def end(self, session_id: str, run_id: str) -> None:
+        with self._lock:
+            if self._active.get(session_id) == run_id:
+                self._active.pop(session_id, None)
+
+    def active(self, session_id: str) -> str | None:
+        with self._lock:
+            return self._active.get(session_id)
+
+
 class InboxStore:
-    """Thread-safe atomic JSON inbox store scoped by owner session."""
+    """Thread- and cross-process-safe atomic JSON inbox store."""
 
     def __init__(
         self,
@@ -236,22 +279,49 @@ class InboxStore:
     ) -> None:
         root = Path(data_dir).expanduser()
         self.path = root if root.suffix == ".json" else root / "inbox.json"
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
         self._items: list[InboxItem] = []
-        self._ensure_file()
-        self._items = self._load_locked()
-
-    def _ensure_file(self) -> None:
         parent = self.path.parent
         if parent and not parent.exists():
             parent.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
         if self.path.exists() and self.path.is_dir():
             raise InboxStoreError("inbox storage path must not be a directory")
-        if not self.path.exists():
-            self._save_locked([])
+        with self._file_guard(reload=False):
+            if not self.path.exists():
+                self._save_locked([])
+            self._items = self._load_locked()
+
+    @contextmanager
+    def _file_guard(self, *, reload: bool = True) -> Iterator[None]:
+        self._lock.acquire()
+        lock_fd: int | None = None
+        try:
+            parent = self.path.parent
+            if parent and not parent.exists():
+                parent.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
+            if fcntl is not None:
+                lock_fd = os.open(
+                    self.lock_path,
+                    os.O_RDWR | os.O_CREAT,
+                    _FILE_MODE,
+                )
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if reload:
+                self._items = self._load_locked()
+            yield
+        finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
+            self._lock.release()
 
     def _load_locked(self) -> list[InboxItem]:
+        if not self.path.exists():
+            return []
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
@@ -341,15 +411,16 @@ class InboxStore:
                     status if isinstance(status, InboxStatus) else InboxStatus(str(status))
                 )
             except ValueError as error:
-                raise InboxError("inbox status must be queued|delivered|cancelled") from error
-        with self._lock:
-            result = [
+                raise InboxError(
+                    "inbox status must be queued|pending|delivered|cancelled"
+                ) from error
+        with self._file_guard():
+            return tuple(
                 item
                 for item in self._items
                 if item.session_id == sid
                 and (parsed_status is None or item.status is parsed_status)
-            ]
-        return tuple(result)
+            )
 
     def enqueue(
         self,
@@ -362,6 +433,7 @@ class InboxStore:
         attachments: Sequence[BlobRef] = (),
         actor: Actor | str = Actor.USER,
         exchange_id: str | None = None,
+        run_id: str | None = None,
     ) -> InboxItem:
         sid = self._validate_session(session_id)
         try:
@@ -378,7 +450,7 @@ class InboxStore:
             )
         except (TypeError, ValueError) as error:
             raise InboxError(f"invalid inbox item: {error}") from error
-        with self._lock:
+        with self._file_guard():
             for item in self._items:
                 if item.session_id != sid:
                     continue
@@ -397,17 +469,17 @@ class InboxStore:
                 attachments=template.attachments,
                 actor=template.actor.value,
                 exchange_id=template.exchange_id,
+                run_id=run_id,
                 created_at=now,
                 updated_at=now,
             )
             updated = [*self._items, item]
             self._save_locked(updated)
-            self._items = updated
             return item
 
     def get(self, session_id: str, message_id: str) -> InboxItem:
         sid = self._validate_session(session_id)
-        with self._lock:
+        with self._file_guard():
             for item in self._items:
                 if item.session_id == sid and item.message_id == message_id:
                     return item
@@ -415,64 +487,223 @@ class InboxStore:
 
     def cancel(self, session_id: str, message_id: str) -> InboxItem:
         sid = self._validate_session(session_id)
-        with self._lock:
-            updated: list[InboxItem] = []
+        with self._file_guard():
             found: InboxItem | None = None
+            updated: list[InboxItem] = []
+            changed = False
             for item in self._items:
                 if item.session_id == sid and item.message_id == message_id:
                     if item.status is InboxStatus.DELIVERED:
                         raise InboxConflictError("inbox item already delivered")
+                    if item.status is InboxStatus.PENDING:
+                        raise InboxConflictError("inbox item is pending delivery")
                     if item.status is InboxStatus.CANCELLED:
                         found = item
-                        updated.append(item)
-                        continue
-                    now = self._clock()
-                    found = replace(
-                        item,
-                        status=InboxStatus.CANCELLED,
-                        updated_at=now,
-                        cancelled_at=now,
-                    )
+                    else:
+                        now = self._clock()
+                        found = replace(
+                            item,
+                            status=InboxStatus.CANCELLED,
+                            updated_at=now,
+                            cancelled_at=now,
+                        )
+                        changed = True
                     updated.append(found)
                 else:
                     updated.append(item)
             if found is None:
                 raise InboxNotFoundError(f"inbox item {message_id!r} not found")
-            if found.status is InboxStatus.CANCELLED and found.cancelled_at is not None:
+            if changed:
                 self._save_locked(updated)
-                self._items = updated
             return found
 
-    def claim_queued(self, session_id: str) -> tuple[InboxItem, ...]:
-        """Atomically mark all currently queued items for session delivered."""
+    def claim_pending(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+        claim_all: bool = False,
+    ) -> tuple[InboxItem, ...]:
+        """Atomically move eligible queued items to pending (not delivered yet)."""
         sid = self._validate_session(session_id)
-        with self._lock:
-            queued = [
-                item
-                for item in self._items
-                if item.session_id == sid and item.status is InboxStatus.QUEUED
-            ]
-            if not queued:
+        with self._file_guard():
+            eligible: list[InboxItem] = []
+            for item in self._items:
+                if item.session_id != sid or item.status is not InboxStatus.QUEUED:
+                    continue
+                if claim_all or run_id is None:
+                    eligible.append(item)
+                    continue
+                if item.run_id == run_id or item.retryable:
+                    eligible.append(item)
+            if not eligible:
                 return ()
             now = self._clock()
-            claimed_ids = {item.message_id for item in queued}
+            claimed_ids = {item.message_id for item in eligible}
             updated: list[InboxItem] = []
             claimed: list[InboxItem] = []
             for item in self._items:
                 if item.session_id == sid and item.message_id in claimed_ids:
+                    pending = replace(
+                        item,
+                        status=InboxStatus.PENDING,
+                        updated_at=now,
+                        run_id=run_id if run_id is not None else item.run_id,
+                    )
+                    updated.append(pending)
+                    claimed.append(pending)
+                else:
+                    updated.append(item)
+            self._save_locked(updated)
+            return tuple(claimed)
+
+    def claim_queued(self, session_id: str) -> tuple[InboxItem, ...]:
+        """Compatibility helper: claim all queued items as pending."""
+        return self.claim_pending(session_id, run_id=None, claim_all=True)
+
+    def ack_delivered(
+        self,
+        session_id: str,
+        message_ids: Sequence[str],
+        *,
+        run_id: str | None = None,
+    ) -> tuple[InboxItem, ...]:
+        """Mark pending items delivered only after their archive step exists."""
+        sid = self._validate_session(session_id)
+        wanted = {str(item) for item in message_ids}
+        if not wanted:
+            return ()
+        with self._file_guard():
+            now = self._clock()
+            updated: list[InboxItem] = []
+            acked: list[InboxItem] = []
+            for item in self._items:
+                if (
+                    item.session_id == sid
+                    and item.status is InboxStatus.PENDING
+                    and item.message_id in wanted
+                    and (run_id is None or item.run_id == run_id)
+                ):
                     delivered = replace(
                         item,
                         status=InboxStatus.DELIVERED,
                         updated_at=now,
                         delivered_at=now,
+                        retryable=False,
                     )
                     updated.append(delivered)
-                    claimed.append(delivered)
+                    acked.append(delivered)
                 else:
                     updated.append(item)
-            self._save_locked(updated)
-            self._items = updated
-            return tuple(claimed)
+            if acked:
+                self._save_locked(updated)
+            return tuple(acked)
+
+    def release_pending(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+        retryable: bool = True,
+    ) -> tuple[InboxItem, ...]:
+        """Return pending items to queued (normally retryable after failure)."""
+        sid = self._validate_session(session_id)
+        with self._file_guard():
+            now = self._clock()
+            updated: list[InboxItem] = []
+            released: list[InboxItem] = []
+            for item in self._items:
+                if (
+                    item.session_id == sid
+                    and item.status is InboxStatus.PENDING
+                    and (run_id is None or item.run_id == run_id)
+                ):
+                    queued = replace(
+                        item,
+                        status=InboxStatus.QUEUED,
+                        updated_at=now,
+                        run_id=None,
+                        retryable=retryable,
+                    )
+                    updated.append(queued)
+                    released.append(queued)
+                else:
+                    updated.append(item)
+            if released:
+                self._save_locked(updated)
+            return tuple(released)
+
+    def mark_run_retryable(
+        self,
+        session_id: str,
+        run_id: str,
+    ) -> tuple[InboxItem, ...]:
+        """Make queued items targeted to a failed run eligible on retry."""
+        sid = self._validate_session(session_id)
+        with self._file_guard():
+            now = self._clock()
+            updated: list[InboxItem] = []
+            marked: list[InboxItem] = []
+            for item in self._items:
+                if (
+                    item.session_id == sid
+                    and item.status is InboxStatus.QUEUED
+                    and item.run_id == run_id
+                ):
+                    retryable = replace(
+                        item,
+                        updated_at=now,
+                        run_id=None,
+                        retryable=True,
+                    )
+                    updated.append(retryable)
+                    marked.append(retryable)
+                else:
+                    updated.append(item)
+            if marked:
+                self._save_locked(updated)
+            return tuple(marked)
+
+    def reconcile_pending(
+        self,
+        session_id: str,
+        archived_message_ids: Sequence[str],
+    ) -> tuple[tuple[InboxItem, ...], tuple[InboxItem, ...]]:
+        """Ack archived pending items; release unarchived ones for retry."""
+        sid = self._validate_session(session_id)
+        archived = {str(item) for item in archived_message_ids}
+        with self._file_guard():
+            now = self._clock()
+            updated: list[InboxItem] = []
+            acked: list[InboxItem] = []
+            released: list[InboxItem] = []
+            for item in self._items:
+                if item.session_id != sid or item.status is not InboxStatus.PENDING:
+                    updated.append(item)
+                    continue
+                if item.message_id in archived:
+                    delivered = replace(
+                        item,
+                        status=InboxStatus.DELIVERED,
+                        updated_at=now,
+                        delivered_at=now,
+                        retryable=False,
+                    )
+                    updated.append(delivered)
+                    acked.append(delivered)
+                else:
+                    queued = replace(
+                        item,
+                        status=InboxStatus.QUEUED,
+                        updated_at=now,
+                        run_id=None,
+                        retryable=True,
+                    )
+                    updated.append(queued)
+                    released.append(queued)
+            if acked or released:
+                self._save_locked(updated)
+            return tuple(acked), tuple(released)
 
     def queued(self, session_id: str) -> tuple[InboxItem, ...]:
         return self.list(session_id, status=InboxStatus.QUEUED)
@@ -484,9 +715,7 @@ _DELIVERY_QUEUE: ContextVar[asyncio.Queue[tuple[InboxItem, ...]] | None] = Conte
 )
 
 
-def bind_delivery_queue(
-    queue: asyncio.Queue[tuple[InboxItem, ...]],
-) -> Any:
+def bind_delivery_queue(queue: asyncio.Queue[tuple[InboxItem, ...]]) -> Any:
     return _DELIVERY_QUEUE.set(queue)
 
 
@@ -495,15 +724,17 @@ def reset_delivery_queue(token: Any) -> None:
 
 
 class InboxInputSource:
-    """ToolLoop input_source provider delivering queued items at safe points."""
+    """ToolLoop input_source provider for active-run safe-point delivery."""
 
     def __init__(
         self,
         store: InboxStore,
         *,
+        tracker: InboxRunTracker | None = None,
         on_delivered: Callable[[str, tuple[InboxItem, ...]], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
+        self._tracker = tracker or InboxRunTracker()
         self._on_delivered = on_delivered
         self._delivery_queues: dict[str, set[asyncio.Queue[tuple[InboxItem, ...]]]] = {}
         self._delivery_lock = threading.Lock()
@@ -526,7 +757,12 @@ class InboxInputSource:
         session_id = self._session_id(request, context)
         if session_id is None:
             return ()
-        items = self._store.claim_queued(session_id)
+        run_id = self._tracker.active(session_id)
+        if run_id is None:
+            # No active run: queued items must wait for an explicit next
+            # top-level user Turn/Exchange (ADR-0011), never a silent injection.
+            return ()
+        items = self._store.claim_pending(session_id, run_id=run_id)
         if not items:
             return ()
         steps = tuple(item_to_user_input(item) for item in items)
@@ -597,6 +833,7 @@ __all__ = [
     "InboxInputSource",
     "InboxItem",
     "InboxNotFoundError",
+    "InboxRunTracker",
     "InboxStatus",
     "InboxStore",
     "InboxStoreError",

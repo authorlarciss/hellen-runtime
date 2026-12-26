@@ -45,6 +45,7 @@ from hellen_runtime.inbox import (
     InboxInputSource,
     InboxItem,
     InboxNotFoundError,
+    InboxRunTracker,
     InboxStatus,
     InboxStore,
     inbox_payload,
@@ -92,12 +93,14 @@ class SessionServiceApi:
         blob_store: IBlobStore | None = None,
         inbox_store: InboxStore | None = None,
         inbox_source: InboxInputSource | None = None,
+        inbox_tracker: InboxRunTracker | None = None,
     ) -> None:
         self._runtime = runtime
         self._events = event_bus
         self._blob_store = blob_store
         self._inbox_store = inbox_store
         self._inbox_source = inbox_source
+        self._inbox_tracker = inbox_tracker
 
     async def _emit(self, event_type: str, data: dict[str, object]) -> None:
         if self._events is not None:
@@ -332,6 +335,67 @@ class SessionServiceApi:
     async def _ensure_session(self, session_id: str) -> None:
         await self._runtime.sessions.session(SessionId(session_id))
 
+    def _begin_inbox_run(self, session_id: str) -> str | None:
+        if self._inbox_tracker is None:
+            return None
+        return self._inbox_tracker.begin(session_id)
+
+    def _end_inbox_run(self, session_id: str, run_id: str | None) -> None:
+        if self._inbox_tracker is not None and run_id is not None:
+            self._inbox_tracker.end(session_id, run_id)
+
+    def _release_inbox_run(self, session_id: str, run_id: str | None) -> None:
+        if self._inbox_store is None or run_id is None:
+            return
+        self._inbox_store.release_pending(session_id, run_id=run_id, retryable=True)
+        self._inbox_store.mark_run_retryable(session_id, run_id)
+
+    async def _emit_inbox_delivered(
+        self,
+        session_id: str,
+        items: tuple[InboxItem, ...],
+    ) -> None:
+        if not items:
+            return
+        payloads = [inbox_payload(item) for item in items]
+        await self._emit(
+            "session.user_input.delivered",
+            {
+                "session_id": session_id,
+                "status": "delivered",
+                "items": payloads,
+                "message_ids": [item.message_id for item in items],
+                "inbox_ids": [item.inbox_id for item in items],
+            },
+        )
+
+    async def _reconcile_inbox(self, session_id: str) -> None:
+        store = self._inbox_store
+        if store is None:
+            return
+        archived = await self._runtime.user_inputs(SessionId(session_id))
+        acked, _released = store.reconcile_pending(
+            session_id,
+            [step.message_id for step in archived],
+        )
+        if acked:
+            await self._emit_inbox_delivered(session_id, acked)
+
+    async def _ack_inbox_steps(
+        self,
+        session_id: str,
+        run_id: str | None,
+        steps: tuple[Step, ...],
+    ) -> None:
+        store = self._inbox_store
+        if store is None or run_id is None:
+            return
+        archived_ids = [step.message_id for step in steps if isinstance(step, UserInputStep)]
+        acked = store.ack_delivered(session_id, archived_ids, run_id=run_id)
+        store.release_pending(session_id, run_id=run_id, retryable=True)
+        if acked:
+            await self._emit_inbox_delivered(session_id, acked)
+
     async def queue_inbox(
         self,
         session_id: str,
@@ -363,6 +427,10 @@ class SessionServiceApi:
             raise SessionApiError("actor must be 'user'") from error
         exchange_id = _optional_str(payload.get("exchange_id"), "exchange_id")
         attachments = parse_attachments(payload.get("attachments"))
+        await self._validate_blob_refs(attachments, ())
+        active_run = (
+            self._inbox_tracker.active(session_id) if self._inbox_tracker is not None else None
+        )
         try:
             item = store.enqueue(
                 session_id,
@@ -373,6 +441,7 @@ class SessionServiceApi:
                 attachments=attachments,
                 actor=actor,
                 exchange_id=exchange_id,
+                run_id=active_run,
             )
         except InboxConflictError as error:
             raise SessionApiError(
@@ -397,18 +466,22 @@ class SessionServiceApi:
     ) -> dict[str, object]:
         store = self._require_inbox_store()
         await self._ensure_session(session_id)
+        await self._reconcile_inbox(session_id)
         parsed_status: InboxStatus | None = None
         if status is not None:
             try:
                 parsed_status = InboxStatus(str(status))
             except ValueError as error:
-                raise SessionApiError("status must be queued|delivered|cancelled") from error
+                raise SessionApiError(
+                    "status must be queued|pending|delivered|cancelled"
+                ) from error
         items = [inbox_payload(item) for item in store.list(session_id, status=parsed_status)]
         return {"session_id": session_id, "items": items, "inbox": items}
 
     async def get_inbox_item(self, session_id: str, message_id: str) -> dict[str, object]:
         store = self._require_inbox_store()
         await self._ensure_session(session_id)
+        await self._reconcile_inbox(session_id)
         try:
             item = store.get(session_id, message_id)
         except InboxNotFoundError as error:
@@ -419,6 +492,7 @@ class SessionServiceApi:
     async def cancel_inbox(self, session_id: str, message_id: str) -> dict[str, object]:
         store = self._require_inbox_store()
         await self._ensure_session(session_id)
+        await self._reconcile_inbox(session_id)
         try:
             item = store.cancel(session_id, message_id)
         except InboxNotFoundError as error:
@@ -495,8 +569,11 @@ class SessionServiceApi:
         generator_enabled = loop is not None and loop.description_generator is not None
         pending_tool_calls: list[StreamEvent] = []
         source = self._inbox_source
-        delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         await self._validate_blob_refs(attachments, blocks)
+        await self._reconcile_inbox(session_id)
+        run_id = self._begin_inbox_run(session_id)
+        acked = False
+        delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         try:
             async for event in self._runtime.stream(
                 SessionId(session_id),
@@ -513,6 +590,13 @@ class SessionServiceApi:
                             yield UserInputStreamEvent(item_to_user_input(delivered_item))
                 if event.kind is StreamKind.DONE and event.turn is not None:
                     final_turn = event.turn
+                    if not acked and run_id is not None:
+                        archived_steps = await self._runtime.steps(
+                            SessionId(session_id),
+                            turn_id=final_turn.id,
+                        )
+                        await self._ack_inbox_steps(session_id, run_id, archived_steps)
+                        acked = True
                 if (
                     event.kind is StreamKind.TOOL_CALL
                     and event.tool_call is not None
@@ -566,6 +650,9 @@ class SessionServiceApi:
         finally:
             if source is not None and delivery_queue is not None:
                 source.unbind_delivery_queue(session_id, delivery_queue)
+            if run_id is not None and not acked:
+                self._release_inbox_run(session_id, run_id)
+            self._end_inbox_run(session_id, run_id)
         if final_turn is not None:
             await self._emit(
                 "session.message_sent",
@@ -606,26 +693,35 @@ class SessionServiceApi:
         attachments = parse_attachments(payload.get("attachments"))
         blocks = parse_blocks(payload.get("blocks"))
         await self._validate_blob_refs(attachments, blocks)
+        await self._reconcile_inbox(session_id)
+        run_id = self._begin_inbox_run(session_id)
         try:
-            result = await self._runtime.send(
+            try:
+                result = await self._runtime.send(
+                    SessionId(session_id),
+                    text,
+                    actor=Actor.USER,
+                    approval_id=approval_id,
+                    blocks=blocks,
+                    attachments=attachments,
+                )
+            except ApprovalRequiredError as error:
+                await self._emit(
+                    "approval.created",
+                    {"approval_id": error.approval_id, "session_id": session_id},
+                )
+                raise
+            agent_steps = await self._runtime.steps(
                 SessionId(session_id),
-                text,
-                actor=Actor.USER,
-                approval_id=approval_id,
-                blocks=blocks,
-                attachments=attachments,
+                turn_id=result.agent_turn.id,
             )
-        except ApprovalRequiredError as error:
-            await self._emit(
-                "approval.created",
-                {"approval_id": error.approval_id, "session_id": session_id},
-            )
+            payload = _chat_result_payload(result, steps=agent_steps)
+            await self._ack_inbox_steps(session_id, run_id, agent_steps)
+        except BaseException:
+            self._release_inbox_run(session_id, run_id)
             raise
-        agent_steps = await self._runtime.steps(
-            SessionId(session_id),
-            turn_id=result.agent_turn.id,
-        )
-        payload = _chat_result_payload(result, steps=agent_steps)
+        finally:
+            self._end_inbox_run(session_id, run_id)
         await self._emit(
             "session.message_sent",
             {

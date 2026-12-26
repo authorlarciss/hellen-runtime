@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -14,16 +15,21 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
+from hellen_alphabet.psi.contracts.alpha import Actor
 from hellen_harness.psi.contracts.alpha import (
     ChatRequest,
     ModelManifest,
     ResponderReply,
+    SessionId,
     StreamChunk,
     ToolCall,
     ToolContext,
     ToolResult,
     ToolRisk,
     ToolSpec,
+    TurnId,
+    UserInputStatus,
+    UserInputStep,
 )
 from hellen_harness.psi.contracts.beta import ToolDispatcher, ToolRegistry
 
@@ -120,6 +126,118 @@ def _kinds(steps: list[dict[str, Any]]) -> list[str]:
     return [str(step["kind"]) for step in steps]
 
 
+class InboxTool:
+    manifest = ToolSpec(
+        name="inbox_tool",
+        description="Queue/cancel inbox input during an active run",
+        risk=ToolRisk.READ,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string"},
+                "text": {"type": "string"},
+                "inbox_id": {"type": "string"},
+                "cancel": {"type": "boolean"},
+            },
+            "required": ["message_id", "text"],
+        },
+    )
+
+    def __init__(self, holder: dict[str, Any]) -> None:
+        self._holder = holder
+
+    async def call(
+        self,
+        arguments: dict[str, Any],
+        context: ToolContext,
+    ) -> ToolResult:
+        runtime: Runtime = self._holder["runtime"]
+        session_id = str(context.session_id)
+        message_id = str(arguments["message_id"])
+        run_id = runtime._inbox_tracker.active(session_id)
+        runtime.inbox_store.enqueue(
+            session_id,
+            message_id=message_id,
+            inbox_id=str(arguments["inbox_id"]) if arguments.get("inbox_id") else None,
+            text=str(arguments["text"]),
+            run_id=run_id,
+        )
+        if arguments.get("cancel"):
+            runtime.inbox_store.cancel(session_id, message_id)
+        return ToolResult(ok=True, output="inbox-tool-ok")
+
+
+class ActionProvider:
+    manifest = ModelManifest(
+        provider_id="action",
+        model="action-1",
+        capabilities=("chat", "stream", "tools"),
+        context_window=8192,
+        max_output=1024,
+        tools=True,
+    )
+
+    def __init__(self, arguments: dict[str, object]) -> None:
+        self.arguments = dict(arguments)
+        self.requests: list[ChatRequest] = []
+
+    async def complete(self, request: ChatRequest) -> ResponderReply:
+        self.requests.append(request)
+        if request.tool_results:
+            return ResponderReply(text="done")
+        return ResponderReply(
+            text="",
+            tool_calls=(ToolCall(id="call-1", name="inbox_tool", arguments=self.arguments),),
+        )
+
+    async def stream(self, request: ChatRequest) -> Any:
+        reply = await self.complete(request)
+        yield StreamChunk(text=reply.text, tool_calls=reply.tool_calls)
+
+    def count_tokens(self, text: str) -> int | None:
+        return None
+
+
+class WaitTool:
+    manifest = ToolSpec(
+        name="wait_tool",
+        description="Sleep so a queued input can arrive during the active run",
+        risk=ToolRisk.READ,
+        input_schema={"type": "object"},
+    )
+
+    async def call(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        del arguments, context
+        await asyncio.sleep(0.35)
+        return ToolResult(ok=True, output="waited")
+
+
+class WaitProvider:
+    manifest = ModelManifest(
+        provider_id="wait",
+        model="wait-1",
+        capabilities=("chat", "stream", "tools"),
+        context_window=8192,
+        max_output=1024,
+        tools=True,
+    )
+
+    async def complete(self, request: ChatRequest) -> ResponderReply:
+        if request.tool_results:
+            return ResponderReply(text="done")
+        return ResponderReply(
+            text="",
+            tool_calls=(ToolCall(id="wait-1", name="wait_tool", arguments={}),),
+        )
+
+    async def stream(self, request: ChatRequest) -> Any:
+        reply = await self.complete(request)
+        yield StreamChunk(text=reply.text, tool_calls=reply.tool_calls)
+
+    def count_tokens(self, text: str) -> int | None:
+        return None
+
+
 def test_inbox_store_durability_validation_ownership_and_concurrency(tmp_path: Path) -> None:
     store = InboxStore(tmp_path, clock=lambda: NOW)
     path = tmp_path / "inbox.json"
@@ -166,8 +284,12 @@ def test_inbox_store_durability_validation_ownership_and_concurrency(tmp_path: P
 
     claimed = store.claim_queued("s1")
     assert [item.message_id for item in claimed] == ["m-text", "m-json"]
-    assert all(item.status is InboxStatus.DELIVERED for item in claimed)
-    assert all(item.delivered_at == NOW for item in claimed)
+    assert all(item.status is InboxStatus.PENDING for item in claimed)
+    assert all(item.delivered_at is None for item in claimed)
+    acked = store.ack_delivered("s1", [item.message_id for item in claimed])
+    assert [item.message_id for item in acked] == ["m-text", "m-json"]
+    assert all(item.status is InboxStatus.DELIVERED for item in acked)
+    assert all(item.delivered_at == NOW for item in acked)
     assert store.claim_queued("s1") == ()
     assert store.list("s2")[0].status is InboxStatus.QUEUED
 
@@ -184,6 +306,22 @@ def test_inbox_store_durability_validation_ownership_and_concurrency(tmp_path: P
         reopened.cancel("s2", "m-missing")
 
     cancelled = reopened.enqueue("s1", message_id="m-cancel", text="drop me")
+    reopened.enqueue("s1", message_id="m-pending", text="pending", run_id="run-x")
+    pending_claims = reopened.claim_pending("s1", run_id="run-x")
+    assert [item.message_id for item in pending_claims] == ["m-pending"]
+    with pytest.raises(InboxConflictError):
+        reopened.cancel("s1", "m-pending")
+    released = reopened.release_pending("s1", run_id="run-x", retryable=True)
+    assert [item.message_id for item in released] == ["m-pending"]
+    assert reopened.get("s1", "m-pending").status is InboxStatus.QUEUED
+    acked_reconcile, released_reconcile = reopened.reconcile_pending("s1", [])
+    assert acked_reconcile == ()
+    retried = reopened.claim_pending("s1", run_id="run-new")
+    assert [item.message_id for item in retried] == ["m-pending"]
+    assert reopened.claim_pending("s1", run_id="run-new") == ()
+    acked_reconcile, _ = reopened.reconcile_pending("s1", ["m-pending"])
+    assert [item.message_id for item in acked_reconcile] == ["m-pending"]
+    assert reopened.get("s1", "m-pending").status is InboxStatus.DELIVERED
     cancelled = reopened.cancel("s1", cancelled.message_id)
     assert cancelled.status is InboxStatus.CANCELLED
     assert cancelled.cancelled_at == NOW
@@ -205,6 +343,9 @@ def test_inbox_store_durability_validation_ownership_and_concurrency(tmp_path: P
     assert len(data["items"]) >= 32
     claimed_s3 = reopened.claim_queued("s3")
     assert len(claimed_s3) == 32
+    assert all(item.status is InboxStatus.PENDING for item in claimed_s3)
+    acked_s3 = reopened.ack_delivered("s3", [item.message_id for item in claimed_s3])
+    assert len(acked_s3) == 32
     assert reopened.claim_queued("s3") == ()
     reopened_again = InboxStore(tmp_path)
     assert len(reopened_again.list("s3")) == 32
@@ -352,25 +493,23 @@ async def test_runtime_inbox_api_validation_cancel_and_reopen(
         reopened.stop()
 
 
-async def test_safe_point_delivery_cancel_and_run_complete_behavior(
+async def test_active_run_injection_cancel_and_run_complete_behavior(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_env(monkeypatch)
-    data_dir = tmp_path / "data"
-    provider = RecordingProvider()
-    runtime = Runtime(data_dir, model_provider=provider)
+    holder: dict[str, Any] = {}
+    provider = ActionProvider({"message_id": "m1", "inbox_id": "i1", "text": "inject me"})
+    dispatcher = ToolDispatcher(ToolRegistry(builtins=[InboxTool(holder)]))
+    runtime = Runtime(tmp_path / "data", model_provider=provider, tool_dispatcher=dispatcher)
+    holder["runtime"] = runtime
     info = await runtime.start()
     try:
         sid = await _create_session(info, tmp_path)
         base = info.api_url + f"/api/v1/sessions/{sid}"
-        status, _ = _request(
-            base + "/inbox",
-            method="POST",
-            token=info.token,
-            payload={"message_id": "m1", "inbox_id": "i1", "text": "inject me"},
-        )
-        assert status == 201
+
+        # Active run: item queued by a tool during the run is delivered at the
+        # next safe point (after the tool batch), inside the same agent Turn.
         status, sent = _request(
             base + "/messages",
             method="POST",
@@ -379,89 +518,80 @@ async def test_safe_point_delivery_cancel_and_run_complete_behavior(
         )
         assert status == 200
         steps = sent["steps"]
-        assert _kinds(steps) == ["user_input", "tool_call"]
-        user_step = steps[0]
+        assert _kinds(steps) == ["tool_call", "user_input"]
+        user_step = steps[1]
         assert user_step["message_id"] == "m1"
         assert user_step["inbox_id"] == "i1"
         assert user_step["text"] == "inject me"
         assert user_step["status"] == "delivered"
-        assert user_step["actor"] == "user"
         assert "tool_call" not in user_step
-        assert provider.requests[0].user_messages[0].message_id == "m1"
-        assert "inject me" in provider.requests[0].prompt
-        status, inbox = _request(base + "/inbox", token=info.token)
+        assert provider.requests[1].user_messages[0].message_id == "m1"
+        assert "inject me" in provider.requests[1].prompt
+        status, inbox = _request(base + "/inbox/m1", token=info.token)
         assert status == 200
-        assert inbox["items"][0]["status"] == "delivered"
-        assert inbox["items"][0]["delivered_at"] is not None
+        assert inbox["status"] == "delivered"
+        assert inbox["delivered_at"] is not None
         status, history = _request(base + "/history", token=info.token)
         assert status == 200
-        # Inbox delivery is a Step inside the active agent Turn, not a new Turn.
         assert [turn["author"] for turn in history["turns"]] == ["user", "agent"]
-        assert _kinds(history["turns"][1]["steps"]) == ["user_input", "tool_call"]
+        assert _kinds(history["turns"][1]["steps"]) == ["tool_call", "user_input"]
 
-        # Delivered item is never duplicated in a later run.
-        status, sent2 = _request(
+        # Cancelled during the active run: never injected.
+        provider.arguments = {
+            "message_id": "m-cancel",
+            "text": "do not inject",
+            "cancel": True,
+        }
+        status, cancelled_send = _request(
             base + "/messages",
             method="POST",
             token=info.token,
-            payload={"text": "run again"},
+            payload={"text": "run cancelled"},
         )
         assert status == 200
-        assert _kinds(sent2["steps"]) == ["tool_call"]
-        assert "inject me" not in provider.requests[2].prompt
-
-        # Cancelled item is never delivered.
-        status, _ = _request(
-            base + "/inbox",
-            method="POST",
-            token=info.token,
-            payload={"message_id": "m-cancel", "text": "do not inject"},
-        )
-        assert status == 201
-        status, cancelled = _request(base + "/inbox/m-cancel", method="DELETE", token=info.token)
+        assert _kinds(cancelled_send["steps"]) == ["tool_call"]
+        assert "do not inject" not in provider.requests[-1].prompt
+        status, cancelled = _request(base + "/inbox/m-cancel", token=info.token)
         assert status == 200 and cancelled["status"] == "cancelled"
-        status, sent3 = _request(
-            base + "/messages",
-            method="POST",
-            token=info.token,
-            payload={"text": "run after cancel"},
-        )
-        assert status == 200
-        assert _kinds(sent3["steps"]) == ["tool_call"]
-        assert "do not inject" not in provider.requests[4].prompt
-        status, inbox = _request(base + "/inbox/m-cancel", token=info.token)
-        assert status == 200 and inbox["status"] == "cancelled"
 
-        # Run complete behavior: queue after completion remains queued; next run
-        # delivers it at its first safe point in the new agent Turn.
+        # Run-complete behavior: queued after completion stays queued and is
+        # NOT silently injected into the next agent Turn; it remains available
+        # for an explicit next top-level user Turn / new Exchange.
         status, history_before = _request(base + "/history", token=info.token)
         turns_before = len(history_before["turns"])
         status, _ = _request(
             base + "/inbox",
             method="POST",
             token=info.token,
-            payload={"message_id": "m-next", "text": "next run input"},
+            payload={"message_id": "m-next", "text": "next top-level input"},
         )
         assert status == 201
         status, queued = _request(base + "/inbox/m-next", token=info.token)
         assert queued["status"] == "queued"
         status, history_after_queue = _request(base + "/history", token=info.token)
         assert len(history_after_queue["turns"]) == turns_before
-        status, sent4 = _request(
+
+        provider.arguments = {"message_id": "m-unrelated", "text": "unrelated"}
+        status, sent_next = _request(
             base + "/messages",
             method="POST",
             token=info.token,
             payload={"text": "next run"},
         )
         assert status == 200
-        assert _kinds(sent4["steps"]) == ["user_input", "tool_call"]
-        assert sent4["steps"][0]["message_id"] == "m-next"
-        assert "next run input" in provider.requests[-2].prompt
+        assert _kinds(sent_next["steps"]) == ["tool_call", "user_input"]
+        assert sent_next["steps"][1]["message_id"] == "m-unrelated"
+        assert "next top-level input" not in provider.requests[-1].prompt
+        status, still_queued = _request(base + "/inbox/m-next", token=info.token)
+        assert still_queued["status"] == "queued"
         status, history_after = _request(base + "/history", token=info.token)
         assert len(history_after["turns"]) == turns_before + 2
-        assert [turn["author"] for turn in history_after["turns"][-2:]] == ["user", "agent"]
-        status, delivered = _request(base + "/inbox/m-next", token=info.token)
-        assert delivered["status"] == "delivered"
+        assert all(
+            step.get("message_id") != "m-next"
+            for turn in history_after["turns"]
+            for step in turn.get("steps", [])
+            if isinstance(step, dict)
+        )
     finally:
         runtime.stop()
 
@@ -494,6 +624,7 @@ async def test_no_tool_batch_split_queued_mid_run(
                 message_id="mid-batch",
                 inbox_id="inbox-mid",
                 text="mid batch input",
+                run_id=runtime._inbox_tracker.active(session_id),
             )
             return ToolResult(ok=True, output="queued")
 
@@ -587,34 +718,17 @@ async def test_inbox_events_and_stream_user_input_sse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_env(monkeypatch)
-    provider = RecordingProvider()
-    runtime = Runtime(tmp_path / "data", model_provider=provider)
+    provider = WaitProvider()
+    runtime = Runtime(
+        tmp_path / "data",
+        model_provider=provider,
+        tool_dispatcher=ToolDispatcher(ToolRegistry(builtins=[WaitTool()])),
+    )
     info = await runtime.start()
     subscription = await runtime._call_on_loop(runtime._events.subscribe())
     try:
         sid = await _create_session(info, tmp_path)
         base = info.api_url + f"/api/v1/sessions/{sid}"
-        status, _ = _request(
-            base + "/inbox",
-            method="POST",
-            token=info.token,
-            payload={"message_id": "m-event", "text": "event input"},
-        )
-        assert status == 201
-        queued_event = None
-        for _ in range(8):
-            event = await asyncio.wait_for(
-                runtime._call_on_loop(subscription.get()),
-                timeout=3,
-            )
-            if event is not None and event.type == "session.user_input.queued":
-                queued_event = event
-                break
-        assert queued_event is not None
-        assert queued_event.data["status"] == "queued"
-        assert queued_event.data["message_id"] == "m-event"
-
-        # Chat SSE emits message.user_input when delivered at a safe point.
         parsed = urlsplit(info.api_url)
         assert parsed.hostname is not None and parsed.port is not None
         reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
@@ -629,10 +743,10 @@ async def test_inbox_events_and_stream_user_input_sse(
         ]
         writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
         await writer.drain()
+        events: list[tuple[str, dict[str, Any]]] = []
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=3)
             assert b"200 OK" in head
-            events: list[tuple[str, dict[str, Any]]] = []
             while True:
                 frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), timeout=5)
                 lines = frame.decode("utf-8").strip().split("\n")
@@ -643,6 +757,14 @@ async def test_inbox_events_and_stream_user_input_sse(
                     next(line.removeprefix("data: ") for line in lines if line.startswith("data: "))
                 )
                 events.append((event_type, data))
+                if event_type == "message.tool_call":
+                    await asyncio.to_thread(
+                        _request,
+                        base + "/inbox",
+                        method="POST",
+                        token=info.token,
+                        payload={"message_id": "m-event", "text": "event input"},
+                    )
                 if event_type in {"message.done", "message.error"}:
                     break
         finally:
@@ -658,15 +780,24 @@ async def test_inbox_events_and_stream_user_input_sse(
         assert user_event["text"] == "event input"
         assert user_event["step"]["message_id"] == "m-event"
 
+        queued_event = None
         delivered_event = None
-        for _ in range(8):
+        for _ in range(16):
             event = await asyncio.wait_for(
                 runtime._call_on_loop(subscription.get()),
                 timeout=3,
             )
-            if event is not None and event.type == "session.user_input.delivered":
+            if event is None:
+                continue
+            if event.type == "session.user_input.queued":
+                queued_event = event
+            if event.type == "session.user_input.delivered":
                 delivered_event = event
+            if queued_event is not None and delivered_event is not None:
                 break
+        assert queued_event is not None
+        assert queued_event.data["status"] == "queued"
+        assert queued_event.data["message_id"] == "m-event"
         assert delivered_event is not None
         assert delivered_event.data["status"] == "delivered"
         assert delivered_event.data["message_ids"] == ["m-event"]
@@ -679,3 +810,260 @@ async def test_inbox_store_file_is_not_world_readable(tmp_path: Path) -> None:
     store = InboxStore(tmp_path / "nested")
     store.enqueue("s", message_id="m", text="hi")
     assert os.stat(tmp_path / "nested" / "inbox.json").st_mode & 0o777 == 0o600
+
+
+class CrashProvider:
+    manifest = ModelManifest(
+        provider_id="crash",
+        model="crash-1",
+        capabilities=("chat", "stream", "tools"),
+        context_window=8192,
+        max_output=1024,
+        tools=True,
+    )
+
+    def __init__(self) -> None:
+        self.fail_after_injection = True
+        self.requests: list[ChatRequest] = []
+
+    async def complete(self, request: ChatRequest) -> ResponderReply:
+        self.requests.append(request)
+        if self.fail_after_injection:
+            if request.tool_results:
+                raise RuntimeError("crash after safe-point injection")
+            return ResponderReply(
+                text="",
+                tool_calls=(
+                    ToolCall(
+                        id="c-crash",
+                        name="inbox_tool",
+                        arguments={"message_id": "m-crash", "text": "crash input"},
+                    ),
+                ),
+            )
+        return ResponderReply(text="recovered")
+
+    async def stream(self, request: ChatRequest) -> Any:
+        reply = await self.complete(request)
+        yield StreamChunk(text=reply.text, tool_calls=reply.tool_calls)
+
+    def count_tokens(self, text: str) -> int | None:
+        return None
+
+
+async def test_crash_releases_pending_and_retry_delivers_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    holder: dict[str, Any] = {}
+    provider = CrashProvider()
+    dispatcher = ToolDispatcher(ToolRegistry(builtins=[InboxTool(holder)]))
+    runtime = Runtime(
+        tmp_path / "data",
+        model_provider=provider,
+        tool_dispatcher=dispatcher,
+    )
+    holder["runtime"] = runtime
+    info = await runtime.start()
+    try:
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        status, _problem = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "run that crashes"},
+        )
+        assert status != 200
+        status, item = _request(base + "/inbox/m-crash", token=info.token)
+        assert status == 200
+        assert item["status"] == "queued"
+        assert item["delivered_at"] is None
+        status, inputs = _request(base + "/user-inputs", token=info.token)
+        assert status == 200
+        assert inputs["user_inputs"] == []
+
+        provider.fail_after_injection = False
+        status, retried = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "retry run"},
+        )
+        assert status == 200
+        assert _kinds(retried["steps"]) == ["user_input"]
+        assert retried["steps"][0]["message_id"] == "m-crash"
+        assert provider.requests[-1].user_messages[0].message_id == "m-crash"
+        assert "crash input" in provider.requests[-1].prompt
+        status, item = _request(base + "/inbox/m-crash", token=info.token)
+        assert status == 200 and item["status"] == "delivered"
+        status, inputs = _request(base + "/user-inputs", token=info.token)
+        assert status == 200
+        assert [step["message_id"] for step in inputs["user_inputs"]] == ["m-crash"]
+
+        # No duplicate on a later run; duplicate enqueue rejected.
+        status, later = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "later run"},
+        )
+        assert status == 200
+        assert _kinds(later["steps"]) == []
+        status, inputs = _request(base + "/user-inputs", token=info.token)
+        assert status == 200
+        assert len(inputs["user_inputs"]) == 1
+        status, duplicate = _request(
+            base + "/inbox",
+            method="POST",
+            token=info.token,
+            payload={"message_id": "m-crash", "text": "duplicate"},
+        )
+        assert status == 409
+    finally:
+        runtime.stop()
+
+
+async def test_reconcile_pending_with_archive_or_release_for_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    provider = CrashProvider()
+    provider.fail_after_injection = False
+    runtime = Runtime(tmp_path / "data", model_provider=provider)
+    info = await runtime.start()
+    try:
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        status, sent = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "seed turn"},
+        )
+        assert status == 200
+        turn_id = str(sent["agent_turn"]["id"])
+
+        # Simulate crash after archive append but before inbox ack.
+        runtime.inbox_store.enqueue(
+            sid,
+            message_id="m-reconciled",
+            text="already archived",
+            run_id="run-old",
+        )
+        claimed = runtime.inbox_store.claim_pending(sid, run_id="run-old")
+        assert [item.message_id for item in claimed] == ["m-reconciled"]
+        assert runtime.inbox_store.get(sid, "m-reconciled").status is InboxStatus.PENDING
+        archived = UserInputStep(
+            message_id="m-reconciled",
+            text="already archived",
+            status=UserInputStatus.DELIVERED,
+            session_id=SessionId(sid),
+            turn_id=TurnId(turn_id),
+            actor=Actor.USER,
+        )
+        await runtime.append_user_input(sid, turn_id, archived)
+        status, item = _request(base + "/inbox/m-reconciled", token=info.token)
+        assert status == 200
+        assert item["status"] == "delivered"
+
+        # Simulate crash before archive: pending item is released for retry.
+        runtime.inbox_store.enqueue(
+            sid,
+            message_id="m-orphan",
+            text="not archived",
+            run_id="run-orphan",
+        )
+        runtime.inbox_store.claim_pending(sid, run_id="run-orphan")
+        assert runtime.inbox_store.get(sid, "m-orphan").status is InboxStatus.PENDING
+        status, orphan = _request(base + "/inbox/m-orphan", token=info.token)
+        assert status == 200
+        assert orphan["status"] == "queued"
+        assert runtime.inbox_store.get(sid, "m-orphan").retryable is True
+        status, inputs = _request(base + "/user-inputs", token=info.token)
+        assert status == 200
+        assert [step["message_id"] for step in inputs["user_inputs"]] == ["m-reconciled"]
+    finally:
+        runtime.stop()
+
+
+async def test_inbox_queue_attachment_requires_existing_blob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    runtime = Runtime(tmp_path / "data")
+    info = await runtime.start()
+    try:
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        uploaded = base64.b64encode(b"hello").decode("ascii")
+        status, blob = _request(
+            info.api_url + "/api/v1/blobs",
+            method="POST",
+            token=info.token,
+            payload={"media_type": "text/plain", "data_base64": uploaded},
+        )
+        assert status == 201
+        attachment = {
+            "sha256": blob["sha256"],
+            "media_type": blob["media_type"],
+            "size": blob["size"],
+        }
+        status, queued = _request(
+            base + "/inbox",
+            method="POST",
+            token=info.token,
+            payload={
+                "message_id": "m-attach",
+                "attachments": [attachment],
+            },
+        )
+        assert status == 201
+        assert queued["attachments"][0]["sha256"] == blob["sha256"]
+
+        status, missing = _request(
+            base + "/inbox",
+            method="POST",
+            token=info.token,
+            payload={
+                "message_id": "m-missing",
+                "attachments": [
+                    {
+                        "sha256": "f" * 64,
+                        "media_type": "text/plain",
+                        "size": 5,
+                    }
+                ],
+            },
+        )
+        assert status == 400
+        assert missing["code"] == "bad_request"
+    finally:
+        runtime.stop()
+
+
+def test_inbox_store_cross_instance_lock_reloads_before_mutating(tmp_path: Path) -> None:
+    first = InboxStore(tmp_path)
+    second = InboxStore(tmp_path)
+
+    def enqueue(store: InboxStore, prefix: str) -> None:
+        for index in range(10):
+            store.enqueue("s", message_id=f"{prefix}-{index}", text=prefix)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(enqueue, first, "first"),
+            pool.submit(enqueue, second, "second"),
+        ]
+        for future in futures:
+            future.result()
+    items = first.list("s")
+    assert len(items) == 20
+    assert {item.message_id for item in items} == {
+        *(f"first-{index}" for index in range(10)),
+        *(f"second-{index}" for index in range(10)),
+    }
+    assert second.path.parent.joinpath("inbox.json.lock").exists()

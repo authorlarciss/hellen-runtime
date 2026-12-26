@@ -21,6 +21,7 @@ from hellen_runtime.inbox import InboxError as InboxError
 from hellen_runtime.inbox import InboxInputSource as InboxInputSource
 from hellen_runtime.inbox import InboxItem as InboxItem
 from hellen_runtime.inbox import InboxNotFoundError as InboxNotFoundError
+from hellen_runtime.inbox import InboxRunTracker as InboxRunTracker
 from hellen_runtime.inbox import InboxStatus as InboxStatus
 from hellen_runtime.inbox import InboxStore as InboxStore
 from hellen_runtime.inbox import InboxStoreError as InboxStoreError
@@ -87,6 +88,7 @@ __all__ = [
     "InboxInputSource",
     "InboxItem",
     "InboxNotFoundError",
+    "InboxRunTracker",
     "InboxStatus",
     "InboxStore",
     "InboxStoreError",

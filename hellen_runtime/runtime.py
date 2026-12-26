@@ -68,9 +68,8 @@ from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.image_config import ImageConfig
 from hellen_runtime.inbox import (
     InboxInputSource,
-    InboxItem,
+    InboxRunTracker,
     InboxStore,
-    inbox_payload,
 )
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
@@ -728,9 +727,10 @@ class Runtime:
         self._tools: tuple[dict[str, object], ...] = ()
         self._events = RuntimeEventBus()
         self._inbox_store = InboxStore(self.data_dir)
+        self._inbox_tracker = InboxRunTracker()
         self._inbox_input_source = InboxInputSource(
             self._inbox_store,
-            on_delivered=self._on_inbox_delivered,
+            tracker=self._inbox_tracker,
         )
         if token_registry is not None and client_tokens is not None:
             raise ValueError("pass token_registry or client_tokens, not both")
@@ -936,6 +936,7 @@ class Runtime:
                 tool_audit=self._tool_audit_metadata,
                 inbox_store=self._inbox_store,
                 inbox_source=self._inbox_input_source,
+                inbox_tracker=self._inbox_tracker,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -1132,23 +1133,6 @@ class Runtime:
             )
 
         return await self._call_on_loop(call())
-
-    async def _on_inbox_delivered(
-        self,
-        session_id: str,
-        items: tuple[InboxItem, ...],
-    ) -> None:
-        payloads = [inbox_payload(item) for item in items]
-        await self._events.publish(
-            "session.user_input.delivered",
-            {
-                "session_id": session_id,
-                "status": "delivered",
-                "items": payloads,
-                "message_ids": [item.message_id for item in items],
-                "inbox_ids": [item.inbox_id for item in items],
-            },
-        )
 
     @property
     def inbox_store(self) -> InboxStore:

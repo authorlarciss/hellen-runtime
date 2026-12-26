@@ -37,7 +37,7 @@ from hellen_runtime.agents import (
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
-from hellen_runtime.inbox import InboxInputSource, InboxStore
+from hellen_runtime.inbox import InboxInputSource, InboxRunTracker, InboxStore
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import (
@@ -110,6 +110,7 @@ class RuntimeApi:
         tool_audit: Mapping[str, object] | None = None,
         inbox_store: InboxStore | None = None,
         inbox_source: InboxInputSource | None = None,
+        inbox_tracker: InboxRunTracker | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -156,6 +157,7 @@ class RuntimeApi:
                 blob_store=blob_store,
                 inbox_store=inbox_store,
                 inbox_source=inbox_source,
+                inbox_tracker=inbox_tracker,
             )
             if agent_runtime is not None
             else None
