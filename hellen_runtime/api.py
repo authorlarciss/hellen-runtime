@@ -11,7 +11,6 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.gamma.public.archive_api import ArchiveApi
-from hellen_harness.beta.public.archive_sessions import ArchiveSessionStore
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -148,9 +147,6 @@ class RuntimeApi:
         self._sse_tasks: set[asyncio.Task[None]] = set()
         self._connections: set[asyncio.StreamWriter] = set()
         self._connection_tasks: set[asyncio.Task[None]] = set()
-        self._participant_store = (
-            ArchiveSessionStore(archive_engine) if archive_engine is not None else None
-        )
         self._agents = (
             AgentService(agent_runtime, self._events, store=agent_store)
             if agent_runtime is not None
@@ -167,7 +163,6 @@ class RuntimeApi:
                 inbox_store=inbox_store,
                 inbox_source=inbox_source,
                 inbox_tracker=inbox_tracker,
-                participant_store=self._participant_store,
             )
             if agent_runtime is not None
             else None

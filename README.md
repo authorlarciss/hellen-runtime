@@ -182,12 +182,14 @@ PUT    /api/v1/sessions/{id}/participants/{participant_id}
   `user` participant; once explicit participants exist, explicit list wins;
 - participant fields: `participant_id`, `kind=user|agent`, `display_name`,
   optional `role_id`, `profile_key`, `metadata`, `status=active|disabled`;
-- PATCH/PUT update status and/or metadata; duplicate participant ids in a
-  session return 409 `participant_exists`; missing/cross-session participants
-  return 404; validation errors 400;
+- PATCH/PUT update status and/or metadata through the public harness
+  `AgentRuntime.update_participant(status=..., metadata=...)` API; duplicate
+  participant ids in a session return 409 `participant_exists`;
+  missing/cross-session participants return 404; validation errors 400;
 - `POST /api/v1/sessions` accepts optional `participants` list passthrough;
-- metadata is sanitized before storage and response: secret/token/password/
-  api_key-like keys are replaced with `<redacted>`;
+- metadata redaction is owned by harness (`append_participant` /
+  `update_participant`): secret/token/password/api_key-like keys are replaced
+  with `<redacted>` before storage and returned sanitized;
 - participant records persist in archive and survive Runtime restart.
 
 ## Mixed tool and user-input steps

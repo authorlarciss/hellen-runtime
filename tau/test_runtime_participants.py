@@ -419,3 +419,118 @@ async def test_participant_validation_ownership_duplicate_errors(
         assert status == 400
     finally:
         runtime.stop()
+
+
+async def test_update_participant_uses_public_harness_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    import hellen_harness.psi.core as harness_core
+
+    import hellen_runtime.sessions as runtime_sessions
+
+    # Private archive helper and runtime-side redaction implementation are gone.
+    for removed in (
+        "_update_participant_fields",
+        "_safe_participant_metadata",
+        "_safe_participant_metadata_value",
+        "_SENSITIVE_METADATA_PARTS",
+    ):
+        assert not hasattr(runtime_sessions, removed)
+
+    data_dir = tmp_path / "data"
+    runtime = Runtime(data_dir)
+    info = await runtime.start()
+    sid = ""
+    try:
+        sid = str((await _create_session(info, tmp_path))["id"])
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        status, _ = _request(
+            base + "/participants",
+            method="POST",
+            token=info.token,
+            payload={
+                "participant_id": "worker",
+                "kind": "agent",
+                "display_name": "Worker",
+            },
+        )
+        assert status == 201
+        assert runtime._agent is not None
+        calls: list[tuple[object, ...]] = []
+        original = harness_core.AgentRuntime.update_participant
+
+        async def recorded(
+            self: Any,
+            session_id: Any,
+            participant_id: str,
+            status: Any = None,
+            metadata: Any = None,
+        ) -> Any:
+            calls.append((session_id, participant_id, status, metadata))
+            return await original(
+                self,
+                session_id,
+                participant_id,
+                status=status,
+                metadata=metadata,
+            )
+
+        monkeypatch.setattr(
+            harness_core.AgentRuntime,
+            "update_participant",
+            recorded,
+        )
+        status, updated = _request(
+            base + "/participants/worker",
+            method="PATCH",
+            token=info.token,
+            payload={
+                "metadata": {
+                    "team": "core",
+                    "api_key": "runtime-secret",
+                    "nested": {"auth_token": "nested-secret", "note": "ok"},
+                }
+            },
+        )
+        assert status == 200
+        assert calls
+        assert calls[-1][1] == "worker"
+        passed_metadata = calls[-1][3]
+        assert isinstance(passed_metadata, dict)
+        assert passed_metadata["api_key"] == "runtime-secret"
+        assert updated["metadata"] == {
+            "team": "core",
+            "api_key": "<redacted>",
+            "nested": {"auth_token": "<redacted>", "note": "ok"},
+        }
+        assert "runtime-secret" not in json.dumps(updated)
+        assert "nested-secret" not in json.dumps(updated)
+
+        status, invalid = _request(
+            base + "/participants/worker",
+            method="PATCH",
+            token=info.token,
+            payload={"metadata": ["not", "an", "object"]},
+        )
+        assert status == 400
+        assert invalid["code"] == "bad_request"
+    finally:
+        runtime.stop()
+
+    reopened = Runtime(data_dir)
+    reopened_info = await reopened.start()
+    try:
+        status, single = _request(
+            reopened_info.api_url + f"/api/v1/sessions/{sid}/participants/worker",
+            token=reopened_info.token,
+        )
+        assert status == 200
+        assert single["metadata"] == {
+            "team": "core",
+            "api_key": "<redacted>",
+            "nested": {"auth_token": "<redacted>", "note": "ok"},
+        }
+    finally:
+        reopened.stop()
