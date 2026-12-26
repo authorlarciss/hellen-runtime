@@ -21,6 +21,24 @@ def _default_data_dir() -> Path:
     return root / "hellen"
 
 
+_CLI_UNSET = object()
+
+
+def _parse_max_result_tokens_cli(raw: str) -> int | None:
+    text = raw.strip()
+    if text.lower() in {"none", "null", "off"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "max_result_tokens must be a positive integer or None"
+        ) from error
+    if value < 1:
+        raise argparse.ArgumentTypeError("max_result_tokens must be a positive integer or None")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hellen-runtime")
     parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
@@ -32,6 +50,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--description-max-chars", type=int, default=None)
     parser.add_argument("--description-timeout", type=float, default=None)
+    parser.add_argument(
+        "--max-result-tokens",
+        type=_parse_max_result_tokens_cli,
+        default=_CLI_UNSET,
+        metavar="N|none",
+        help="tool result token budget (default 4000; none/off disables)",
+    )
     return parser
 
 
@@ -63,18 +88,30 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "models": list(info.models),
         "tools": list(info.tools),
         "max_agent_depth": info.max_agent_depth,
+        "max_result_tokens": info.max_result_tokens,
         "description_generator": dict(info.description_generator),
     }
 
 
 async def _run(namespace: argparse.Namespace) -> int:
-    runtime = Runtime(
-        namespace.data_dir,
-        host=namespace.host,
-        description_model=namespace.description_model,
-        description_max_chars=namespace.description_max_chars,
-        description_timeout=namespace.description_timeout,
-    )
+    max_tokens = getattr(namespace, "max_result_tokens", _CLI_UNSET)
+    if max_tokens is None or isinstance(max_tokens, int):
+        runtime = Runtime(
+            namespace.data_dir,
+            host=namespace.host,
+            description_model=namespace.description_model,
+            description_max_chars=namespace.description_max_chars,
+            description_timeout=namespace.description_timeout,
+            max_result_tokens=max_tokens,
+        )
+    else:
+        runtime = Runtime(
+            namespace.data_dir,
+            host=namespace.host,
+            description_model=namespace.description_model,
+            description_max_chars=namespace.description_max_chars,
+            description_timeout=namespace.description_timeout,
+        )
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)
     stop = asyncio.Event()

@@ -20,6 +20,7 @@ from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
 from hellen_harness.psi.contracts.beta import (
+    DEFAULT_MAX_RESULT_TOKENS,
     AgentStore,
     ModelRegistry,
     ToolDescriptionGenerator,
@@ -83,6 +84,28 @@ def _resolve_max_agent_depth(value: object) -> int | None:
     return resolved
 
 
+def _resolve_max_result_tokens(value: object) -> int | None:
+    if value is not _UNSET:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max_result_tokens must be a positive integer or None")
+        return value
+    raw = os.environ.get("HELLEN_TOOL_MAX_RESULT_TOKENS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_RESULT_TOKENS
+    text = raw.strip()
+    if text.lower() in {"none", "null", "off"}:
+        return None
+    try:
+        parsed = int(text)
+    except ValueError as error:
+        raise ValueError("max_result_tokens must be a positive integer or None") from error
+    if parsed < 1:
+        raise ValueError("max_result_tokens must be a positive integer or None")
+    return parsed
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeInfo:
     """Что shell должен знать о запущенном sidecar."""
@@ -98,6 +121,7 @@ class RuntimeInfo:
     tools: tuple[dict[str, object], ...] = ()
     max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
     description_generator: dict[str, object] = field(default_factory=dict)
+    max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
 
 
 class Runtime:
@@ -128,6 +152,7 @@ class Runtime:
         image_api_key: str | None = None,
         image_timeout: float | None = None,
         max_agent_depth: int | None | _Unset = _UNSET,
+        max_result_tokens: int | None | _Unset = _UNSET,
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
@@ -143,6 +168,7 @@ class Runtime:
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
+        self._max_result_tokens = _resolve_max_result_tokens(max_result_tokens)
         self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
         if self._blob_max_bytes < 1:
             raise ValueError("blob_max_bytes must be positive")
@@ -268,6 +294,17 @@ class Runtime:
         session_storage = StorageResolver().make_json_storage(ledger_root)
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
         archive_engine = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
+        runtime_blob_store = (
+            self._blob_store
+            if (
+                self._responder is None
+                or self._image_backend is not None
+                or self._model_provider is not None
+                or self._description_generator is not None
+                or self._tool_dispatcher is not None
+            )
+            else None
+        )
         agent = await build_runtime(
             ledger_root,
             model_root,
@@ -276,9 +313,10 @@ class Runtime:
             responder=self._responder,
             model_provider=self._model_provider,
             model_registry=self._model_registry,
-            blob_store=self._blob_store,
+            blob_store=runtime_blob_store,
             image_backend=self._image_backend,
             max_agent_depth=self._max_agent_depth,
+            max_result_tokens=self._max_result_tokens,
             description_generator=self._description_generator,
             tool_dispatcher=self._tool_dispatcher,
             discover_plugins=self._responder is None,
@@ -332,6 +370,7 @@ class Runtime:
                 model_config=self._model_config,
                 model_provider_id=self._model_provider_id,
                 max_agent_depth=self._max_agent_depth,
+                max_result_tokens=self._max_result_tokens,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -373,6 +412,7 @@ class Runtime:
             tools=self._tools,
             max_agent_depth=self._max_agent_depth,
             description_generator=self._description_metadata,
+            max_result_tokens=self._max_result_tokens,
         )
         return self.info
 
@@ -450,6 +490,10 @@ class Runtime:
     @property
     def description_generator(self) -> ToolDescriptionGenerator | None:
         return self._description_generator
+
+    @property
+    def max_result_tokens(self) -> int | None:
+        return self._max_result_tokens
 
     @property
     def blob_store(self) -> IBlobStore:

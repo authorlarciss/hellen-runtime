@@ -66,6 +66,22 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Tool result budget
+
+Runtime ограничивает объём tool result, передаваемый модели (полный step в
+archive сохраняется):
+
+```bash
+HELLEN_TOOL_MAX_RESULT_TOKENS=4000 uv run python -m hellen_runtime
+uv run python -m hellen_runtime --max-result-tokens 4000
+uv run python -m hellen_runtime --max-result-tokens off
+```
+
+- default: `4000`;
+- `none` / `null` / `off` (env) или `--max-result-tokens none|off` — отключить;
+- значение отражается в `RuntimeInfo`, ready JSON, `/api/v1/capabilities` и
+  `config.max_result_tokens`.
+
 ## Tool description generator (opt-in)
 
 Генерация кратких описаний tool steps отключена по умолчанию. Включается

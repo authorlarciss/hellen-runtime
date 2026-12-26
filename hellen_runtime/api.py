@@ -26,7 +26,7 @@ from hellen_harness.psi.contracts.alpha import (
     StreamEvent,
     UnknownSessionError,
 )
-from hellen_harness.psi.contracts.beta import AgentStore
+from hellen_harness.psi.contracts.beta import DEFAULT_MAX_RESULT_TOKENS, AgentStore
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.alpha import IBlobStore
 
@@ -100,6 +100,7 @@ class RuntimeApi:
         model_config: ModelConfig | None = None,
         model_provider_id: str = "echo",
         max_agent_depth: int | None = 4,
+        max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -114,6 +115,7 @@ class RuntimeApi:
         self._instance_id = instance_id
         self._capabilities = capabilities
         self._max_agent_depth = max_agent_depth
+        self._max_result_tokens = max_result_tokens
         self._description_generator = dict(description_generator or {})
         self._models = models
         self._tools = tools
@@ -389,9 +391,11 @@ class RuntimeApi:
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
                 "max_agent_depth": self._max_agent_depth,
+                "max_result_tokens": self._max_result_tokens,
                 "description_generator": dict(self._description_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
+                    "max_result_tokens": self._max_result_tokens,
                     "description_generator": dict(self._description_generator),
                 },
             }
