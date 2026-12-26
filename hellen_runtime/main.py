@@ -8,8 +8,10 @@ import contextlib
 import json
 import os
 import signal
+import sys
 from pathlib import Path
 
+from hellen_runtime.dsh_import import DSHImportError, import_dsh
 from hellen_runtime.runtime import Runtime, RuntimeInfo
 
 
@@ -23,6 +25,16 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hellen-runtime")
     parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
     parser.add_argument("--host", default="127.0.0.1")
+    return parser
+
+
+def _import_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hellen-runtime import-dsh")
+    parser.add_argument("path", type=Path, help="path to session.v4.jsonl.zstd")
+    parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    parser.add_argument("--role", default=None)
+    parser.add_argument("--cwd", default=None)
+    parser.add_argument("--project", default=None)
     return parser
 
 
@@ -59,7 +71,25 @@ async def _run(namespace: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    namespace = _parser().parse_args(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "import-dsh":
+        import_namespace = _import_parser().parse_args(args[1:])
+        try:
+            result = asyncio.run(
+                import_dsh(
+                    import_namespace.path,
+                    import_namespace.data_dir,
+                    role=import_namespace.role,
+                    cwd=import_namespace.cwd,
+                    project=import_namespace.project,
+                )
+            )
+        except (DSHImportError, OSError) as error:
+            print(f"hellen-runtime import-dsh: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(result.to_dict(), ensure_ascii=False), flush=True)
+        return 0
+    namespace = _parser().parse_args(args)
     return asyncio.run(_run(namespace))
 
 

@@ -7,6 +7,11 @@ from hellen_runtime.api import API_VERSION as API_VERSION
 from hellen_runtime.api import RuntimeApi as RuntimeApi
 from hellen_runtime.blobs import MAX_BLOB_BYTES as MAX_BLOB_BYTES
 from hellen_runtime.blobs import BlobService as BlobService
+from hellen_runtime.dsh_import import DSHImportError as DSHImportError
+from hellen_runtime.dsh_import import DshImportResult as DshImportResult
+from hellen_runtime.dsh_import import import_dsh as import_dsh
+from hellen_runtime.dsh_import import import_dsh_session as import_dsh_session
+from hellen_runtime.dsh_import import import_dsh_sync as import_dsh_sync
 from hellen_runtime.harness_lease import RuntimeLeaseBackend as RuntimeLeaseBackend
 from hellen_runtime.lease import LeaseError as LeaseError
 from hellen_runtime.lease import LeaseLostError as LeaseLostError
@@ -43,6 +48,8 @@ from hellen_runtime.worker import RuntimeWorker as RuntimeWorker
 
 __all__ = [
     "API_HEADER",
+    "DSHImportError",
+    "DshImportResult",
     "API_VERSION",
     "ClientToken",
     "LeaseError",
@@ -50,6 +57,9 @@ __all__ = [
     "MAX_BLOB_BYTES",
     "BlobService",
     "ModelConfig",
+    "import_dsh",
+    "import_dsh_session",
+    "import_dsh_sync",
     "ModelSettings",
     "ModelSettingsError",
     "ModelSettingsStore",

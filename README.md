@@ -34,3 +34,31 @@ uv run python -m hellen_runtime --data-dir /tmp/hellen-dev
 - shell убивает процесс при выходе;
 - порты выбирает ОС (`port=0`);
 - данные пользователя не лежат в репозитории.
+
+## Импорт DSH-сессии
+
+Первый импорт диалогов из DSH v4 в Hellen archive storage:
+
+```bash
+uv run python -m hellen_runtime import-dsh \
+  ~/.dsh/sessions/<project>/<session-id>/session.v4.jsonl.zstd \
+  --data-dir ~/.local/share/hellen \
+  --role role-assistant \
+  --cwd /path/to/project \
+  --project my-project
+```
+
+- входной `.zstd`/`.jsonl` читается только на чтение, DSH-логи не меняются;
+- `--role`, `--cwd`, `--project` опциональны; по умолчанию cwd берётся из
+  заголовка DSH-сессии, role — `role-assistant`;
+- user/assistant текст сохраняется в `Turn`, tool calls/results — в
+  `ToolStep` с `model_text` из `description` (или fallback);
+- reasoning блоки пропускаются; injected user messages
+  (`runtime-context`, `skill-catalog`, ...) не импортируются;
+- импорт виден в history/line/UI через обычные runtime endpoints;
+- повторный импорт того же DSH session id идемпотентен: используется
+  детерминированный mapping `dsh-<source-session-id>`, существующая сессия
+  не дублируется.
+
+Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
+`import_dsh_session` (async) и `import_dsh_sync`.
