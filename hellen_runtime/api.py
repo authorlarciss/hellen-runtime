@@ -101,6 +101,8 @@ class RuntimeApi:
         model_provider_id: str = "echo",
         max_agent_depth: int | None = 4,
         max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
+        shell_sandbox: str | None = None,
+        shell_root: str | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -116,6 +118,8 @@ class RuntimeApi:
         self._capabilities = capabilities
         self._max_agent_depth = max_agent_depth
         self._max_result_tokens = max_result_tokens
+        self._shell_sandbox = shell_sandbox
+        self._shell_root = shell_root
         self._description_generator = dict(description_generator or {})
         self._models = models
         self._tools = tools
@@ -392,10 +396,19 @@ class RuntimeApi:
                 "scopes": sorted(auth.scopes),
                 "max_agent_depth": self._max_agent_depth,
                 "max_result_tokens": self._max_result_tokens,
+                "shell_sandbox": self._shell_sandbox,
+                "shell_root": self._shell_root,
+                "shell": {
+                    "enabled": self._shell_sandbox is not None,
+                    "sandbox": self._shell_sandbox,
+                    "root": self._shell_root,
+                },
                 "description_generator": dict(self._description_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
                     "max_result_tokens": self._max_result_tokens,
+                    "shell_sandbox": self._shell_sandbox,
+                    "shell_root": self._shell_root,
                     "description_generator": dict(self._description_generator),
                 },
             }

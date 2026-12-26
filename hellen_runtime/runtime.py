@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import secrets
 import threading
@@ -22,7 +23,9 @@ from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
 from hellen_harness.psi.contracts.beta import (
     DEFAULT_MAX_RESULT_TOKENS,
     AgentStore,
+    BwrapSandbox,
     ModelRegistry,
+    SandboxBackend,
     ToolDescriptionGenerator,
     ToolDispatcher,
     ToolRegistry,
@@ -106,6 +109,58 @@ def _resolve_max_result_tokens(value: object) -> int | None:
     return parsed
 
 
+class ShellConfigError(ValueError):
+    """Invalid or unavailable opt-in shell sandbox configuration."""
+
+
+def _resolve_shell_sandbox(
+    value: object,
+    *,
+    env: Mapping[str, str],
+) -> tuple[SandboxBackend | None, str | None]:
+    raw: object = value
+    configured_mode: str | None = None
+    if raw is _UNSET:
+        env_raw = env.get("HELLEN_SHELL_SANDBOX")
+        raw = env_raw if env_raw is not None else "off"
+    if raw is None:
+        return None, None
+    if isinstance(raw, SandboxBackend):
+        name = getattr(raw, "name", None)
+        return raw, name if isinstance(name, str) and name.strip() else "custom"
+    if not isinstance(raw, str):
+        raise ShellConfigError("shell_sandbox must be 'off', 'bwrap', or a sandbox backend")
+    configured_mode = raw.strip().lower() or "off"
+    if configured_mode in {"off", "none", "false", "0"}:
+        return None, None
+    if configured_mode == "bwrap":
+        return BwrapSandbox(), "bwrap"
+    raise ShellConfigError("HELLEN_SHELL_SANDBOX/shell_sandbox must be 'off' or 'bwrap'")
+
+
+def _resolve_shell_root(
+    value: object,
+    *,
+    env: Mapping[str, str],
+) -> Path | None:
+    raw: object = value
+    if raw is None:
+        raw = env.get("HELLEN_SHELL_ROOT")
+    if raw is None:
+        return None
+    if isinstance(raw, Path):
+        text = str(raw).strip()
+        if not text:
+            return None
+        return Path(raw).expanduser().resolve()
+    if not isinstance(raw, str):
+        raise ShellConfigError("shell_root must be a path or null")
+    text = raw.strip()
+    if not text:
+        return None
+    return Path(text).expanduser().resolve()
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeInfo:
     """Что shell должен знать о запущенном sidecar."""
@@ -122,6 +177,8 @@ class RuntimeInfo:
     max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
     description_generator: dict[str, object] = field(default_factory=dict)
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
+    shell_sandbox: str | None = None
+    shell_root: str | None = None
 
 
 class Runtime:
@@ -153,6 +210,8 @@ class Runtime:
         image_timeout: float | None = None,
         max_agent_depth: int | None | _Unset = _UNSET,
         max_result_tokens: int | None | _Unset = _UNSET,
+        shell_sandbox: str | SandboxBackend | None | _Unset = _UNSET,
+        shell_root: Path | str | None = None,
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
@@ -169,6 +228,11 @@ class Runtime:
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
         self._max_result_tokens = _resolve_max_result_tokens(max_result_tokens)
+        self._shell_sandbox_backend, self._shell_sandbox_name = _resolve_shell_sandbox(
+            shell_sandbox,
+            env=os.environ,
+        )
+        self._shell_root = _resolve_shell_root(shell_root, env=os.environ)
         self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
         if self._blob_max_bytes < 1:
             raise ValueError("blob_max_bytes must be positive")
@@ -254,7 +318,7 @@ class Runtime:
         )
         self.instance_id = uuid.uuid4().hex
         self.api_version = API_VERSION
-        self.capabilities: tuple[str, ...] = (
+        capabilities = [
             "health",
             "capabilities",
             "sessions",
@@ -273,7 +337,10 @@ class Runtime:
             "blobs",
             "archive",
             "archive.entities",
-        )
+        ]
+        if self._shell_sandbox_backend is not None:
+            capabilities.append("shell.exec")
+        self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
         self._agent: AgentRuntime | None = None
@@ -317,6 +384,8 @@ class Runtime:
             image_backend=self._image_backend,
             max_agent_depth=self._max_agent_depth,
             max_result_tokens=self._max_result_tokens,
+            shell_sandbox=self._shell_sandbox_backend,
+            shell_root=self._shell_root,
             description_generator=self._description_generator,
             tool_dispatcher=self._tool_dispatcher,
             discover_plugins=self._responder is None,
@@ -335,7 +404,43 @@ class Runtime:
         await agent_store.ensure_schema()
         return agent, leases, archive_engine, agent_store
 
+    async def _check_shell_sandbox_ready(self) -> None:
+        backend = self._shell_sandbox_backend
+        if backend is None:
+            return
+        name = self._shell_sandbox_name or "shell"
+        try:
+            probe = getattr(backend, "probe", None)
+            if callable(probe):
+                raw = probe()
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                ready = bool(raw)
+            else:
+                available = getattr(backend, "available", None)
+                if callable(available):
+                    raw = available()
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                    ready = bool(raw)
+                else:
+                    ready = callable(getattr(backend, "run", None)) or callable(
+                        getattr(backend, "execute", None)
+                    )
+        except ShellConfigError:
+            raise
+        except Exception as error:
+            raise ShellConfigError(
+                f"shell sandbox {name!r} unavailable (sandbox_unavailable): {error}"
+            ) from error
+        if not ready:
+            detail = getattr(backend, "last_probe_error", None) or "readiness probe failed"
+            raise ShellConfigError(
+                f"shell sandbox {name!r} unavailable (sandbox_unavailable): {detail}"
+            )
+
     async def start(self) -> RuntimeInfo:
+        await self._check_shell_sandbox_ready()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         ledger_root = self.data_dir / "ledger"
         model_root = self.data_dir / "model"
@@ -371,6 +476,8 @@ class Runtime:
                 model_provider_id=self._model_provider_id,
                 max_agent_depth=self._max_agent_depth,
                 max_result_tokens=self._max_result_tokens,
+                shell_sandbox=self._shell_sandbox_name,
+                shell_root=str(self._shell_root) if self._shell_root is not None else None,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -413,6 +520,8 @@ class Runtime:
             max_agent_depth=self._max_agent_depth,
             description_generator=self._description_metadata,
             max_result_tokens=self._max_result_tokens,
+            shell_sandbox=self._shell_sandbox_name,
+            shell_root=str(self._shell_root) if self._shell_root is not None else None,
         )
         return self.info
 
@@ -496,6 +605,14 @@ class Runtime:
         return self._max_result_tokens
 
     @property
+    def shell_sandbox(self) -> str | None:
+        return self._shell_sandbox_name
+
+    @property
+    def shell_root(self) -> Path | None:
+        return self._shell_root
+
+    @property
     def blob_store(self) -> IBlobStore:
         return self._blob_store
 
@@ -567,4 +684,4 @@ def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
     )
 
 
-__all__ = ["Runtime", "RuntimeInfo"]
+__all__ = ["Runtime", "RuntimeInfo", "ShellConfigError"]

@@ -66,6 +66,34 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Shell sandbox (opt-in)
+
+`shell.exec` по умолчанию не регистрируется. Включение через bubblewrap:
+
+```bash
+HELLEN_SHELL_SANDBOX=bwrap \
+HELLEN_SHELL_ROOT=/path/to/workspace \
+uv run python -m hellen_runtime
+```
+
+или CLI:
+
+```bash
+uv run python -m hellen_runtime \
+  --shell-sandbox bwrap \
+  --shell-root /path/to/workspace
+```
+
+- `HELLEN_SHELL_SANDBOX` / `--shell-sandbox`: `off` (default) или `bwrap`;
+- `HELLEN_SHELL_ROOT` / `--shell-root`: optional workspace root;
+- `off`/`none`/`false`/`0` отключает sandbox;
+- при `bwrap` runtime создаёт `BwrapSandbox` и проверяет readiness probe
+  при `start()`; недоступный/непрошедший probe sandbox завершает start
+  fail-closed с `ShellConfigError` (`sandbox_unavailable`);
+- при успешном старте `shell.exec` появляется в `tools` и capabilities,
+  metadata `shell_sandbox`/`shell_root` доступна в `RuntimeInfo`, ready JSON,
+  `/api/v1/capabilities` и `config`; секреты не логируются.
+
 ## Tool result budget
 
 Runtime ограничивает объём tool result, передаваемый модели (полный step в

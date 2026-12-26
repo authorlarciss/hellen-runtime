@@ -24,6 +24,15 @@ def _default_data_dir() -> Path:
 _CLI_UNSET = object()
 
 
+def _parse_shell_sandbox_cli(raw: str) -> str:
+    text = raw.strip().lower() or "off"
+    if text in {"off", "none", "false", "0"}:
+        return "off"
+    if text == "bwrap":
+        return "bwrap"
+    raise argparse.ArgumentTypeError("shell_sandbox must be 'off' or 'bwrap'")
+
+
 def _parse_max_result_tokens_cli(raw: str) -> int | None:
     text = raw.strip()
     if text.lower() in {"none", "null", "off"}:
@@ -57,6 +66,19 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N|none",
         help="tool result token budget (default 4000; none/off disables)",
     )
+    parser.add_argument(
+        "--shell-sandbox",
+        type=_parse_shell_sandbox_cli,
+        default=_CLI_UNSET,
+        metavar="off|bwrap",
+        help="opt-in shell.exec sandbox (default off)",
+    )
+    parser.add_argument(
+        "--shell-root",
+        type=Path,
+        default=None,
+        help="optional workspace root for shell.exec",
+    )
     return parser
 
 
@@ -89,29 +111,57 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "tools": list(info.tools),
         "max_agent_depth": info.max_agent_depth,
         "max_result_tokens": info.max_result_tokens,
+        "shell_sandbox": info.shell_sandbox,
+        "shell_root": info.shell_root,
         "description_generator": dict(info.description_generator),
     }
 
 
 async def _run(namespace: argparse.Namespace) -> int:
     max_tokens = getattr(namespace, "max_result_tokens", _CLI_UNSET)
+    shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if max_tokens is None or isinstance(max_tokens, int):
-        runtime = Runtime(
-            namespace.data_dir,
-            host=namespace.host,
-            description_model=namespace.description_model,
-            description_max_chars=namespace.description_max_chars,
-            description_timeout=namespace.description_timeout,
-            max_result_tokens=max_tokens,
-        )
+        if shell_sandbox is None or isinstance(shell_sandbox, str):
+            runtime = Runtime(
+                namespace.data_dir,
+                host=namespace.host,
+                description_model=namespace.description_model,
+                description_max_chars=namespace.description_max_chars,
+                description_timeout=namespace.description_timeout,
+                max_result_tokens=max_tokens,
+                shell_sandbox=shell_sandbox,
+                shell_root=namespace.shell_root,
+            )
+        else:
+            runtime = Runtime(
+                namespace.data_dir,
+                host=namespace.host,
+                description_model=namespace.description_model,
+                description_max_chars=namespace.description_max_chars,
+                description_timeout=namespace.description_timeout,
+                max_result_tokens=max_tokens,
+                shell_root=namespace.shell_root,
+            )
     else:
-        runtime = Runtime(
-            namespace.data_dir,
-            host=namespace.host,
-            description_model=namespace.description_model,
-            description_max_chars=namespace.description_max_chars,
-            description_timeout=namespace.description_timeout,
-        )
+        if shell_sandbox is None or isinstance(shell_sandbox, str):
+            runtime = Runtime(
+                namespace.data_dir,
+                host=namespace.host,
+                description_model=namespace.description_model,
+                description_max_chars=namespace.description_max_chars,
+                description_timeout=namespace.description_timeout,
+                shell_sandbox=shell_sandbox,
+                shell_root=namespace.shell_root,
+            )
+        else:
+            runtime = Runtime(
+                namespace.data_dir,
+                host=namespace.host,
+                description_model=namespace.description_model,
+                description_max_chars=namespace.description_max_chars,
+                description_timeout=namespace.description_timeout,
+                shell_root=namespace.shell_root,
+            )
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)
     stop = asyncio.Event()

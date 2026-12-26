@@ -24,6 +24,7 @@ from hellen_runtime.model_settings import ModelSettingsError as ModelSettingsErr
 from hellen_runtime.model_settings import ModelSettingsStore as ModelSettingsStore
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
+from hellen_runtime.runtime import ShellConfigError as ShellConfigError
 from hellen_runtime.tokens import SCOPE_AGENTS_READ as SCOPE_AGENTS_READ
 from hellen_runtime.tokens import SCOPE_AGENTS_WRITE as SCOPE_AGENTS_WRITE
 from hellen_runtime.tokens import SCOPE_APPROVAL as SCOPE_APPROVAL
@@ -64,6 +65,7 @@ __all__ = [
     "ModelSettingsError",
     "ModelSettingsStore",
     "Runtime",
+    "ShellConfigError",
     "RuntimeLeaseBackend",
     "RuntimeApi",
     "RuntimeInfo",
