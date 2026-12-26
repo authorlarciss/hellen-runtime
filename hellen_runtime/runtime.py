@@ -7,7 +7,7 @@ import secrets
 import threading
 import uuid
 from collections.abc import Coroutine, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar
@@ -19,7 +19,11 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import ImageBackend, IModelProvider
-from hellen_harness.psi.contracts.beta import AgentStore, ModelRegistry
+from hellen_harness.psi.contracts.beta import (
+    AgentStore,
+    ModelRegistry,
+    ToolDescriptionGenerator,
+)
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.delta.public.blob_store import FileBlobStore
@@ -30,6 +34,10 @@ from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.blobs import MAX_BLOB_BYTES
+from hellen_runtime.description_config import (
+    DescriptionConfig,
+    fallback_description_registry,
+)
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.image_config import ImageConfig
@@ -87,6 +95,7 @@ class RuntimeInfo:
     models: tuple[dict[str, object], ...] = ()
     tools: tuple[dict[str, object], ...] = ()
     max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
+    description_generator: dict[str, object] = field(default_factory=dict)
 
 
 class Runtime:
@@ -117,6 +126,10 @@ class Runtime:
         image_api_key: str | None = None,
         image_timeout: float | None = None,
         max_agent_depth: int | None | _Unset = _UNSET,
+        description_model: str | None = None,
+        description_max_chars: int | None = None,
+        description_timeout: float | None = None,
+        description_generator: ToolDescriptionGenerator | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -175,6 +188,24 @@ class Runtime:
             if self._model_provider is not None
             else "echo"
         )
+        self._description_config = DescriptionConfig.from_sources(
+            os.environ,
+            description_model=description_model,
+            description_max_chars=description_max_chars,
+            description_timeout=description_timeout,
+        )
+        self._description_generator: ToolDescriptionGenerator | None = description_generator
+        if self._description_generator is None and self._description_config.enabled:
+            if self._model_registry is None:
+                self._model_registry = fallback_description_registry(
+                    discover=self._responder is None,
+                )
+            self._description_generator = self._description_config.make_generator(
+                self._model_registry,
+            )
+        self._description_metadata = self._description_config.metadata(
+            self._description_generator,
+        )
         self._sse_heartbeat_s = sse_heartbeat_s
         self._chat_stream_timeout_s = chat_stream_timeout_s
         self._models: tuple[dict[str, object], ...] = ()
@@ -205,6 +236,7 @@ class Runtime:
             "models",
             "model.settings",
             "profiles",
+            "description.generator",
             "tools",
             "blobs",
             "archive",
@@ -241,6 +273,7 @@ class Runtime:
             blob_store=self._blob_store,
             image_backend=self._image_backend,
             max_agent_depth=self._max_agent_depth,
+            description_generator=self._description_generator,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():
@@ -292,6 +325,7 @@ class Runtime:
                 model_config=self._model_config,
                 model_provider_id=self._model_provider_id,
                 max_agent_depth=self._max_agent_depth,
+                description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
@@ -331,6 +365,7 @@ class Runtime:
             models=self._models,
             tools=self._tools,
             max_agent_depth=self._max_agent_depth,
+            description_generator=self._description_metadata,
         )
         return self.info
 
@@ -404,6 +439,10 @@ class Runtime:
     @property
     def max_agent_depth(self) -> int | None:
         return self._max_agent_depth
+
+    @property
+    def description_generator(self) -> ToolDescriptionGenerator | None:
+        return self._description_generator
 
     @property
     def blob_store(self) -> IBlobStore:

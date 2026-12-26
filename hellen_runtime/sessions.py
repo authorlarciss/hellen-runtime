@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import asdict
@@ -15,6 +16,7 @@ from hellen_harness.psi.contracts.alpha import (
     ChatResult,
     ContentBlock,
     ContextMode,
+    DescriptionSource,
     Session,
     SessionId,
     SessionProfile,
@@ -25,8 +27,10 @@ from hellen_harness.psi.contracts.alpha import (
     ToolResult,
     ToolStep,
     Turn,
+    TurnAuthor,
     TurnId,
     blocks_from_data,
+    resolve_tool_step_description,
 )
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.alpha import BlobRef, IBlobStore
@@ -127,6 +131,19 @@ class SessionServiceApi:
         session = await self._runtime.sessions.session(SessionId(session_id))
         return _session_payload(session)
 
+    async def _turns_with_steps(
+        self,
+        sid: SessionId,
+        turns: tuple[Turn, ...],
+    ) -> builtins.list[dict[str, object]]:
+        payloads: builtins.list[dict[str, object]] = []
+        for turn in turns:
+            steps: tuple[ToolStep, ...] = ()
+            if turn.author is TurnAuthor.AGENT:
+                steps = await self._runtime.steps(sid, turn_id=turn.id)
+            payloads.append(_turn_payload(turn, steps=steps))
+        return payloads
+
     async def history(self, session_id: str) -> dict[str, object]:
         sid = SessionId(session_id)
         turns = await self._runtime.history(sid)
@@ -134,7 +151,7 @@ class SessionServiceApi:
         return {
             "session_id": session_id,
             "profile": _profile_payload(session.profile),
-            "turns": [_turn_payload(turn) for turn in turns],
+            "turns": await self._turns_with_steps(sid, turns),
         }
 
     async def line(self, session_id: str) -> dict[str, object]:
@@ -142,13 +159,12 @@ class SessionServiceApi:
         turns = await self._runtime.line(sid)
         tip = await self._runtime.line_tip(sid)
         session = await self._runtime.sessions.session(sid)
-        turn_payloads = [_turn_payload(turn) for turn in turns]
         return {
             "session_id": session_id,
             "profile": _profile_payload(session.profile),
             "tip": str(tip) if tip is not None else None,
             "turn_ids": [str(turn.id) for turn in turns],
-            "turns": turn_payloads,
+            "turns": await self._turns_with_steps(sid, turns),
         }
 
     async def set_line_tip(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
@@ -206,6 +222,46 @@ class SessionServiceApi:
         )
         return {"session_id": session_id, "steps": [_step_payload(step) for step in steps]}
 
+    def _resolve_tool_description(self, call: ToolCall) -> tuple[str, str]:
+        if call.description is not None and call.description.strip():
+            return call.description.strip(), DescriptionSource.AGENT.value
+        loop = self._runtime.tool_loop
+        generator = loop.description_generator if loop is not None else None
+        if generator is not None:
+            cached = generator.cache.get((call.name, call.input_hash))
+            if cached is not None:
+                return cached, DescriptionSource.GENERATOR.value
+        registry = self._runtime.tool_registry
+        if registry is None and loop is not None:
+            registry = loop.dispatcher.registry
+        spec = None
+        if registry is not None:
+            try:
+                spec = registry.get_spec(call.name)
+            except LookupError:
+                spec = None
+        description, source = resolve_tool_step_description(call, spec)
+        return description, source.value
+
+    def stream_event_payload(
+        self,
+        session_id: str,
+        event: StreamEvent,
+    ) -> dict[str, object]:
+        description: str | None = None
+        description_source: str | None = None
+        if (
+            event.kind in {StreamKind.TOOL_CALL, StreamKind.TOOL_RESULT}
+            and event.tool_call is not None
+        ):
+            description, description_source = self._resolve_tool_description(event.tool_call)
+        return stream_event_payload(
+            session_id,
+            event,
+            description=description,
+            description_source=description_source,
+        )
+
     async def stream(
         self,
         session_id: str,
@@ -217,6 +273,9 @@ class SessionServiceApi:
     ) -> AsyncGenerator[StreamEvent]:
         """Потоковый чат через AgentRuntime.stream с tool_loop/attachments/blocks."""
         final_turn: Turn | None = None
+        loop = self._runtime.tool_loop
+        generator_enabled = loop is not None and loop.description_generator is not None
+        pending_tool_calls: list[StreamEvent] = []
         await self._validate_blob_refs(attachments, blocks)
         try:
             async for event in self._runtime.stream(
@@ -226,10 +285,40 @@ class SessionServiceApi:
                 approval_id=approval_id,
                 blocks=blocks,
                 attachments=attachments,
-                tool_loop=self._runtime.tool_loop,
+                tool_loop=loop,
             ):
                 if event.kind is StreamKind.DONE and event.turn is not None:
                     final_turn = event.turn
+                if (
+                    event.kind is StreamKind.TOOL_CALL
+                    and event.tool_call is not None
+                    and generator_enabled
+                    and event.tool_call.description is None
+                ):
+                    # Harness generates the description after tool execution.
+                    # Hold this event until then so stream payloads and persisted
+                    # ToolStep carry the same generator description/source.
+                    pending_tool_calls.append(event)
+                    continue
+                if (
+                    event.kind is StreamKind.TOOL_RESULT
+                    and event.tool_call is not None
+                    and pending_tool_calls
+                ):
+                    matched_index = next(
+                        (
+                            index
+                            for index, pending in enumerate(pending_tool_calls)
+                            if pending.tool_call is not None
+                            and pending.tool_call.id == event.tool_call.id
+                        ),
+                        0,
+                    )
+                    yield pending_tool_calls.pop(matched_index)
+                elif pending_tool_calls:
+                    for pending in pending_tool_calls:
+                        yield pending
+                    pending_tool_calls.clear()
                 if (
                     event.kind is StreamKind.ERROR
                     and event.approval_id is not None
@@ -494,7 +583,11 @@ def _session_payload(session: Session) -> dict[str, object]:
     }
 
 
-def _turn_payload(turn: Turn) -> dict[str, object]:
+def _turn_payload(
+    turn: Turn,
+    *,
+    steps: tuple[ToolStep, ...] = (),
+) -> dict[str, object]:
     return {
         "id": str(turn.id),
         "session_id": str(turn.session_id),
@@ -505,6 +598,7 @@ def _turn_payload(turn: Turn) -> dict[str, object]:
         "branch": turn.branch,
         "frame_id": turn.frame_id,
         "attachments": [_blob_ref_data(ref) for ref in turn.attachments],
+        "steps": [_step_payload(step) for step in steps],
     }
 
 
@@ -559,7 +653,7 @@ def _chat_result_payload(result: ChatResult) -> dict[str, object]:
     user_turn = _turn_payload(result.user_turn)
     return {
         "user_turn": user_turn,
-        "agent_turn": _turn_payload(result.agent_turn),
+        "agent_turn": _turn_payload(result.agent_turn, steps=result.tool_steps),
         "attachments": user_turn["attachments"],
         "frame_id": result.frame_id,
         "usage": asdict(result.usage) if result.usage is not None else None,
@@ -578,7 +672,13 @@ def _chat_result_payload(result: ChatResult) -> dict[str, object]:
     }
 
 
-def stream_event_payload(session_id: str, event: StreamEvent) -> dict[str, object]:
+def stream_event_payload(
+    session_id: str,
+    event: StreamEvent,
+    *,
+    description: str | None = None,
+    description_source: str | None = None,
+) -> dict[str, object]:
     """JSON payload для SSE-событий streaming chat."""
     if event.kind is StreamKind.USER and event.turn is not None:
         return {
@@ -597,6 +697,8 @@ def stream_event_payload(session_id: str, event: StreamEvent) -> dict[str, objec
             "type": "message.tool_call",
             "kind": "tool_call",
             "session_id": session_id,
+            "description": description,
+            "description_source": description_source,
             "tool_call": _tool_call_payload(event.tool_call),
         }
     if event.kind is StreamKind.TOOL_RESULT and event.tool_result is not None:
@@ -604,6 +706,8 @@ def stream_event_payload(session_id: str, event: StreamEvent) -> dict[str, objec
             "type": "message.tool_result",
             "kind": "tool_result",
             "session_id": session_id,
+            "description": description,
+            "description_source": description_source,
             "tool_call": (
                 _tool_call_payload(event.tool_call) if event.tool_call is not None else None
             ),

@@ -50,7 +50,6 @@ from hellen_runtime.sessions import (
     SessionServiceApi,
     parse_attachments,
     parse_blocks,
-    stream_event_payload,
 )
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
@@ -101,6 +100,7 @@ class RuntimeApi:
         model_config: ModelConfig | None = None,
         model_provider_id: str = "echo",
         max_agent_depth: int | None = 4,
+        description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
         models: tuple[dict[str, object], ...] = (),
@@ -114,6 +114,7 @@ class RuntimeApi:
         self._instance_id = instance_id
         self._capabilities = capabilities
         self._max_agent_depth = max_agent_depth
+        self._description_generator = dict(description_generator or {})
         self._models = models
         self._tools = tools
         self._events = events or RuntimeEventBus()
@@ -388,7 +389,11 @@ class RuntimeApi:
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
                 "max_agent_depth": self._max_agent_depth,
-                "config": {"max_agent_depth": self._max_agent_depth},
+                "description_generator": dict(self._description_generator),
+                "config": {
+                    "max_agent_depth": self._max_agent_depth,
+                    "description_generator": dict(self._description_generator),
+                },
             }
 
         if path == "/api/v1/model-settings":
@@ -688,7 +693,7 @@ class RuntimeApi:
                     await self._write_chat_error(writer, session_id, code, message, extra)
                     break
                 seq += 1
-                event_payload = stream_event_payload(session_id, event)
+                event_payload = service.stream_event_payload(session_id, event)
                 await self._write_stream_frame(
                     writer,
                     f"msg-{seq}",

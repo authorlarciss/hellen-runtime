@@ -25,6 +25,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hellen-runtime")
     parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--description-model",
+        default=None,
+        help="opt-in tool description model (provider/model or model key)",
+    )
+    parser.add_argument("--description-max-chars", type=int, default=None)
+    parser.add_argument("--description-timeout", type=float, default=None)
     return parser
 
 
@@ -56,11 +63,18 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "models": list(info.models),
         "tools": list(info.tools),
         "max_agent_depth": info.max_agent_depth,
+        "description_generator": dict(info.description_generator),
     }
 
 
 async def _run(namespace: argparse.Namespace) -> int:
-    runtime = Runtime(namespace.data_dir, host=namespace.host)
+    runtime = Runtime(
+        namespace.data_dir,
+        host=namespace.host,
+        description_model=namespace.description_model,
+        description_max_chars=namespace.description_max_chars,
+        description_timeout=namespace.description_timeout,
+    )
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)
     stop = asyncio.Event()
@@ -96,7 +110,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result.to_dict(), ensure_ascii=False), flush=True)
         return 0
     namespace = _parser().parse_args(args)
-    return asyncio.run(_run(namespace))
+    try:
+        return asyncio.run(_run(namespace))
+    except ValueError as error:
+        print(f"hellen-runtime: configuration error: {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

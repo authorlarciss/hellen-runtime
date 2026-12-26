@@ -66,5 +66,40 @@ uv run python -m hellen_runtime import-dsh \
 - partial recovery: если session уже существует, импортер добирает
   отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
+## Tool description generator (opt-in)
+
+Генерация кратких описаний tool steps отключена по умолчанию. Включается
+моделью из существующего model registry/provider:
+
+```bash
+HELLEN_DESCRIPTION_MODEL=provider/model \
+HELLEN_DESCRIPTION_MAX_CHARS=120 \
+HELLEN_DESCRIPTION_TIMEOUT=5.0 \
+uv run python -m hellen_runtime
+```
+
+или CLI-аргументами:
+
+```bash
+uv run python -m hellen_runtime \
+  --description-model provider/model \
+  --description-max-chars 120 \
+  --description-timeout 5.0
+```
+
+- `HELLEN_DESCRIPTION_MODEL` / `--description-model` — `provider/model`,
+  provider id или ключ модели из registry;
+- `HELLEN_DESCRIPTION_MAX_CHARS` / `--description-max-chars` — лимит символов
+  (default 120);
+- `HELLEN_DESCRIPTION_TIMEOUT` / `--description-timeout` — таймаут, сек
+  (default 5.0);
+- если модель не найдена — явная ошибка конфигурации (`configuration error`
+  в CLI / `ValueError` в `Runtime`), без тихого включения;
+- `/api/v1/capabilities` и ready JSON содержат `description_generator`
+  metadata (`enabled`, `model`, `max_chars`, `timeout`); секреты модели не
+  логируются;
+- `/steps`, `/history` и SSE `message.tool_call`/`message.tool_result`
+  несут `description` и `description_source`.
+
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.
