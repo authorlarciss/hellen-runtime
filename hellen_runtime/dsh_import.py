@@ -38,6 +38,7 @@ from hellen_harness.psi.contracts.alpha import (
     SessionId,
     ToolCall,
     ToolResult,
+    ToolResultStatus,
     ToolStep,
     Turn,
     TurnAuthor,
@@ -316,6 +317,17 @@ def _drop_reasoning(content: object) -> None:
     del content
 
 
+def _dsh_error_code(raw: object) -> str | None:
+    if isinstance(raw, Mapping):
+        for key in ("code", "name"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    elif isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 async def import_dsh(
     path: Path | str,
     data_dir: Path | str,
@@ -420,10 +432,14 @@ async def import_dsh(
             assistant_text = "\n\n".join(text for text in builder.assistant_texts if text.strip())
             step_items: list[ToolStep] = []
             for index, record in enumerate(builder.calls.values(), start=1):
+                result_status = ToolResultStatus.OK
+                error_code: str | None = None
                 if record.result_content is None and record.result_is_error is None:
                     ok = False
                     output: object = ""
                     error = "missing tool result"
+                    result_status = ToolResultStatus.UNKNOWN
+                    error_code = "missing_result"
                 else:
                     is_error = bool(record.result_is_error)
                     output = _result_output(record.result_content)
@@ -441,6 +457,8 @@ async def import_dsh(
                             or "tool error"
                         )
                         ok = False
+                        result_status = ToolResultStatus.UNKNOWN
+                        error_code = _dsh_error_code(record.result_error) or "handler_error"
                     else:
                         error = None
                         ok = True
@@ -472,6 +490,8 @@ async def import_dsh(
                             ok=ok,
                             output=output,
                             error=error,
+                            status=result_status,
+                            error_code=error_code,
                         ),
                         model_text=model_text,
                         description=description,

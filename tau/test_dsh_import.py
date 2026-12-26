@@ -99,6 +99,10 @@ async def test_import_dsh_fixture_visible_in_runtime_history(tmp_path: Path) -> 
         assert step["tool_call"]["arguments"]["command"] == "echo hello"
         assert step["tool_result"]["ok"] is True
         assert step["tool_result"]["output"] == "hello\n"
+        assert step["tool_result"]["status"] == "ok"
+        assert step["tool_result"]["error_code"] is None
+        assert step["status"] == "ok"
+        assert step["error_code"] is None
         assert step["model_text"] == "Run echo"
 
         agent_turn_2 = turns[3]
@@ -116,6 +120,10 @@ async def test_import_dsh_fixture_visible_in_runtime_history(tmp_path: Path) -> 
         assert step["tool_call"]["name"] == "read_file"
         assert step["tool_result"]["ok"] is False
         assert "Error: missing file" in str(step["tool_result"]["error"])
+        assert step["tool_result"]["status"] == "unknown"
+        assert step["tool_result"]["error_code"] == "ENOENT"
+        assert step["status"] == "unknown"
+        assert step["error_code"] == "ENOENT"
         assert step["model_text"] == "Read file a"
 
         status, line = _request(

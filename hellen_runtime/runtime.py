@@ -23,6 +23,8 @@ from hellen_harness.psi.contracts.beta import (
     AgentStore,
     ModelRegistry,
     ToolDescriptionGenerator,
+    ToolDispatcher,
+    ToolRegistry,
 )
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
@@ -130,6 +132,7 @@ class Runtime:
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
         description_generator: ToolDescriptionGenerator | None = None,
+        tool_dispatcher: ToolDispatcher | ToolRegistry | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
         sse_heartbeat_s: float = 15.0,
@@ -138,6 +141,7 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._responder = responder
+        self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
         self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
         if self._blob_max_bytes < 1:
@@ -276,6 +280,7 @@ class Runtime:
             image_backend=self._image_backend,
             max_agent_depth=self._max_agent_depth,
             description_generator=self._description_generator,
+            tool_dispatcher=self._tool_dispatcher,
             discover_plugins=self._responder is None,
         )
         if not await agent.list_roles():

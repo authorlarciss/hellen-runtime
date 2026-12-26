@@ -618,12 +618,16 @@ def _tool_result_payload(result: ToolResult) -> dict[str, object]:
         "ok": result.ok,
         "output": _safe_json(result.output),
         "error": result.error,
+        "status": result.status.value,
+        "error_code": result.error_code,
     }
 
 
 def _step_payload(step: ToolStep) -> dict[str, object]:
     return {
         "iteration": step.iteration,
+        "status": step.tool_result.status.value,
+        "error_code": step.tool_result.error_code,
         "tool_call": _tool_call_payload(step.tool_call),
         "tool_result": _tool_result_payload(step.tool_result),
         "model_text": step.model_text,
@@ -697,6 +701,8 @@ def stream_event_payload(
             "type": "message.tool_call",
             "kind": "tool_call",
             "session_id": session_id,
+            "status": "unknown",
+            "error_code": None,
             "description": description,
             "description_source": description_source,
             "tool_call": _tool_call_payload(event.tool_call),
@@ -706,6 +712,8 @@ def stream_event_payload(
             "type": "message.tool_result",
             "kind": "tool_result",
             "session_id": session_id,
+            "status": event.tool_result.status.value,
+            "error_code": event.tool_result.error_code,
             "description": description,
             "description_source": description_source,
             "tool_call": (
