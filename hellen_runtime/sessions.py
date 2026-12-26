@@ -6,10 +6,15 @@ import asyncio
 import builtins
 import json
 from collections.abc import AsyncGenerator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 from hellen_alphabet.psi.contracts.alpha import Actor
+from hellen_harness.beta.public import archive_sessions as _archive_sessions
+from hellen_harness.beta.public.archive_sessions import (
+    ArchiveSessionStore,
+    ArchiveSessionStoreError,
+)
 from hellen_harness.psi.contracts.alpha import (
     ApprovalRequiredError,
     BlobRefBlock,
@@ -18,6 +23,9 @@ from hellen_harness.psi.contracts.alpha import (
     ContentBlock,
     ContextMode,
     DescriptionSource,
+    Participant,
+    ParticipantKind,
+    ParticipantStatus,
     Session,
     SessionId,
     SessionProfile,
@@ -94,6 +102,7 @@ class SessionServiceApi:
         inbox_store: InboxStore | None = None,
         inbox_source: InboxInputSource | None = None,
         inbox_tracker: InboxRunTracker | None = None,
+        participant_store: ArchiveSessionStore | None = None,
     ) -> None:
         self._runtime = runtime
         self._events = event_bus
@@ -101,6 +110,7 @@ class SessionServiceApi:
         self._inbox_store = inbox_store
         self._inbox_source = inbox_source
         self._inbox_tracker = inbox_tracker
+        self._participant_store = participant_store
 
     async def _emit(self, event_type: str, data: dict[str, object]) -> None:
         if self._events is not None:
@@ -126,6 +136,24 @@ class SessionServiceApi:
         parent_raw = _optional_str(payload.get("parent_session_id"), "parent_session_id")
         parent = SessionId(parent_raw) if parent_raw is not None else None
         profile = parse_profile(payload.get("profile"))
+        raw_participants = payload.get("participants")
+        participant_templates: list[Participant] = []
+        if raw_participants is not None:
+            if not isinstance(raw_participants, list):
+                raise SessionApiError("participants must be a list")
+            seen_ids: set[str] = set()
+            for item in raw_participants:
+                if not isinstance(item, Mapping):
+                    raise SessionApiError("participant must be an object")
+                parsed = _parse_participant_payload(item, session_id=None)
+                if parsed.participant_id in seen_ids:
+                    raise SessionApiError(
+                        f"duplicate participant_id {parsed.participant_id!r}",
+                        code="participant_exists",
+                        status=409,
+                    )
+                seen_ids.add(parsed.participant_id)
+                participant_templates.append(parsed)
         try:
             session = await self._runtime.create_session(
                 role,
@@ -150,6 +178,15 @@ class SessionServiceApi:
                 },
             )
             raise
+        if participant_templates:
+            store = self._require_participant_store()
+            for template in participant_templates:
+                participant = replace(template, session_id=SessionId(str(session.id)))
+                try:
+                    await store.append_participant(session.id, participant)
+                except ArchiveSessionStoreError as error:
+                    raise self._participant_error(error) from error
+            session = await self._runtime.sessions.session(SessionId(str(session.id)))
         payload = _session_payload(session)
         await self._emit("session.created", payload)
         return payload
@@ -395,6 +432,150 @@ class SessionServiceApi:
         store.release_pending(session_id, run_id=run_id, retryable=True)
         if acked:
             await self._emit_inbox_delivered(session_id, acked)
+
+    def _require_participant_store(self) -> ArchiveSessionStore:
+        if self._participant_store is None:
+            raise SessionApiError(
+                "participants are unavailable",
+                code="participants_unavailable",
+                status=503,
+            )
+        return self._participant_store
+
+    @staticmethod
+    def _participant_error(error: Exception) -> SessionApiError:
+        message = str(error)
+        if "already exists" in message:
+            return SessionApiError(message, code="participant_exists", status=409)
+        if "participant" in message and "not found" in message:
+            return SessionApiError(message, code="participant_not_found", status=404)
+        if "session" in message and "not found" in message:
+            return SessionApiError(message, code="session_not_found", status=404)
+        return SessionApiError(message, code="bad_request", status=400)
+
+    async def list_participants(
+        self,
+        session_id: str,
+        *,
+        include_implicit: bool = True,
+    ) -> dict[str, object]:
+        store = self._require_participant_store()
+        await self._ensure_session(session_id)
+        participants = await store.list_participants(
+            SessionId(session_id),
+            include_implicit_legacy=include_implicit,
+        )
+        explicit = await store.list_participants(
+            SessionId(session_id),
+            include_implicit_legacy=False,
+        )
+        explicit_ids = {item.participant_id for item in explicit}
+        payloads = [
+            _participant_payload(
+                item,
+                implicit=item.participant_id not in explicit_ids,
+            )
+            for item in participants
+        ]
+        return {
+            "session_id": session_id,
+            "participants": payloads,
+            "items": payloads,
+        }
+
+    async def get_participant(self, session_id: str, participant_id: str) -> dict[str, object]:
+        store = self._require_participant_store()
+        await self._ensure_session(session_id)
+        participant = await store.get_participant(SessionId(session_id), participant_id)
+        if participant is None:
+            raise SessionApiError(
+                f"participant {participant_id!r} not found",
+                code="participant_not_found",
+                status=404,
+            )
+        explicit = await store.list_participants(
+            SessionId(session_id),
+            include_implicit_legacy=False,
+        )
+        implicit = participant.participant_id not in {item.participant_id for item in explicit}
+        payload = _participant_payload(participant, implicit=implicit)
+        return {**payload, "participant": dict(payload)}
+
+    async def add_participant(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        store = self._require_participant_store()
+        await self._ensure_session(session_id)
+        participant = _parse_participant_payload(payload, session_id=session_id)
+        try:
+            added = await store.append_participant(SessionId(session_id), participant)
+        except ArchiveSessionStoreError as error:
+            raise self._participant_error(error) from error
+        except ValueError as error:
+            raise SessionApiError(str(error)) from error
+        response = _participant_payload(added, implicit=False)
+        await self._emit(
+            "session.participant_added",
+            {"session_id": session_id, "participant": dict(response)},
+        )
+        return {**response, "participant": dict(response)}
+
+    async def update_participant(
+        self,
+        session_id: str,
+        participant_id: str,
+        payload: Mapping[str, object],
+        *,
+        replace_all: bool = False,
+    ) -> dict[str, object]:
+        del replace_all
+        store = self._require_participant_store()
+        await self._ensure_session(session_id)
+        allowed = {"status", "metadata"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown participant update fields: {sorted(unknown)}")
+        raw_status = payload.get("status")
+        if raw_status is not None:
+            try:
+                status = ParticipantStatus(str(raw_status))
+            except ValueError as error:
+                raise SessionApiError("status must be active|disabled") from error
+        else:
+            status = None
+        metadata: dict[str, object] | None = None
+        if "metadata" in payload:
+            metadata = _safe_participant_metadata(payload.get("metadata"))
+        if status is None and metadata is None:
+            raise SessionApiError("status is required")
+        try:
+            if metadata is None:
+                assert status is not None
+                updated = await store.update_participant_status(
+                    SessionId(session_id),
+                    participant_id,
+                    status,
+                )
+            else:
+                updated = await _update_participant_fields(
+                    store,
+                    SessionId(session_id),
+                    participant_id,
+                    status=status,
+                    metadata=metadata,
+                )
+        except ArchiveSessionStoreError as error:
+            raise self._participant_error(error) from error
+        except ValueError as error:
+            raise SessionApiError(str(error)) from error
+        response = _participant_payload(updated, implicit=False)
+        await self._emit(
+            "session.participant_updated",
+            {"session_id": session_id, "participant": dict(response)},
+        )
+        return {**response, "participant": dict(response)}
 
     async def queue_inbox(
         self,
@@ -896,6 +1077,191 @@ def _budget(value: object) -> Budget | None:
         raise SessionApiError(f"invalid budget: {error}") from error
 
 
+_SENSITIVE_METADATA_PARTS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "private_key",
+)
+
+
+def _safe_participant_metadata_value(value: object, *, depth: int = 0) -> object:
+    if depth > 8:
+        return "<truncated>"
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise SessionApiError("participant metadata keys must be non-empty strings")
+            lowered = key.lower()
+            if lowered == "key" or any(part in lowered for part in _SENSITIVE_METADATA_PARTS):
+                result[key] = "<redacted>"
+            else:
+                result[key] = _safe_participant_metadata_value(item, depth=depth + 1)
+        return result
+    if isinstance(value, list | tuple):
+        return [_safe_participant_metadata_value(item, depth=depth + 1) for item in value]
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    raise SessionApiError("participant metadata must be JSON-safe")
+
+
+def _safe_participant_metadata(value: object) -> dict[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise SessionApiError("participant metadata must be an object")
+    sanitized = _safe_participant_metadata_value(value)
+    assert isinstance(sanitized, dict)
+    try:
+        json.dumps(sanitized, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise SessionApiError("participant metadata must be JSON-serializable") from error
+    return sanitized
+
+
+def _parse_participant_payload(
+    payload: Mapping[str, object],
+    *,
+    session_id: str | None,
+) -> Participant:
+    allowed = {
+        "participant_id",
+        "id",
+        "session_id",
+        "kind",
+        "display_name",
+        "role_id",
+        "profile_key",
+        "status",
+        "metadata",
+    }
+    unknown = set(payload) - allowed
+    if unknown:
+        raise SessionApiError(f"unknown participant fields: {sorted(unknown)}")
+    if "session_id" in payload:
+        raw_session = payload.get("session_id")
+        if session_id is None:
+            raise SessionApiError("session_id is not allowed in participants list")
+        if raw_session != session_id:
+            raise SessionApiError("session_id does not match path")
+    participant_id_raw = payload.get("participant_id", payload.get("id"))
+    if (
+        "participant_id" in payload
+        and "id" in payload
+        and payload["participant_id"] != payload["id"]
+    ):
+        raise SessionApiError("participant_id and id differ")
+    participant_id = _required_str(participant_id_raw, "participant_id")
+    kind_raw = payload.get("kind")
+    if not isinstance(kind_raw, str) or not kind_raw.strip():
+        raise SessionApiError("kind is required")
+    try:
+        kind = ParticipantKind(kind_raw)
+    except ValueError as error:
+        raise SessionApiError("kind must be user|agent") from error
+    display_name = _required_str(payload.get("display_name"), "display_name")
+    role_id = _optional_str(payload.get("role_id"), "role_id")
+    profile_key = _optional_str(payload.get("profile_key"), "profile_key")
+    raw_status = payload.get("status", ParticipantStatus.ACTIVE.value)
+    try:
+        status = ParticipantStatus(str(raw_status))
+    except ValueError as error:
+        raise SessionApiError("status must be active|disabled") from error
+    metadata = _safe_participant_metadata(payload.get("metadata"))
+    try:
+        return Participant(
+            participant_id=participant_id,
+            session_id=SessionId(session_id or "__pending__"),
+            kind=kind,
+            display_name=display_name,
+            role_id=role_id,
+            profile_key=profile_key,
+            status=status,
+            metadata=metadata,
+        )
+    except ValueError as error:
+        raise SessionApiError(f"invalid participant: {error}") from error
+
+
+def _participant_payload(
+    participant: Participant,
+    *,
+    implicit: bool = False,
+) -> dict[str, object]:
+    return {
+        "participant_id": participant.participant_id,
+        "id": participant.participant_id,
+        "session_id": str(participant.session_id),
+        "kind": participant.kind.value,
+        "display_name": participant.display_name,
+        "role_id": participant.role_id,
+        "profile_key": participant.profile_key,
+        "status": participant.status.value,
+        "is_active": participant.is_active,
+        "implicit": implicit,
+        "metadata": _safe_participant_metadata(participant.metadata),
+    }
+
+
+async def _update_participant_fields(
+    store: ArchiveSessionStore,
+    session_id: SessionId,
+    participant_id: str,
+    *,
+    status: ParticipantStatus | None,
+    metadata: dict[str, object] | None,
+) -> Participant:
+    entities = await store._participant_entities(session_id)  # noqa: SLF001
+    target = next(
+        (
+            entity
+            for entity in entities
+            if _archive_sessions._text(  # noqa: SLF001
+                entity,
+                "hellen.agent.participant_id",
+            )
+            == participant_id
+        ),
+        None,
+    )
+    if target is None:
+        raise ArchiveSessionStoreError(f"participant {participant_id!r} not found in session")
+    existing = store._participant_from_entity(target)  # noqa: SLF001
+    order = int(_archive_sessions._number(target, "hellen.agent.participant_order") or 0)  # noqa: SLF001
+    created_at = (
+        _archive_sessions._date(target, "hellen.agent.participant_created_at")  # noqa: SLF001
+        or target.provenance.at
+    )
+    updated = replace(
+        existing,
+        status=status if status is not None else existing.status,
+        metadata=metadata if metadata is not None else existing.metadata,
+    )
+    now = store._clock()  # noqa: SLF001
+    entity = store._participant_entity(  # noqa: SLF001
+        updated,
+        order=order,
+        created_at=created_at,
+        updated_at=now,
+    )
+    errors = await store._engine.put(  # noqa: SLF001
+        entity,
+        _archive_sessions._USER_CONTEXT,  # noqa: SLF001
+        expected_rev=target.rev,
+    )
+    _archive_sessions._raise_errors(errors, "participant")  # noqa: SLF001
+    stored = await store._engine.get(entity.id)  # noqa: SLF001
+    if stored is None or stored.kind != _archive_sessions.PARTICIPANT_KIND:  # noqa: SLF001
+        raise ArchiveSessionStoreError("participant disappeared after update")
+    return store._participant_from_entity(stored)  # noqa: SLF001
+
+
 def _session_payload(session: Session) -> dict[str, object]:
     return {
         "id": str(session.id),
@@ -911,6 +1277,7 @@ def _session_payload(session: Session) -> dict[str, object]:
         "budget": asdict(session.budget) if session.budget is not None else None,
         "role_rev": session.role_rev,
         "profile": _profile_payload(session.profile),
+        "participants": [_participant_payload(participant) for participant in session.participants],
     }
 
 

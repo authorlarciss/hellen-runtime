@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.gamma.public.archive_api import ArchiveApi
+from hellen_harness.beta.public.archive_sessions import ArchiveSessionStore
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -142,6 +143,9 @@ class RuntimeApi:
         self._sse_tasks: set[asyncio.Task[None]] = set()
         self._connections: set[asyncio.StreamWriter] = set()
         self._connection_tasks: set[asyncio.Task[None]] = set()
+        self._participant_store = (
+            ArchiveSessionStore(archive_engine) if archive_engine is not None else None
+        )
         self._agents = (
             AgentService(agent_runtime, self._events, store=agent_store)
             if agent_runtime is not None
@@ -158,6 +162,7 @@ class RuntimeApi:
                 inbox_store=inbox_store,
                 inbox_source=inbox_source,
                 inbox_tracker=inbox_tracker,
+                participant_store=self._participant_store,
             )
             if agent_runtime is not None
             else None
@@ -1219,6 +1224,38 @@ class RuntimeApi:
                     tail[1],
                     _json_body(body),
                 )
+            if tail == ["participants"]:
+                if method == "GET":
+                    implicit_values = query.get("include_implicit")
+                    include_implicit = True
+                    if implicit_values:
+                        raw_value = implicit_values[0].strip().lower()
+                        if raw_value in {"0", "false", "no", "off"}:
+                            include_implicit = False
+                        elif raw_value not in {"1", "true", "yes", "on"}:
+                            raise SessionApiError("include_implicit must be boolean")
+                    return 200, await service.list_participants(
+                        session_id,
+                        include_implicit=include_implicit,
+                    )
+                if method == "POST":
+                    return 201, await service.add_participant(
+                        session_id,
+                        _json_body(body),
+                    )
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) == 2 and tail[0] == "participants":
+                participant_id = tail[1]
+                if method == "GET":
+                    return 200, await service.get_participant(session_id, participant_id)
+                if method in {"PATCH", "PUT"}:
+                    return 200, await service.update_participant(
+                        session_id,
+                        participant_id,
+                        _json_body(body),
+                        replace_all=method == "PUT",
+                    )
+                return 405, {"code": "method_not_allowed"}
             if tail == ["inbox"] or tail == ["messages", "inbox"]:
                 if method == "GET":
                     status_values = query.get("status")

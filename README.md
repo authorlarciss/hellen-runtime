@@ -106,6 +106,31 @@ Delivery behavior:
   `session.user_input.queued`, `session.user_input.delivered` and
   `session.user_input.cancelled`.
 
+## Session participants (ADR-0011)
+
+Runtime exposes archive-backed participant management (capability
+`sessions.participants`):
+
+```text
+GET    /api/v1/sessions/{id}/participants[?include_implicit=false]
+POST   /api/v1/sessions/{id}/participants
+GET    /api/v1/sessions/{id}/participants/{participant_id}
+PATCH  /api/v1/sessions/{id}/participants/{participant_id}
+PUT    /api/v1/sessions/{id}/participants/{participant_id}
+```
+
+- legacy session without explicit participants returns implicit active
+  `user` participant; once explicit participants exist, explicit list wins;
+- participant fields: `participant_id`, `kind=user|agent`, `display_name`,
+  optional `role_id`, `profile_key`, `metadata`, `status=active|disabled`;
+- PATCH/PUT update status and/or metadata; duplicate participant ids in a
+  session return 409 `participant_exists`; missing/cross-session participants
+  return 404; validation errors 400;
+- `POST /api/v1/sessions` accepts optional `participants` list passthrough;
+- metadata is sanitized before storage and response: secret/token/password/
+  api_key-like keys are replaced with `<redacted>`;
+- participant records persist in archive and survive Runtime restart.
+
 ## Mixed tool and user-input steps
 
 Runtime API serializes archive steps polymorphically:

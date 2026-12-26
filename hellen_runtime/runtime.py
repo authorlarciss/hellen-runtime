@@ -772,6 +772,7 @@ class Runtime:
         if self._tool_audit_sink is not None:
             capabilities.append("tool.audit")
         capabilities.append("sessions.inbox")
+        capabilities.append("sessions.participants")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
