@@ -503,3 +503,214 @@ async def test_participant_stream_validation_disabled_and_profile_key(
         assert denied["code"] == "participant_disabled"
     finally:
         reopened.stop()
+
+
+async def test_participant_regenerate_public_api_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    provider = RecordingProvider()
+    runtime = Runtime(tmp_path / "data", model_provider=provider)
+    info = await runtime.start()
+    try:
+        assert runtime._agent is not None
+        await runtime._agent.put_role(
+            RoleSpec(
+                id="role-alice",
+                model="echo",
+                tools=("echo",),
+                max_depth=2,
+                persona="AlicePersona",
+                cwd="",
+                role_version="1",
+            )
+        )
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        await _add_participant(
+            info,
+            sid,
+            {
+                "participant_id": "alice",
+                "kind": "agent",
+                "display_name": "Alice",
+                "role_id": "role-alice",
+            },
+        )
+        await _add_participant(
+            info,
+            sid,
+            {"participant_id": "bob", "kind": "agent", "display_name": "Bob"},
+        )
+        await _add_participant(
+            info,
+            sid,
+            {"participant_id": "human", "kind": "user", "display_name": "Human"},
+        )
+        status, sent = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "seed alice", "participant_id": "alice"},
+        )
+        assert status == 200
+        user_turn_id = sent["user_turn"]["id"]
+        agent_turn_id = sent["agent_turn"]["id"]
+        exchange_id = sent["agent_turn"]["exchange_id"]
+        assert exchange_id
+
+        status, regenerated = _request(
+            base + f"/turns/{agent_turn_id}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={"participant_id": "alice"},
+        )
+        assert status == 200
+        assert regenerated["user_turn"]["id"] == user_turn_id
+        new_agent = regenerated["agent_turn"]
+        assert new_agent["id"] != agent_turn_id
+        assert new_agent["sender_participant_id"] == "alice"
+        assert new_agent["owner"] == "shared"
+        assert new_agent["target_participant_id"] == "user"
+        assert new_agent["exchange_id"] == exchange_id
+        assert new_agent["kind"] == "agent_run"
+        request = provider.requests[-1]
+        assert request.role.id == "role-alice"
+        assert request.profile is not None
+        assert request.profile.max_depth == 2
+        assert "AlicePersona" in request.prompt
+
+        # Alias target_participant_id and explicit exchange_id.
+        status, alias_regenerated = _request(
+            base + f"/turns/{new_agent['id']}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={
+                "target_participant_id": "alice",
+                "exchange_id": "ex-regenerate-explicit",
+            },
+        )
+        assert status == 200
+        assert alias_regenerated["agent_turn"]["sender_participant_id"] == "alice"
+        assert alias_regenerated["agent_turn"]["exchange_id"] == "ex-regenerate-explicit"
+
+        # Disabled / unknown / non-agent / invalid participant errors.
+        status, _ = _request(
+            base + "/participants/bob",
+            method="PATCH",
+            token=info.token,
+            payload={"status": "disabled"},
+        )
+        assert status == 200
+        status, denied = _request(
+            base + f"/turns/{new_agent['id']}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={"participant_id": "bob"},
+        )
+        assert status == 403
+        assert denied["code"] == "participant_disabled"
+        status, missing = _request(
+            base + f"/turns/{new_agent['id']}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={"participant_id": "none"},
+        )
+        assert status == 404
+        assert missing["code"] == "participant_not_found"
+        status, not_agent = _request(
+            base + f"/turns/{new_agent['id']}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={"participant_id": "human"},
+        )
+        assert status == 400
+        assert not_agent["code"] == "participant_not_agent"
+        status, mismatch = _request(
+            base + f"/turns/{new_agent['id']}/regenerate",
+            method="POST",
+            token=info.token,
+            payload={
+                "participant_id": "alice",
+                "target_participant_id": "bob",
+            },
+        )
+        assert status == 400
+        status, missing_turn = _request(
+            base + "/turns/no-such-turn/regenerate",
+            method="POST",
+            token=info.token,
+            payload={"participant_id": "alice"},
+        )
+        assert status == 404
+    finally:
+        runtime.stop()
+
+
+async def test_shared_legacy_path_unchanged_with_participants_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    provider = RecordingProvider()
+    runtime = Runtime(tmp_path / "data", model_provider=provider)
+    info = await runtime.start()
+    try:
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        await _add_participant(
+            info,
+            sid,
+            {"participant_id": "alice", "kind": "agent", "display_name": "Alice"},
+        )
+
+        status, sent = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "legacy send"},
+        )
+        assert status == 200
+        assert sent["user_turn"]["sender_participant_id"] == "user"
+        assert sent["user_turn"]["target_participant_id"] is None
+        assert sent["user_turn"]["exchange_id"] is None
+        assert sent["user_turn"]["owner"] == "shared"
+        assert sent["agent_turn"]["sender_participant_id"] == "agent"
+        assert sent["agent_turn"]["target_participant_id"] is None
+        assert sent["agent_turn"]["exchange_id"] is None
+        assert sent["agent_turn"]["owner"] == "shared"
+        assert provider.requests[-1].prompt.startswith("HELLEN CONTEXT v1")
+        assert provider.requests[-1].role.id == "role-assistant"
+
+        frames = await _stream_frames(
+            info,
+            sid,
+            {"text": "legacy stream"},
+        )
+        start = next(data for kind, data in frames if kind == "message.start")
+        done = next(data for kind, data in frames if kind == "message.done")
+        assert start["turn"]["sender_participant_id"] == "user"
+        assert start["turn"]["target_participant_id"] is None
+        assert start["turn"]["exchange_id"] is None
+        assert done["turn"]["sender_participant_id"] == "agent"
+        assert done["turn"]["target_participant_id"] is None
+        assert done["turn"]["exchange_id"] is None
+        assert provider.requests[-1].prompt.startswith("HELLEN CONTEXT v1")
+
+        # Legacy regenerate keeps default role path and default turn fields.
+        legacy_agent_id = sent["agent_turn"]["id"]
+        status, regenerated = _request(
+            base + f"/turns/{legacy_agent_id}/regenerate",
+            method="POST",
+            token=info.token,
+        )
+        assert status == 200
+        assert regenerated["agent_turn"]["sender_participant_id"] == "agent"
+        assert regenerated["agent_turn"]["target_participant_id"] is None
+        assert regenerated["agent_turn"]["exchange_id"] is None
+        assert regenerated["agent_turn"]["owner"] == "shared"
+        assert provider.requests[-1].prompt.startswith("HELLEN CONTEXT v1")
+        assert provider.requests[-1].role.id == "role-assistant"
+    finally:
+        runtime.stop()

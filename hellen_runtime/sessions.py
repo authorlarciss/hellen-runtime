@@ -60,7 +60,6 @@ from hellen_runtime.inbox import (
     inbox_payload,
     item_to_user_input,
 )
-from hellen_runtime.participant_runs import run_participant_send, run_participant_stream
 
 
 class SessionApiError(Exception):
@@ -902,45 +901,24 @@ class SessionServiceApi:
         pending_tool_calls: list[StreamEvent] = []
         source = self._inbox_source
         await self._validate_blob_refs(attachments, blocks)
-        selected_participant = (
-            await self._resolve_agent_participant(session_id, participant_id)
-            if participant_id is not None
-            else None
-        )
-        if exchange_id is not None and selected_participant is None:
+        if exchange_id is not None and participant_id is None:
             raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
-        run_id = self._begin_inbox_run(
-            session_id,
-            selected_participant.participant_id if selected_participant is not None else None,
-        )
+        run_id = self._begin_inbox_run(session_id, participant_id)
         acked = False
         delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         try:
-            if selected_participant is None:
-                stream_source = self._runtime.stream(
-                    SessionId(session_id),
-                    text,
-                    actor=Actor.USER,
-                    approval_id=approval_id,
-                    blocks=blocks,
-                    attachments=attachments,
-                    tool_loop=loop,
-                )
-            else:
-                stream_source = run_participant_stream(
-                    self._runtime,
-                    SessionId(session_id),
-                    text,
-                    selected_participant,
-                    actor=Actor.USER,
-                    approval_id=approval_id,
-                    blocks=blocks,
-                    attachments=attachments,
-                    exchange_id=exchange_id,
-                    tool_loop=loop,
-                )
-            async for event in stream_source:
+            async for event in self._runtime.stream(
+                SessionId(session_id),
+                text,
+                actor=Actor.USER,
+                approval_id=approval_id,
+                blocks=blocks,
+                attachments=attachments,
+                tool_loop=loop,
+                participant_id=participant_id,
+                exchange_id=exchange_id,
+            ):
                 if delivery_queue is not None:
                     for delivered_batch in _drain_delivery_queue(delivery_queue):
                         for delivered_item in delivered_batch:
@@ -1048,6 +1026,48 @@ class SessionServiceApi:
                     code="bad_request",
                 )
 
+    async def regenerate(
+        self,
+        session_id: str,
+        turn_id: str,
+        payload: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        allowed = {"participant_id", "target_participant_id", "exchange_id"}
+        unknown = set(body) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown regenerate fields: {sorted(unknown)}")
+        participant_id = parse_message_participant_selection(body)
+        exchange_id = parse_message_exchange_id(body)
+        if exchange_id is not None and participant_id is None:
+            raise SessionApiError("exchange_id requires participant_id")
+        run_id = self._begin_inbox_run(session_id, participant_id)
+        try:
+            result = await self._runtime.regenerate(
+                SessionId(session_id),
+                TurnId(turn_id),
+                actor=Actor.USER,
+                participant_id=participant_id,
+                exchange_id=exchange_id,
+            )
+            agent_steps = await self._runtime.steps(
+                SessionId(session_id),
+                turn_id=result.agent_turn.id,
+            )
+            response = _chat_result_payload(result, steps=agent_steps)
+        finally:
+            self._end_inbox_run(session_id, run_id)
+        await self._emit(
+            "session.message_sent",
+            {
+                "session_id": session_id,
+                "user_turn_id": str(result.user_turn.id),
+                "agent_turn_id": str(result.agent_turn.id),
+                "text": result.agent_turn.text,
+            },
+        )
+        return response
+
     async def send(self, session_id: str, payload: dict[str, object]) -> dict[str, object]:
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
@@ -1058,41 +1078,22 @@ class SessionServiceApi:
         participant_id = parse_message_participant_selection(payload)
         exchange_id = parse_message_exchange_id(payload)
         await self._validate_blob_refs(attachments, blocks)
-        selected_participant = (
-            await self._resolve_agent_participant(session_id, participant_id)
-            if participant_id is not None
-            else None
-        )
-        if exchange_id is not None and selected_participant is None:
+        if exchange_id is not None and participant_id is None:
             raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
-        run_id = self._begin_inbox_run(
-            session_id,
-            selected_participant.participant_id if selected_participant is not None else None,
-        )
+        run_id = self._begin_inbox_run(session_id, participant_id)
         try:
             try:
-                if selected_participant is None:
-                    result = await self._runtime.send(
-                        SessionId(session_id),
-                        text,
-                        actor=Actor.USER,
-                        approval_id=approval_id,
-                        blocks=blocks,
-                        attachments=attachments,
-                    )
-                else:
-                    result = await run_participant_send(
-                        self._runtime,
-                        SessionId(session_id),
-                        text,
-                        selected_participant,
-                        actor=Actor.USER,
-                        approval_id=approval_id,
-                        blocks=blocks,
-                        attachments=attachments,
-                        exchange_id=exchange_id,
-                    )
+                result = await self._runtime.send(
+                    SessionId(session_id),
+                    text,
+                    actor=Actor.USER,
+                    approval_id=approval_id,
+                    blocks=blocks,
+                    attachments=attachments,
+                    participant_id=participant_id,
+                    exchange_id=exchange_id,
+                )
             except ApprovalRequiredError as error:
                 await self._emit(
                     "approval.created",

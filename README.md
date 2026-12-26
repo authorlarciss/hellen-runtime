@@ -134,7 +134,15 @@ Delivery behavior:
   to session/role profile;
 - optional `exchange_id` may be supplied with a selected participant;
 - no participant selection preserves the legacy default session role path
-  and default user/agent turn fields.
+  and default user/agent turn fields (regression-tested for send, stream and
+  regenerate);
+- `POST /api/v1/sessions/{id}/turns/{turn_id}/regenerate` accepts the same
+  optional `participant_id`/`target_participant_id`/`exchange_id` selection
+  and uses the public harness regenerate API;
+- harness `ParticipantNotFoundError` / `ParticipantDisabledError` /
+  `ParticipantNotAgentError` map to existing HTTP/SSE codes
+  `participant_not_found` (404), `participant_disabled` (403),
+  `participant_not_agent` (400).
 
 ## Turn participant fields and owner context (ADR-0011)
 

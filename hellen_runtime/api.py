@@ -17,6 +17,9 @@ from hellen_harness.psi.contracts.alpha import (
     ApprovalRequiredError,
     BudgetExceededError,
     LeaseMismatchError,
+    ParticipantDisabledError,
+    ParticipantNotAgentError,
+    ParticipantNotFoundError,
     PolicyDeniedError,
     ResponderError,
     RoleNotFoundError,
@@ -820,6 +823,12 @@ class RuntimeApi:
                 {"approval_id": error.approval_id} if error.approval_id is not None else None
             )
             return "approval_required", str(error), extra
+        if isinstance(error, ParticipantNotFoundError):
+            return "participant_not_found", str(error), None
+        if isinstance(error, ParticipantDisabledError):
+            return "participant_disabled", str(error), None
+        if isinstance(error, ParticipantNotAgentError):
+            return "participant_not_agent", str(error), None
         if isinstance(error, SessionNotFoundError | UnknownSessionError):
             return "session_not_found", str(error), None
         if isinstance(error, RoleNotFoundError):
@@ -1314,9 +1323,23 @@ class RuntimeApi:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
                 return 200, await service.send(session_id, _json_body(body))
+            if len(tail) == 3 and tail[0] in {"turns", "messages"} and tail[2] == "regenerate":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.regenerate(
+                    session_id,
+                    tail[1],
+                    _json_body(body) if body else {},
+                )
             return 404, {"code": "not_found"}
         except SessionApiError as error:
             return error.http_status, error.to_problem()
+        except ParticipantNotFoundError as error:
+            return 404, {"code": "participant_not_found", "message": str(error)}
+        except ParticipantDisabledError as error:
+            return 403, {"code": "participant_disabled", "message": str(error)}
+        except ParticipantNotAgentError as error:
+            return 400, {"code": "participant_not_agent", "message": str(error)}
         except ApprovalRequiredError as error:
             payload: dict[str, object] = {
                 "code": "approval_required",
