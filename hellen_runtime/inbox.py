@@ -68,6 +68,9 @@ class InboxItem:
     attachments: tuple[BlobRef, ...] = ()
     actor: str = Actor.USER.value
     exchange_id: str | None = None
+    participant_id: str | None = None
+    target_participant_id: str | None = None
+    owner: str = "shared"
     run_id: str | None = None
     retryable: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -93,6 +96,9 @@ class InboxItem:
                 for ref in self.attachments
             ],
             "exchange_id": self.exchange_id,
+            "participant_id": self.participant_id,
+            "target_participant_id": self.target_participant_id,
+            "owner": self.owner,
             "run_id": self.run_id,
             "retryable": self.retryable,
             "created_at": self.created_at.astimezone(UTC).isoformat(),
@@ -153,6 +159,25 @@ class InboxItem:
             not isinstance(exchange_id, str) or not exchange_id.strip()
         ):
             raise InboxStoreError("inbox item exchange_id must be non-empty string or null")
+        participant_id = _validate_participant_ref(
+            raw.get("participant_id"),
+            "participant_id",
+        )
+        target_participant_id = _validate_participant_ref(
+            raw.get("target_participant_id"),
+            "target_participant_id",
+        )
+        if participant_id is not None and target_participant_id is not None:
+            if participant_id != target_participant_id:
+                raise InboxStoreError("inbox participant_id and target_participant_id differ")
+        elif participant_id is not None:
+            target_participant_id = participant_id
+        elif target_participant_id is not None:
+            participant_id = target_participant_id
+        owner_raw = raw.get("owner", "shared")
+        if not isinstance(owner_raw, str) or not _valid_owner(owner_raw):
+            raise InboxStoreError("inbox item owner must be shared or participant:<id>")
+        owner = owner_raw
         run_id = raw.get("run_id")
         if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
             raise InboxStoreError("inbox item run_id must be non-empty string or null")
@@ -187,6 +212,9 @@ class InboxItem:
             attachments=normalized.attachments,
             actor=normalized.actor.value,
             exchange_id=exchange_id,
+            participant_id=participant_id,
+            target_participant_id=target_participant_id,
+            owner=owner,
             run_id=run_id,
             retryable=retryable_raw,
             created_at=created_at,
@@ -216,6 +244,10 @@ def inbox_payload(item: InboxItem) -> dict[str, object]:
             for ref in item.attachments
         ],
         "exchange_id": item.exchange_id,
+        "owner": item.owner,
+        "participant_id": item.participant_id,
+        "target_participant_id": item.target_participant_id,
+        "target": item.target_participant_id,
         "created_at": item.created_at.astimezone(UTC).isoformat(),
         "received_at": item.created_at.astimezone(UTC).isoformat(),
         "updated_at": item.updated_at.astimezone(UTC).isoformat(),
@@ -250,22 +282,29 @@ class InboxRunTracker:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: dict[str, str] = {}
+        self._active: dict[str, tuple[str, str | None]] = {}
 
-    def begin(self, session_id: str) -> str:
+    def begin(self, session_id: str, participant_id: str | None = None) -> str:
         run_id = f"run-{uuid.uuid4().hex}"
         with self._lock:
-            self._active[session_id] = run_id
+            self._active[session_id] = (run_id, participant_id)
         return run_id
 
     def end(self, session_id: str, run_id: str) -> None:
         with self._lock:
-            if self._active.get(session_id) == run_id:
+            current = self._active.get(session_id)
+            if current is not None and current[0] == run_id:
                 self._active.pop(session_id, None)
 
     def active(self, session_id: str) -> str | None:
         with self._lock:
-            return self._active.get(session_id)
+            current = self._active.get(session_id)
+            return None if current is None else current[0]
+
+    def active_participant(self, session_id: str) -> str | None:
+        with self._lock:
+            current = self._active.get(session_id)
+            return None if current is None else current[1]
 
 
 class InboxStore:
@@ -433,6 +472,9 @@ class InboxStore:
         attachments: Sequence[BlobRef] = (),
         actor: Actor | str = Actor.USER,
         exchange_id: str | None = None,
+        participant_id: str | None = None,
+        target_participant_id: str | None = None,
+        owner: str = "shared",
         run_id: str | None = None,
     ) -> InboxItem:
         sid = self._validate_session(session_id)
@@ -450,6 +492,20 @@ class InboxStore:
             )
         except (TypeError, ValueError) as error:
             raise InboxError(f"invalid inbox item: {error}") from error
+        participant_id = _validate_participant_ref(participant_id, "participant_id")
+        target_participant_id = _validate_participant_ref(
+            target_participant_id,
+            "target_participant_id",
+        )
+        if participant_id is not None and target_participant_id is not None:
+            if participant_id != target_participant_id:
+                raise InboxError("participant_id and target_participant_id differ")
+        elif participant_id is not None:
+            target_participant_id = participant_id
+        elif target_participant_id is not None:
+            participant_id = target_participant_id
+        if not _valid_owner(owner):
+            raise InboxError("owner must be shared or participant:<id>")
         with self._file_guard():
             for item in self._items:
                 if item.session_id != sid:
@@ -469,6 +525,9 @@ class InboxStore:
                 attachments=template.attachments,
                 actor=template.actor.value,
                 exchange_id=template.exchange_id,
+                participant_id=participant_id,
+                target_participant_id=target_participant_id,
+                owner=owner,
                 run_id=run_id,
                 created_at=now,
                 updated_at=now,
@@ -523,6 +582,7 @@ class InboxStore:
         *,
         run_id: str | None = None,
         claim_all: bool = False,
+        active_participant_id: str | None = None,
     ) -> tuple[InboxItem, ...]:
         """Atomically move eligible queued items to pending (not delivered yet)."""
         sid = self._validate_session(session_id)
@@ -533,6 +593,11 @@ class InboxStore:
                     continue
                 if claim_all or run_id is None:
                     eligible.append(item)
+                    continue
+                if item.target_participant_id is not None:
+                    # Targeted input waits for a matching active agent run.
+                    if item.target_participant_id == active_participant_id:
+                        eligible.append(item)
                     continue
                 if item.run_id == run_id or item.retryable:
                     eligible.append(item)
@@ -762,7 +827,12 @@ class InboxInputSource:
             # No active run: queued items must wait for an explicit next
             # top-level user Turn/Exchange (ADR-0011), never a silent injection.
             return ()
-        items = self._store.claim_pending(session_id, run_id=run_id)
+        active_participant = self._tracker.active_participant(session_id)
+        items = self._store.claim_pending(
+            session_id,
+            run_id=run_id,
+            active_participant_id=active_participant,
+        )
         if not items:
             return ()
         steps = tuple(item_to_user_input(item) for item in items)
@@ -807,6 +877,29 @@ class InboxInputSource:
             queues.discard(queue)
             if not queues:
                 self._delivery_queues.pop(session_id, None)
+
+
+def _validate_participant_ref(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise InboxStoreError(f"inbox item {name} must be non-empty string or null")
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise InboxStoreError(f"inbox item {name} must not contain whitespace")
+    return value
+
+
+def _valid_owner(value: str) -> bool:
+    if value == "shared":
+        return True
+    if value.startswith("participant:"):
+        participant_id = value[len("participant:") :]
+        return bool(
+            participant_id
+            and participant_id == participant_id.strip()
+            and not any(character.isspace() for character in participant_id)
+        )
+    return False
 
 
 def _parse_dt(value: object, name: str) -> datetime:

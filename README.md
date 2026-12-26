@@ -87,10 +87,17 @@ POST   /api/v1/sessions/{id}/inbox/{message_id}/cancel
 
 Delivery behavior:
 
-- only items queued **while a run is active** are eligible for safe-point
-  injection; active ToolLoop runs receive them through `input_source` at safe
-  points (between model calls / after a whole tool batch), never splitting a
-  tool batch or streaming response;
+- optional `participant_id` / `target_participant_id` target an active agent
+  participant (`kind=agent`, `status=active`; missing 404, non-agent 400,
+  disabled 403); payloads include `owner=shared`, `participant_id`,
+  `target_participant_id` and `target`; targeted items are delivered only to
+  a matching active participant run (never to another agent); legacy
+  untargeted user inbox keeps its original active-run semantics;
+- only untargeted items queued **while a run is active** (or retryable crash
+  recovery) are eligible for legacy safe-point injection; active ToolLoop
+  runs receive them through `input_source` at safe points (between model
+  calls / after a whole tool batch), never splitting a tool batch or
+  streaming response;
 - delivery is pending/ack based: safe-point claim moves the item to `pending`,
   the harness persists `UserInputStep` in the active agent Turn, and only after
   the archived step is observed does the inbox mark it `delivered`; a crash
@@ -102,9 +109,10 @@ Delivery behavior:
   explicit next top-level user Turn / new Exchange (ADR-0011);
 - inbox JSON mutations use thread lock + POSIX `flock` (`inbox.json.lock`);
   attachments are validated against blob storage;
-- SSE: chat stream emits `message.user_input`; `/api/v1/events` emits
-  `session.user_input.queued`, `session.user_input.delivered` and
-  `session.user_input.cancelled`.
+- SSE: chat stream emits `message.user_input` with target/owner fields;
+  `/api/v1/events` emits `session.user_input.queued`,
+  `session.user_input.delivered` and `session.user_input.cancelled` with
+  the durable item participant/target/owner fields.
 
 ## Participant-selected agent runs (ADR-0011)
 

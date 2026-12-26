@@ -91,6 +91,7 @@ class UserInputStreamEvent:
     """Runtime-only SSE event emitted when inbox input is delivered."""
 
     step: UserInputStep
+    item: InboxItem | None = None
 
 
 class SessionServiceApi:
@@ -480,10 +481,14 @@ class SessionServiceApi:
                 visible.append(turn)
         return tuple(visible)
 
-    def _begin_inbox_run(self, session_id: str) -> str | None:
+    def _begin_inbox_run(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+    ) -> str | None:
         if self._inbox_tracker is None:
             return None
-        return self._inbox_tracker.begin(session_id)
+        return self._inbox_tracker.begin(session_id, participant_id)
 
     def _end_inbox_run(self, session_id: str, run_id: str | None) -> None:
         if self._inbox_tracker is not None and run_id is not None:
@@ -703,6 +708,9 @@ class SessionServiceApi:
             "attachments",
             "actor",
             "exchange_id",
+            "participant_id",
+            "target_participant_id",
+            "owner",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -718,6 +726,29 @@ class SessionServiceApi:
         except ValueError as error:
             raise SessionApiError("actor must be 'user'") from error
         exchange_id = _optional_str(payload.get("exchange_id"), "exchange_id")
+        participant_id = parse_message_participant_selection(payload)
+        owner_raw = payload.get("owner", "shared")
+        if not isinstance(owner_raw, str) or (
+            owner_raw != "shared"
+            and not (
+                owner_raw.startswith("participant:")
+                and owner_raw[len("participant:") :].strip()
+                and not any(character.isspace() for character in owner_raw[len("participant:") :])
+            )
+        ):
+            raise SessionApiError("owner must be shared or participant:<id>")
+        selected_participant = (
+            await self._resolve_agent_participant(session_id, participant_id)
+            if participant_id is not None
+            else None
+        )
+        if owner_raw.startswith("participant:"):
+            owner_pid = owner_raw[len("participant:") :]
+            owner_participant = await self._resolve_agent_participant(session_id, owner_pid)
+            if selected_participant is None:
+                selected_participant = owner_participant
+            elif selected_participant.participant_id != owner_participant.participant_id:
+                raise SessionApiError("owner participant must match target participant")
         attachments = parse_attachments(payload.get("attachments"))
         await self._validate_blob_refs(attachments, ())
         active_run = (
@@ -733,6 +764,13 @@ class SessionServiceApi:
                 attachments=attachments,
                 actor=actor,
                 exchange_id=exchange_id,
+                participant_id=selected_participant.participant_id
+                if selected_participant is not None
+                else None,
+                target_participant_id=selected_participant.participant_id
+                if selected_participant is not None
+                else None,
+                owner=owner_raw,
                 run_id=active_run,
             )
         except InboxConflictError as error:
@@ -831,7 +869,7 @@ class SessionServiceApi:
         event: StreamEvent | UserInputStreamEvent,
     ) -> dict[str, object]:
         if isinstance(event, UserInputStreamEvent):
-            return _user_input_stream_payload(session_id, event.step)
+            return _user_input_stream_payload(session_id, event.step, event.item)
         description: str | None = None
         description_source: str | None = None
         if (
@@ -872,7 +910,10 @@ class SessionServiceApi:
         if exchange_id is not None and selected_participant is None:
             raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
-        run_id = self._begin_inbox_run(session_id)
+        run_id = self._begin_inbox_run(
+            session_id,
+            selected_participant.participant_id if selected_participant is not None else None,
+        )
         acked = False
         delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         try:
@@ -903,7 +944,10 @@ class SessionServiceApi:
                 if delivery_queue is not None:
                     for delivered_batch in _drain_delivery_queue(delivery_queue):
                         for delivered_item in delivered_batch:
-                            yield UserInputStreamEvent(item_to_user_input(delivered_item))
+                            yield UserInputStreamEvent(
+                                item_to_user_input(delivered_item),
+                                item=delivered_item,
+                            )
                 if event.kind is StreamKind.DONE and event.turn is not None:
                     final_turn = event.turn
                     if not acked and run_id is not None:
@@ -956,7 +1000,10 @@ class SessionServiceApi:
             if delivery_queue is not None:
                 for delivered_batch in _drain_delivery_queue(delivery_queue):
                     for delivered_item in delivered_batch:
-                        yield UserInputStreamEvent(item_to_user_input(delivered_item))
+                        yield UserInputStreamEvent(
+                            item_to_user_input(delivered_item),
+                            item=delivered_item,
+                        )
         except ApprovalRequiredError as error:
             await self._emit(
                 "approval.created",
@@ -1019,7 +1066,10 @@ class SessionServiceApi:
         if exchange_id is not None and selected_participant is None:
             raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
-        run_id = self._begin_inbox_run(session_id)
+        run_id = self._begin_inbox_run(
+            session_id,
+            selected_participant.participant_id if selected_participant is not None else None,
+        )
         try:
             try:
                 if selected_participant is None:
@@ -1690,9 +1740,10 @@ def _drain_delivery_queue(
 def _user_input_stream_payload(
     session_id: str,
     step: UserInputStep,
+    item: InboxItem | None = None,
 ) -> dict[str, object]:
     step_payload = _step_payload(step)
-    return {
+    payload: dict[str, object] = {
         **step_payload,
         "type": "message.user_input",
         "session_id": session_id,
@@ -1700,6 +1751,16 @@ def _user_input_stream_payload(
         "step": dict(step_payload),
         "user_input": dict(step_payload),
     }
+    if item is not None:
+        payload.update(
+            {
+                "owner": item.owner,
+                "participant_id": item.participant_id,
+                "target_participant_id": item.target_participant_id,
+                "target": item.target_participant_id,
+            }
+        )
+    return payload
 
 
 def stream_event_payload(
@@ -1711,7 +1772,7 @@ def stream_event_payload(
 ) -> dict[str, object]:
     """JSON payload для SSE-событий streaming chat."""
     if isinstance(event, UserInputStreamEvent):
-        return _user_input_stream_payload(session_id, event.step)
+        return _user_input_stream_payload(session_id, event.step, event.item)
     if event.kind is StreamKind.USER and event.turn is not None:
         return {
             "type": "message.start",
