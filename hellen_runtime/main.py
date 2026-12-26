@@ -35,6 +35,11 @@ def _import_parser() -> argparse.ArgumentParser:
     parser.add_argument("--role", default=None)
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--project", default=None)
+    parser.add_argument(
+        "--with-reasoning",
+        action="store_true",
+        help="save DSH reasoning blocks as separate tool steps",
+    )
     return parser
 
 
@@ -82,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=import_namespace.role,
                     cwd=import_namespace.cwd,
                     project=import_namespace.project,
+                    with_reasoning=import_namespace.with_reasoning,
                 )
             )
         except (DSHImportError, OSError) as error:

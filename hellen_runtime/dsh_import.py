@@ -33,6 +33,7 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.beta.public.archive_sessions import ArchiveSessionStore
 from hellen_harness.psi.contracts.alpha import (
     ContextMode,
+    DescriptionSource,
     Session,
     SessionId,
     ToolCall,
@@ -61,6 +62,9 @@ class DshImportResult:
     skipped_existing: bool
     turns: int
     steps: int
+    resumed: bool = False
+    turns_added: int = 0
+    steps_added: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -69,8 +73,11 @@ class DshImportResult:
             "session_id": self.session_id,
             "created": self.created,
             "skipped_existing": self.skipped_existing,
+            "resumed": self.resumed,
             "turns": self.turns,
             "steps": self.steps,
+            "turns_added": self.turns_added,
+            "steps_added": self.steps_added,
         }
 
 
@@ -97,6 +104,7 @@ class _TurnBuilder:
     user_time: datetime | None = None
     assistant_time: datetime | None = None
     first_time: datetime | None = None
+    reasoning_count: int = 0
 
 
 def _iter_dsh_lines(path: Path) -> Iterator[str]:
@@ -315,8 +323,9 @@ async def import_dsh(
     role: str | None = None,
     cwd: str | None = None,
     project: str | None = None,
+    with_reasoning: bool = False,
 ) -> DshImportResult:
-    """Import one DSH v4 session file into data_dir/ledger archive storage."""
+    """Import or incrementally resume one DSH v4 session in archive storage."""
     source_path = Path(path).expanduser().resolve()
     target_dir = Path(data_dir).expanduser().resolve()
     if not source_path.is_file():
@@ -347,20 +356,6 @@ async def import_dsh(
             source_id_raw = source_path.parent.name or source_path.stem
         source_id = source_id_raw.strip()
         session_id = _mapped_session_id(source_id)
-        existing = await store.get_session(session_id)
-        if existing is not None:
-            turns = await store.history(session_id)
-            steps = await store.list_steps(session_id)
-            return DshImportResult(
-                source_path=str(source_path),
-                source_session_id=source_id,
-                session_id=str(session_id),
-                created=False,
-                skipped_existing=True,
-                turns=len(turns),
-                steps=len(steps),
-            )
-
         created_at = _header_time(
             header.get("createdAt", data.get("createdAt")),
             fallback_now,
@@ -376,22 +371,28 @@ async def import_dsh(
                 else str(Path.home())
             )
         )
-        session = Session(
-            id=session_id,
-            role=resolved_role,
-            cwd=resolved_cwd,
-            project=project,
-            context_mode=ContextMode.DYNAMIC,
-            created_at=created_at,
-        )
-        await store.create_session(session)
+        existing_session = await store.get_session(session_id)
+        if existing_session is None:
+            session = Session(
+                id=session_id,
+                role=resolved_role,
+                cwd=resolved_cwd,
+                project=project,
+                context_mode=ContextMode.DYNAMIC,
+                created_at=created_at,
+            )
+            await store.create_session(session)
+            existing_turns: tuple[Turn, ...] = ()
+        else:
+            existing_turns = await store.history(session_id)
+        existing_ids = {turn.id for turn in existing_turns}
 
         builders: dict[int, _TurnBuilder] = {}
         order: list[int] = []
         current_turn: int | None = None
-        last_turn_time: datetime | None = None
-        imported_turns = 0
-        imported_steps = 0
+        last_turn_time = max((turn.created_at for turn in existing_turns), default=None)
+        turns_added = 0
+        steps_added = 0
 
         def get_builder(number: int) -> _TurnBuilder:
             builder = builders.get(number)
@@ -401,10 +402,20 @@ async def import_dsh(
                 order.append(number)
             return builder
 
-        builder_parent: list[TurnId | None] = [None]
+        builder_parent: list[TurnId | None] = [existing_turns[-1].id if existing_turns else None]
+
+        def parent_for_number(number: int) -> TurnId | None:
+            if number > 1:
+                previous_agent = TurnId(f"{session_id}-dsh-t{number - 1}-a")
+                previous_user = TurnId(f"{session_id}-dsh-t{number - 1}-u")
+                if previous_agent in existing_ids:
+                    return previous_agent
+                if previous_user in existing_ids:
+                    return previous_user
+            return builder_parent[0]
 
         async def finalize_with_parent(builder: _TurnBuilder) -> None:
-            nonlocal last_turn_time, imported_turns, imported_steps
+            nonlocal last_turn_time, turns_added, steps_added
             user_text = "\n\n".join(text for text in builder.user_texts if text.strip())
             assistant_text = "\n\n".join(text for text in builder.assistant_texts if text.strip())
             step_items: list[ToolStep] = []
@@ -435,13 +446,25 @@ async def import_dsh(
                         ok = True
                 step_text = builder.step_texts.get(record.step or -1, "")
                 model_text = record.description or step_text or record.name
+                if record.description:
+                    description = record.description
+                    description_source = DescriptionSource.AGENT
+                elif step_text:
+                    description = step_text
+                    description_source = DescriptionSource.AGENT
+                else:
+                    description = record.name
+                    description_source = DescriptionSource.GENERATOR
+                call_arguments = dict(record.arguments)
+                call_arguments.pop("description", None)
                 step_items.append(
                     ToolStep(
                         iteration=max(1, record.step or index),
                         tool_call=ToolCall(
                             id=record.call_id,
                             name=record.name,
-                            arguments=record.arguments,
+                            arguments=call_arguments,
+                            description=record.description or None,
                         ),
                         tool_result=ToolResult(
                             call_id=record.call_id,
@@ -451,60 +474,89 @@ async def import_dsh(
                             error=error,
                         ),
                         model_text=model_text,
+                        description=description,
+                        description_source=description_source,
                     )
                 )
             if not (user_text or assistant_text or step_items):
                 return
+            parent = parent_for_number(builder.number)
             base_time = builder.user_time or builder.first_time or created_at
-            parent = builder_parent[0]
             if user_text:
-                user_time = _monotonic(base_time, last_turn_time)
-                last_turn_time = user_time
                 user_id = TurnId(f"{session_id}-dsh-t{builder.number}-u")
-                await store.append_turn(
-                    Turn(
-                        id=user_id,
-                        session_id=session_id,
-                        author=TurnAuthor.USER,
-                        text=user_text,
-                        created_at=user_time,
-                        parent_id=parent,
-                        branch=0,
+                if user_id in existing_ids:
+                    parent = user_id
+                else:
+                    user_time = _monotonic(base_time, last_turn_time)
+                    last_turn_time = user_time
+                    await store.append_turn(
+                        Turn(
+                            id=user_id,
+                            session_id=session_id,
+                            author=TurnAuthor.USER,
+                            text=user_text,
+                            created_at=user_time,
+                            parent_id=parent,
+                            branch=0,
+                        )
                     )
-                )
-                imported_turns += 1
-                parent = user_id
+                    existing_ids.add(user_id)
+                    turns_added += 1
+                    parent = user_id
             agent_text = assistant_text
             if not agent_text:
                 fallback_parts = [item.model_text or item.tool_call.name for item in step_items]
-                agent_text = "Tool calls: " + ", ".join(fallback_parts)
-            agent_time = _monotonic(
-                builder.assistant_time or builder.user_time or base_time,
-                last_turn_time,
-            )
-            last_turn_time = agent_time
+                if step_items and all(item.tool_call.name == "reasoning" for item in step_items):
+                    agent_text = "Reasoning"
+                else:
+                    agent_text = "Tool calls: " + ", ".join(fallback_parts)
             agent_id = TurnId(f"{session_id}-dsh-t{builder.number}-a")
-            await store.append_turn(
-                Turn(
-                    id=agent_id,
-                    session_id=session_id,
-                    author=TurnAuthor.AGENT,
-                    text=agent_text,
-                    created_at=agent_time,
-                    parent_id=parent,
-                    branch=0,
-                    frame_id=f"dsh-import:{source_id}:turn:{builder.number}:agent",
+            if agent_id in existing_ids:
+                parent = agent_id
+                existing_steps = await store.list_steps(session_id, turn_id=agent_id)
+                existing_keys = {(step.iteration, step.tool_call.id) for step in existing_steps}
+                missing = [
+                    step
+                    for step in step_items
+                    if (step.iteration, step.tool_call.id) not in existing_keys
+                ]
+                if missing:
+                    await store.append_steps(
+                        session_id,
+                        agent_id,
+                        tuple(missing),
+                        created_at=last_turn_time or base_time,
+                    )
+                    steps_added += len(missing)
+            else:
+                agent_time = _monotonic(
+                    builder.assistant_time or builder.user_time or base_time,
+                    last_turn_time,
                 )
-            )
-            imported_turns += 1
-            if step_items:
-                await store.append_steps(
-                    session_id,
-                    agent_id,
-                    tuple(step_items),
-                    created_at=agent_time,
+                last_turn_time = agent_time
+                await store.append_turn(
+                    Turn(
+                        id=agent_id,
+                        session_id=session_id,
+                        author=TurnAuthor.AGENT,
+                        text=agent_text,
+                        created_at=agent_time,
+                        parent_id=parent,
+                        branch=0,
+                        frame_id=f"dsh-import:{source_id}:turn:{builder.number}:agent",
+                    )
                 )
-                imported_steps += len(step_items)
+                existing_ids.add(agent_id)
+                turns_added += 1
+                parent = agent_id
+                if step_items:
+                    await store.append_steps(
+                        session_id,
+                        agent_id,
+                        tuple(step_items),
+                        created_at=agent_time,
+                    )
+                    steps_added += len(step_items)
             builder_parent[0] = agent_id
 
         for event in lines:
@@ -567,7 +619,32 @@ async def import_dsh(
                             continue
                         block_type = block.get("type")
                         if block_type == "reasoning":
-                            _drop_reasoning(block)
+                            if with_reasoning:
+                                reasoning_text = block.get("text")
+                                if isinstance(reasoning_text, str) and reasoning_text.strip():
+                                    builder.reasoning_count += 1
+                                    step_no = (
+                                        event_data.get("step")
+                                        if isinstance(event_data.get("step"), int)
+                                        else None
+                                    )
+                                    reasoning_id = (
+                                        f"reasoning-{number}-{step_no or 0}-"
+                                        f"{builder.reasoning_count}"
+                                    )
+                                    builder.calls[reasoning_id] = _CallRecord(
+                                        call_id=reasoning_id,
+                                        name="reasoning",
+                                        arguments={
+                                            "turn": number,
+                                            "step": step_no or 0,
+                                        },
+                                        description="reasoning",
+                                        step=step_no,
+                                        result_content=[{"type": "text", "text": reasoning_text}],
+                                        result_is_error=False,
+                                        result_time=raw_time,
+                                    )
                             continue
                         if block_type == "text":
                             value = block.get("text")
@@ -664,14 +741,21 @@ async def import_dsh(
                 del builders[number]
                 await finalize_with_parent(turn_builder)
 
+        all_turns = await store.history(session_id)
+        all_steps = await store.list_steps(session_id)
+        resumed = existing_session is not None and (turns_added > 0 or steps_added > 0)
+        skipped = existing_session is not None and not resumed
         return DshImportResult(
             source_path=str(source_path),
             source_session_id=source_id,
             session_id=str(session_id),
-            created=True,
-            skipped_existing=False,
-            turns=imported_turns,
-            steps=imported_steps,
+            created=existing_session is None,
+            skipped_existing=skipped,
+            turns=len(all_turns),
+            steps=len(all_steps),
+            resumed=resumed,
+            turns_added=turns_added,
+            steps_added=steps_added,
         )
     finally:
         close = getattr(lines, "close", None)
@@ -692,8 +776,16 @@ async def import_dsh_session(
     role: str | None = None,
     cwd: str | None = None,
     project: str | None = None,
+    with_reasoning: bool = False,
 ) -> DshImportResult:
-    return await import_dsh(path, data_dir, role=role, cwd=cwd, project=project)
+    return await import_dsh(
+        path,
+        data_dir,
+        role=role,
+        cwd=cwd,
+        project=project,
+        with_reasoning=with_reasoning,
+    )
 
 
 def import_dsh_sync(
@@ -703,8 +795,18 @@ def import_dsh_sync(
     role: str | None = None,
     cwd: str | None = None,
     project: str | None = None,
+    with_reasoning: bool = False,
 ) -> DshImportResult:
-    return asyncio.run(import_dsh(path, data_dir, role=role, cwd=cwd, project=project))
+    return asyncio.run(
+        import_dsh(
+            path,
+            data_dir,
+            role=role,
+            cwd=cwd,
+            project=project,
+            with_reasoning=with_reasoning,
+        )
+    )
 
 
 __all__ = [

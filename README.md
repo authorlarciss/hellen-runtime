@@ -45,7 +45,8 @@ uv run python -m hellen_runtime import-dsh \
   --data-dir ~/.local/share/hellen \
   --role role-assistant \
   --cwd /path/to/project \
-  --project my-project
+  --project my-project \
+  --with-reasoning   # optional: сохранить reasoning отдельными step
 ```
 
 - входной `.zstd`/`.jsonl` читается только на чтение, DSH-логи не меняются;
@@ -53,12 +54,17 @@ uv run python -m hellen_runtime import-dsh \
   заголовка DSH-сессии, role — `role-assistant`;
 - user/assistant текст сохраняется в `Turn`, tool calls/results — в
   `ToolStep` с `model_text` из `description` (или fallback);
-- reasoning блоки пропускаются; injected user messages
+- reasoning блоки по умолчанию пропускаются; с `--with-reasoning` сохраняются
+  отдельными `ToolStep` с именем `reasoning`; injected user messages
   (`runtime-context`, `skill-catalog`, ...) не импортируются;
 - импорт виден в history/line/UI через обычные runtime endpoints;
 - повторный импорт того же DSH session id идемпотентен: используется
-  детерминированный mapping `dsh-<source-session-id>`, существующая сессия
-  не дублируется.
+  детерминированный mapping `dsh-<source-session-id>`; существующая сессия
+  не дублируется;
+- incremental/resume: повторный импорт после продолжения DSH-лога добавляет
+  только новые turn/steps; identity — source turn/step/callId;
+- partial recovery: если session уже существует, импортер добирает
+  отсутствующие turn'ы и шаги, не пропуская всю сессию.
 
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.

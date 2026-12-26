@@ -513,6 +513,7 @@ def _tool_call_payload(call: ToolCall) -> dict[str, object]:
         "id": call.id,
         "name": call.name,
         "arguments": _safe_json(call.arguments),
+        "description": call.description,
     }
 
 
@@ -532,6 +533,8 @@ def _step_payload(step: ToolStep) -> dict[str, object]:
         "tool_call": _tool_call_payload(step.tool_call),
         "tool_result": _tool_result_payload(step.tool_result),
         "model_text": step.model_text,
+        "description": step.description,
+        "description_source": step.description_source.value,
     }
 
 
