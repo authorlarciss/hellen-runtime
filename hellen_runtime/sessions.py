@@ -60,6 +60,7 @@ from hellen_runtime.inbox import (
     inbox_payload,
     item_to_user_input,
 )
+from hellen_runtime.participant_runs import run_participant_send, run_participant_stream
 
 
 class SessionApiError(Exception):
@@ -396,6 +397,37 @@ class SessionServiceApi:
 
     async def _ensure_session(self, session_id: str) -> None:
         await self._runtime.sessions.session(SessionId(session_id))
+
+    async def _resolve_agent_participant(
+        self,
+        session_id: str,
+        participant_id: str,
+    ) -> Participant:
+        pid = participant_id.strip()
+        if not pid or any(character.isspace() for character in pid):
+            raise SessionApiError("participant_id must be a non-empty id")
+        store = self._require_participant_store()
+        await self._ensure_session(session_id)
+        participant = await store.get_participant(SessionId(session_id), pid)
+        if participant is None:
+            raise SessionApiError(
+                f"participant {pid!r} not found",
+                code="participant_not_found",
+                status=404,
+            )
+        if participant.kind is not ParticipantKind.AGENT:
+            raise SessionApiError(
+                f"participant {pid!r} is not an agent",
+                code="participant_not_agent",
+                status=400,
+            )
+        if not participant.is_active:
+            raise SessionApiError(
+                f"participant {pid!r} is disabled",
+                code="participant_disabled",
+                status=403,
+            )
+        return participant
 
     async def _filter_turns_for_participant(
         self,
@@ -822,6 +854,8 @@ class SessionServiceApi:
         approval_id: str | None = None,
         attachments: tuple[BlobRef, ...] = (),
         blocks: tuple[ContentBlock, ...] = (),
+        participant_id: str | None = None,
+        exchange_id: str | None = None,
     ) -> AsyncGenerator[StreamEvent | UserInputStreamEvent]:
         """Потоковый чат через AgentRuntime.stream с tool_loop/attachments/blocks."""
         final_turn: Turn | None = None
@@ -830,20 +864,42 @@ class SessionServiceApi:
         pending_tool_calls: list[StreamEvent] = []
         source = self._inbox_source
         await self._validate_blob_refs(attachments, blocks)
+        selected_participant = (
+            await self._resolve_agent_participant(session_id, participant_id)
+            if participant_id is not None
+            else None
+        )
+        if exchange_id is not None and selected_participant is None:
+            raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
         run_id = self._begin_inbox_run(session_id)
         acked = False
         delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
         try:
-            async for event in self._runtime.stream(
-                SessionId(session_id),
-                text,
-                actor=Actor.USER,
-                approval_id=approval_id,
-                blocks=blocks,
-                attachments=attachments,
-                tool_loop=loop,
-            ):
+            if selected_participant is None:
+                stream_source = self._runtime.stream(
+                    SessionId(session_id),
+                    text,
+                    actor=Actor.USER,
+                    approval_id=approval_id,
+                    blocks=blocks,
+                    attachments=attachments,
+                    tool_loop=loop,
+                )
+            else:
+                stream_source = run_participant_stream(
+                    self._runtime,
+                    SessionId(session_id),
+                    text,
+                    selected_participant,
+                    actor=Actor.USER,
+                    approval_id=approval_id,
+                    blocks=blocks,
+                    attachments=attachments,
+                    exchange_id=exchange_id,
+                    tool_loop=loop,
+                )
+            async for event in stream_source:
                 if delivery_queue is not None:
                     for delivered_batch in _drain_delivery_queue(delivery_queue):
                         for delivered_item in delivered_batch:
@@ -952,19 +1008,41 @@ class SessionServiceApi:
         approval_id = _optional_str(payload.get("approval_id"), "approval_id")
         attachments = parse_attachments(payload.get("attachments"))
         blocks = parse_blocks(payload.get("blocks"))
+        participant_id = parse_message_participant_selection(payload)
+        exchange_id = parse_message_exchange_id(payload)
         await self._validate_blob_refs(attachments, blocks)
+        selected_participant = (
+            await self._resolve_agent_participant(session_id, participant_id)
+            if participant_id is not None
+            else None
+        )
+        if exchange_id is not None and selected_participant is None:
+            raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
         run_id = self._begin_inbox_run(session_id)
         try:
             try:
-                result = await self._runtime.send(
-                    SessionId(session_id),
-                    text,
-                    actor=Actor.USER,
-                    approval_id=approval_id,
-                    blocks=blocks,
-                    attachments=attachments,
-                )
+                if selected_participant is None:
+                    result = await self._runtime.send(
+                        SessionId(session_id),
+                        text,
+                        actor=Actor.USER,
+                        approval_id=approval_id,
+                        blocks=blocks,
+                        attachments=attachments,
+                    )
+                else:
+                    result = await run_participant_send(
+                        self._runtime,
+                        SessionId(session_id),
+                        text,
+                        selected_participant,
+                        actor=Actor.USER,
+                        approval_id=approval_id,
+                        blocks=blocks,
+                        attachments=attachments,
+                        exchange_id=exchange_id,
+                    )
             except ApprovalRequiredError as error:
                 await self._emit(
                     "approval.created",
@@ -1053,6 +1131,39 @@ PROFILE_FIELDS = frozenset(
         "max_depth",
     }
 )
+
+
+def parse_message_participant_selection(payload: Mapping[str, object]) -> str | None:
+    raw_participant = payload.get("participant_id")
+    raw_target = payload.get("target_participant_id")
+
+    def _parse(raw: object, name: str) -> str | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, str) or not raw.strip():
+            raise SessionApiError(f"{name} must be a non-empty string")
+        value = raw.strip()
+        if value != raw or any(character.isspace() for character in value):
+            raise SessionApiError(f"{name} must not contain whitespace")
+        return value
+
+    participant_id = _parse(raw_participant, "participant_id")
+    target_id = _parse(raw_target, "target_participant_id")
+    if participant_id is not None and target_id is not None and participant_id != target_id:
+        raise SessionApiError("participant_id and target_participant_id differ")
+    return participant_id if participant_id is not None else target_id
+
+
+def parse_message_exchange_id(payload: Mapping[str, object]) -> str | None:
+    raw = payload.get("exchange_id")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise SessionApiError("exchange_id must be a non-empty string")
+    value = raw.strip()
+    if value != raw or any(character.isspace() for character in value):
+        raise SessionApiError("exchange_id must not contain whitespace")
+    return value
 
 
 def parse_profile(raw: object) -> SessionProfile | None:
@@ -1686,6 +1797,8 @@ __all__ = [
     "UserInputStreamEvent",
     "parse_attachments",
     "parse_blocks",
+    "parse_message_exchange_id",
+    "parse_message_participant_selection",
     "parse_profile",
     "stream_event_payload",
 ]

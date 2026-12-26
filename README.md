@@ -106,6 +106,28 @@ Delivery behavior:
   `session.user_input.queued`, `session.user_input.delivered` and
   `session.user_input.cancelled`.
 
+## Participant-selected agent runs (ADR-0011)
+
+`POST /messages` and `/messages/stream` accept optional `participant_id`
+(or alias `target_participant_id`) selecting an active agent participant:
+
+- participant must exist, be `kind=agent` and `status=active`; missing → 404,
+  non-agent → 400 `participant_not_agent`, disabled → 403
+  `participant_disabled` (stream emits `message.error` with that code);
+- user turn is shared with `sender_participant_id=user`,
+  `target_participant_id=<selected>`, and an exchange id; agent turn is
+  shared with `sender_participant_id=<selected>`,
+  `target_participant_id=user`, same `exchange_id`;
+- context history/prompt is owner-scoped: shared turns plus the selected
+  participant's private turns; other participants' private turns are
+  excluded;
+- participant `role_id` selects the role (and its profile); `profile_key`
+  resolves a role profile when it names a role entity, otherwise falls back
+  to session/role profile;
+- optional `exchange_id` may be supplied with a selected participant;
+- no participant selection preserves the legacy default session role path
+  and default user/agent turn fields.
+
 ## Turn participant fields and owner context (ADR-0011)
 
 Every serialized Turn in `/messages`, `/history`, `/line`, `/read`, SSE

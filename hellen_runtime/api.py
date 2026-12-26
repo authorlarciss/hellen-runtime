@@ -53,6 +53,8 @@ from hellen_runtime.sessions import (
     UserInputStreamEvent,
     parse_attachments,
     parse_blocks,
+    parse_message_exchange_id,
+    parse_message_participant_selection,
 )
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
@@ -694,6 +696,8 @@ class RuntimeApi:
                 )
                 return
             try:
+                participant_id = parse_message_participant_selection(payload)
+                exchange_id = parse_message_exchange_id(payload)
                 attachments = parse_attachments(payload.get("attachments"))
                 blocks = parse_blocks(payload.get("blocks"))
             except SessionApiError as error:
@@ -714,6 +718,8 @@ class RuntimeApi:
                 approval_id=approval_id,
                 attachments=attachments,
                 blocks=blocks,
+                participant_id=participant_id,
+                exchange_id=exchange_id,
             )
             seq = 0
             while True:
