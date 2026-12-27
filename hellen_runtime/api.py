@@ -114,6 +114,7 @@ class RuntimeApi:
         shell_root: str | None = None,
         browser: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
+        lsp: Mapping[str, object] | None = None,
         tool_audit: Mapping[str, object] | None = None,
         inbox_store: InboxStore | None = None,
         inbox_source: InboxInputSource | None = None,
@@ -139,6 +140,7 @@ class RuntimeApi:
         self._shell_root = shell_root
         self._browser = dict(browser or {})
         self._mcp = dict(mcp or {})
+        self._lsp = dict(lsp or {})
         self._tool_audit = dict(tool_audit or {})
         self._description_generator = dict(description_generator or {})
         self._models = models
@@ -415,6 +417,10 @@ class RuntimeApi:
             )
             mcp_servers_raw = self._mcp.get("servers", [])
             mcp_servers = list(mcp_servers_raw) if isinstance(mcp_servers_raw, list) else []
+            lsp_server_raw = self._lsp.get("server")
+            lsp_server_payload = (
+                dict(lsp_server_raw) if isinstance(lsp_server_raw, Mapping) else None
+            )
             return 200, {
                 "api_version": API_VERSION,
                 "instance_id": self._instance_id,
@@ -440,6 +446,9 @@ class RuntimeApi:
                 "browser_allow_private": bool(self._browser.get("allow_private", False)),
                 "mcp": dict(self._mcp),
                 "mcp_enabled": bool(self._mcp.get("enabled", False)),
+                "lsp": dict(self._lsp),
+                "lsp_enabled": bool(self._lsp.get("enabled", False)),
+                "lsp_server": lsp_server_payload,
                 "mcp_servers": mcp_servers,
                 "tool_audit": dict(self._tool_audit),
                 "audit": dict(self._tool_audit),
@@ -454,6 +463,7 @@ class RuntimeApi:
                     "shell_root": self._shell_root,
                     "browser": dict(self._browser),
                     "mcp": dict(self._mcp),
+                    "lsp": dict(self._lsp),
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),

@@ -222,6 +222,36 @@ GET  /api/v1/sessions/{id}/summaries?owner=shared|participant:<id>
   ChatResult/response) and keeps the legacy responder path when no tool loop
   is present.
 
+## LSP server (opt-in)
+
+Runtime supports one explicit stdio language server via:
+
+- `Runtime(lsp_server=...)` or `Runtime(lsp_config=...)` (mapping,
+  `LspServerConfig`, `LspQueryTool`, JSON string or file path);
+- env `HELLEN_LSP_CONFIG` (JSON string or file path);
+- CLI `--lsp-config JSON|PATH` (alias `--lsp-server`).
+
+Config fields: `command` (required; string or argv list), `args`, `env`, `cwd`,
+`root`, `timeout`/`timeout_s`, `language_id`/`languageId` (plus optional
+`server_id`/`name`/`id` default `lsp`, `initialization_options`,
+`max_message_bytes`).
+
+- validation rejects unknown fields, missing/invalid command, non-string
+  args/env values, invalid timeout/language_id/paths/options and conflicting
+  aliases with `LspConfigError`;
+- runtime constructs `LspQueryTool` and passes it as `lsp_config`/`lsp_server`
+  to `build_runtime`; tool `lsp.query` is registered (scope `lsp.read`,
+  read-only);
+- capability `lsp`/`lsp.query`; safe metadata (`RuntimeInfo.lsp`,
+  `lsp_server`, ready JSON, `/api/v1/capabilities`) exposes only
+  `server_id`, `language_id`, `timeout_s`, `root`, `cwd` and tool names —
+  never `command`, `args`, `env`, options or secrets;
+- LSP is strictly opt-in; unconfigured runtime has no `lsp.query` tool or
+  capability; unavailable root/command fails closed as tool error
+  `unavailable`, without starting a process;
+- `Runtime.stop()` closes `LspQueryTool` (LSP shutdown/exit and process
+  cleanup); reopening starts a fresh server process.
+
 ## Agent invocation (`agent.invoke`)
 
 Runtime wires the harness `agent.invoke` tool to a durable invocation queue and

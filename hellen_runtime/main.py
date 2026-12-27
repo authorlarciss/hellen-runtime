@@ -88,6 +88,14 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="opt-in durable JSONL tool audit log path",
     )
+    parser.add_argument(
+        "--lsp-config",
+        "--lsp-server",
+        dest="lsp_config",
+        default=_CLI_UNSET,
+        metavar="JSON|PATH",
+        help="opt-in single stdio LSP server config (JSON or file path)",
+    )
     parser.add_argument("--tool-audit-max-bytes", type=int, default=None)
     parser.add_argument("--tool-audit-max-files", type=int, default=None)
     return parser
@@ -136,6 +144,9 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "mcp": dict(info.mcp),
         "mcp_enabled": bool(info.mcp.get("enabled", False)),
         "mcp_servers": mcp_servers,
+        "lsp": dict(info.lsp),
+        "lsp_enabled": bool(info.lsp.get("enabled", False)),
+        "lsp_server": info.lsp_server,
         "tool_audit": dict(info.tool_audit),
         "audit": dict(info.audit),
         "tool_audit_log": info.tool_audit_log,
@@ -162,6 +173,9 @@ async def _run(namespace: argparse.Namespace) -> int:
     shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if shell_sandbox is None or isinstance(shell_sandbox, str):
         runtime_kwargs["shell_sandbox"] = shell_sandbox
+    lsp_config_value = getattr(namespace, "lsp_config", _CLI_UNSET)
+    if lsp_config_value is not _CLI_UNSET:
+        runtime_kwargs["lsp_config"] = lsp_config_value
     runtime = Runtime(namespace.data_dir, **runtime_kwargs)
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)

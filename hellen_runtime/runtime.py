@@ -34,6 +34,8 @@ from hellen_harness.psi.contracts.beta import (
     AgentStore,
     BrowserTool,
     BwrapSandbox,
+    LspQueryTool,
+    LspServerConfig,
     McpServerConfig,
     McpToolAdapter,
     ModelRegistry,
@@ -272,6 +274,224 @@ class BrowserConfigError(ValueError):
 
 class McpConfigError(ValueError):
     """Invalid MCP servers runtime configuration."""
+
+
+class LspConfigError(ValueError):
+    """Invalid LSP server runtime configuration."""
+
+
+_LSP_FIELDS = frozenset(
+    {
+        "server_id",
+        "name",
+        "id",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "root",
+        "timeout",
+        "timeout_s",
+        "language_id",
+        "languageId",
+        "initialization_options",
+        "initializationOptions",
+        "max_message_bytes",
+    }
+)
+
+
+def _load_lsp_payload(raw: object) -> object:
+    if isinstance(raw, (LspServerConfig, LspQueryTool, Mapping)):
+        return raw
+    if not isinstance(raw, str | Path):
+        raise LspConfigError("LSP config must be an object, JSON, or a file path")
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise LspConfigError(f"cannot read LSP config file: {error}") from error
+    else:
+        text = raw.strip()
+        if not text:
+            raise LspConfigError("LSP config must not be empty")
+        if text.startswith("{"):
+            pass
+        else:
+            path = Path(text).expanduser()
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                raise LspConfigError(
+                    "LSP config must be valid JSON or an existing file path"
+                ) from None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise LspConfigError(f"invalid LSP config JSON at line {error.lineno}") from error
+
+
+def _parse_lsp_server(item: object) -> LspServerConfig:
+    if isinstance(item, LspServerConfig):
+        return item
+    if not isinstance(item, Mapping):
+        raise LspConfigError("LSP server config must be an object or LspServerConfig")
+    unknown = set(item) - _LSP_FIELDS
+    if unknown:
+        raise LspConfigError(f"unknown LSP server fields: {sorted(unknown)}")
+    data = dict(item)
+    if "timeout" in data and "timeout_s" in data and data.get("timeout") != data.get("timeout_s"):
+        raise LspConfigError("LSP timeout and timeout_s differ")
+    if "timeout" in data and "timeout_s" not in data:
+        data["timeout_s"] = data.pop("timeout")
+    if (
+        "language_id" in data
+        and "languageId" in data
+        and data.get("language_id") != data.get("languageId")
+    ):
+        raise LspConfigError("LSP language_id and languageId differ")
+    if "language_id" not in data and "languageId" in data:
+        data["language_id"] = data.pop("languageId")
+    if (
+        "initialization_options" in data
+        and "initializationOptions" in data
+        and data.get("initialization_options") != data.get("initializationOptions")
+    ):
+        raise LspConfigError("LSP initialization_options and initializationOptions differ")
+    if "initialization_options" not in data and "initializationOptions" in data:
+        data["initialization_options"] = data.pop("initializationOptions")
+    raw_id = data.get("server_id", data.get("name", data.get("id")))
+    if raw_id is None:
+        raw_id = "lsp"
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise LspConfigError("LSP server_id must be non-empty")
+    if raw_id != raw_id.strip() or any(ch.isspace() for ch in raw_id):
+        raise LspConfigError("LSP server_id must not contain whitespace")
+    raw_command = data.get("command")
+    if raw_command is None:
+        raise LspConfigError("LSP command is required")
+    if isinstance(raw_command, str):
+        if not raw_command.strip():
+            raise LspConfigError("LSP command must be a non-empty string or string list")
+    elif isinstance(raw_command, Sequence) and not isinstance(raw_command, str | bytes | bytearray):
+        if not raw_command or any(not isinstance(part, str) for part in raw_command):
+            raise LspConfigError("LSP command must be a non-empty list of strings")
+    else:
+        raise LspConfigError("LSP command must be a non-empty string or string list")
+    raw_args = data.get("args", ())
+    if isinstance(raw_args, str | bytes | bytearray) or not isinstance(raw_args, Sequence):
+        raise LspConfigError("LSP args must be a list of strings")
+    if any(not isinstance(part, str) for part in raw_args):
+        raise LspConfigError("LSP args must contain strings")
+    if "env" in data and data["env"] is not None:
+        raw_env = data["env"]
+        if not isinstance(raw_env, Mapping):
+            raise LspConfigError("LSP env must be an object")
+        if any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in raw_env.items()
+        ):
+            raise LspConfigError("LSP env must contain string keys and values")
+    for path_name in ("cwd", "root"):
+        if path_name in data and data[path_name] is not None:
+            raw_path = data[path_name]
+            if not isinstance(raw_path, str | Path) or not str(raw_path).strip():
+                raise LspConfigError(f"LSP {path_name} must be a non-empty path or null")
+    if "timeout_s" in data:
+        raw_timeout = data["timeout_s"]
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, int | float)
+            or not math.isfinite(float(raw_timeout))
+            or float(raw_timeout) <= 0
+        ):
+            raise LspConfigError("LSP timeout must be a positive finite number")
+    if "language_id" in data and data["language_id"] is not None:
+        raw_language = data["language_id"]
+        if not isinstance(raw_language, str) or not raw_language.strip():
+            raise LspConfigError("LSP language_id must be a non-empty string or null")
+    if (
+        "initialization_options" in data
+        and data["initialization_options"] is not None
+        and not isinstance(data["initialization_options"], Mapping)
+    ):
+        raise LspConfigError("LSP initialization_options must be an object")
+    if "max_message_bytes" in data:
+        raw_bytes = data["max_message_bytes"]
+        if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or raw_bytes < 1:
+            raise LspConfigError("LSP max_message_bytes must be a positive integer")
+    try:
+        return LspServerConfig(
+            server_id=raw_id,
+            command=raw_command,
+            args=tuple(raw_args),
+            env=data.get("env"),
+            cwd=data.get("cwd"),
+            root=data.get("root"),
+            timeout_s=float(data.get("timeout_s", 30.0)),
+            language_id=data.get("language_id"),
+            initialization_options=data.get("initialization_options"),
+            max_message_bytes=int(data.get("max_message_bytes", 8 * 1024 * 1024)),
+        )
+    except (TypeError, ValueError) as error:
+        raise LspConfigError(f"invalid LSP server config: {error}") from error
+
+
+def _resolve_lsp_config(
+    lsp_server: object,
+    lsp_config: object,
+    *,
+    env: Mapping[str, str],
+) -> tuple[LspQueryTool | None, LspServerConfig | None, str | None]:
+    if lsp_server is not _UNSET and lsp_config is not _UNSET:
+        raise LspConfigError("pass lsp_server or lsp_config, not both")
+    source: str | None = None
+    raw: object
+    if lsp_server is not _UNSET:
+        raw = lsp_server
+        source = "lsp_server"
+    elif lsp_config is not _UNSET:
+        raw = lsp_config
+        source = "lsp_config"
+    elif env.get("HELLEN_LSP_CONFIG") is not None:
+        raw = env.get("HELLEN_LSP_CONFIG")
+        source = "env"
+    else:
+        return None, None, None
+    if raw is None:
+        return None, None, None
+    if isinstance(raw, LspQueryTool):
+        return raw, raw.config, source
+    if isinstance(raw, LspServerConfig):
+        config = raw
+    else:
+        payload = _load_lsp_payload(raw)
+        if isinstance(payload, LspQueryTool):
+            return payload, payload.config, source
+        if isinstance(payload, LspServerConfig):
+            config = payload
+        elif isinstance(payload, Mapping):
+            config = _parse_lsp_server(payload)
+        else:
+            raise LspConfigError("LSP config must contain a single server object")
+    return LspQueryTool(config), config, source
+
+
+def _lsp_metadata(config: LspServerConfig | None, enabled: bool) -> dict[str, object]:
+    server: dict[str, object] | None = None
+    if config is not None:
+        server = {
+            "server_id": config.server_id,
+            "language_id": config.language_id,
+            "timeout_s": config.timeout_s,
+            "root": str(config.root) if config.root is not None else None,
+            "cwd": str(config.cwd) if config.cwd is not None else None,
+        }
+    return {
+        "enabled": enabled and config is not None,
+        "server": server,
+        "servers": [server] if server is not None else [],
+    }
 
 
 _MCP_SERVER_FIELDS = frozenset(
@@ -590,6 +810,9 @@ class RuntimeInfo:
     browser_allow_private: bool = False
     mcp_enabled: bool = False
     mcp_servers: tuple[dict[str, object], ...] = ()
+    lsp: dict[str, object] = field(default_factory=dict)
+    lsp_enabled: bool = False
+    lsp_server: dict[str, object] | None = None
     tool_audit: dict[str, object] = field(default_factory=dict)
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
@@ -633,6 +856,12 @@ class Runtime:
         browser_tool: BrowserTool | None = None,
         mcp_servers: (
             Sequence[McpServerConfig | Mapping[str, object]] | str | Path | None | _Unset
+        ) = _UNSET,
+        lsp_server: (
+            LspServerConfig | LspQueryTool | Mapping[str, object] | str | Path | None | _Unset
+        ) = _UNSET,
+        lsp_config: (
+            LspServerConfig | LspQueryTool | Mapping[str, object] | str | Path | None | _Unset
         ) = _UNSET,
         tool_audit_log: Path | str | bool | None | _Unset = _UNSET,
         audit_log: Path | str | bool | None | _Unset = _UNSET,
@@ -717,6 +946,15 @@ class Runtime:
         self._mcp_metadata: dict[str, object] = _mcp_metadata(
             self._mcp_configs,
             bool(self._mcp_adapters),
+        )
+        self._lsp_tool, self._lsp_config, self._lsp_source = _resolve_lsp_config(
+            lsp_server,
+            lsp_config,
+            env=os.environ,
+        )
+        self._lsp_metadata: dict[str, object] = _lsp_metadata(
+            self._lsp_config,
+            self._lsp_tool is not None,
         )
         self._audit_max_bytes = _resolve_audit_positive_int(
             tool_audit_max_bytes,
@@ -879,6 +1117,9 @@ class Runtime:
             capabilities.append("browser")
         if self._mcp_adapters:
             capabilities.append("mcp")
+        if self._lsp_tool is not None:
+            capabilities.append("lsp")
+            capabilities.append("lsp.query")
         if self._tool_audit_sink is not None:
             capabilities.append("tool.audit")
         capabilities.append("sessions.inbox")
@@ -928,9 +1169,16 @@ class Runtime:
             or self._description_generator is not None
             or self._shell_sandbox_backend is not None
             or bool(self._mcp_adapters)
+            or self._lsp_tool is not None
             or self._browser_tool is not None
             or self._tool_audit_sink is not None
         )
+        lsp_kwargs: dict[str, Any] = {}
+        if self._lsp_tool is not None:
+            if self._lsp_source == "lsp_server":
+                lsp_kwargs["lsp_server"] = self._lsp_tool
+            else:
+                lsp_kwargs["lsp_config"] = self._lsp_tool
         agent = await build_runtime(
             ledger_root,
             model_root,
@@ -955,6 +1203,7 @@ class Runtime:
             ),
             participant_invoke_requires_approval=False,
             discover_plugins=self._responder is None,
+            **lsp_kwargs,
         )
         if agent.tool_loop is not None:
             # ToolLoop accepts input_source/pending_inputs on run/stream; the
@@ -1045,6 +1294,12 @@ class Runtime:
                     for item in self._tools
                     if str(item.get("name", "")).startswith("mcp.")
                 ]
+            if self._lsp_tool is not None:
+                self._lsp_metadata["tools"] = [
+                    str(item.get("name"))
+                    for item in self._tools
+                    if str(item.get("name", "")).startswith("lsp.")
+                ]
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
@@ -1065,6 +1320,7 @@ class Runtime:
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
                 browser=self._browser_metadata,
                 mcp=self._mcp_metadata,
+                lsp=self._lsp_metadata,
                 tool_audit=self._tool_audit_metadata,
                 inbox_store=self._inbox_store,
                 inbox_source=self._inbox_input_source,
@@ -1107,6 +1363,8 @@ class Runtime:
             if isinstance(raw_mcp_servers, list)
             else []
         )
+        raw_lsp_server = self._lsp_metadata.get("server")
+        lsp_server_meta = dict(raw_lsp_server) if isinstance(raw_lsp_server, Mapping) else None
         self.info = RuntimeInfo(
             url=f"http://{self.host}:{ui_port}/",
             token=self.token,
@@ -1130,6 +1388,9 @@ class Runtime:
             browser_allow_private=bool(self._browser_metadata.get("allow_private", False)),
             mcp_enabled=bool(self._mcp_metadata.get("enabled", False)),
             mcp_servers=tuple(mcp_servers_meta),
+            lsp=dict(self._lsp_metadata),
+            lsp_enabled=bool(self._lsp_metadata.get("enabled", False)),
+            lsp_server=lsp_server_meta,
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(
@@ -1238,6 +1499,14 @@ class Runtime:
     def mcp_adapters(self) -> tuple[McpToolAdapter, ...]:
         return self._mcp_adapters
 
+    @property
+    def lsp_tool(self) -> LspQueryTool | None:
+        return self._lsp_tool
+
+    @property
+    def lsp_config(self) -> LspServerConfig | None:
+        return self._lsp_config
+
     async def append_user_input(
         self,
         session_id: str | SessionId,
@@ -1320,6 +1589,9 @@ class Runtime:
                 self._worker.submit(self._participant_invoker.stop()).result(timeout=5)
         if self._worker is not None and self._api is not None:
             self._worker.submit(self._api.stop()).result(timeout=5)
+        if self._worker is not None and self._lsp_tool is not None:
+            with contextlib.suppress(Exception):
+                self._worker.submit(self._lsp_tool.close()).result(timeout=5)
         if self._worker is not None and self._agent is not None:
             registry = self._agent.tool_registry
             if registry is not None:
@@ -1380,6 +1652,9 @@ def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
 __all__ = [
     "BrowserConfigError",
     "JsonlToolAuditSink",
+    "LspConfigError",
+    "LspQueryTool",
+    "LspServerConfig",
     "McpConfigError",
     "McpServerConfig",
     "Runtime",

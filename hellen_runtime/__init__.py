@@ -41,6 +41,9 @@ from hellen_runtime.model_settings import ModelSettings as ModelSettings
 from hellen_runtime.model_settings import ModelSettingsError as ModelSettingsError
 from hellen_runtime.model_settings import ModelSettingsStore as ModelSettingsStore
 from hellen_runtime.runtime import BrowserConfigError as BrowserConfigError
+from hellen_runtime.runtime import LspConfigError as LspConfigError
+from hellen_runtime.runtime import LspQueryTool as LspQueryTool
+from hellen_runtime.runtime import LspServerConfig as LspServerConfig
 from hellen_runtime.runtime import McpConfigError as McpConfigError
 from hellen_runtime.runtime import McpServerConfig as McpServerConfig
 from hellen_runtime.runtime import Runtime as Runtime
@@ -89,6 +92,9 @@ __all__ = [
     "ModelSettingsError",
     "ModelSettingsStore",
     "BrowserConfigError",
+    "LspConfigError",
+    "LspQueryTool",
+    "LspServerConfig",
     "McpConfigError",
     "McpServerConfig",
     "InboxConflictError",
