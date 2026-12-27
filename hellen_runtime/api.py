@@ -108,6 +108,7 @@ class RuntimeApi:
         model_config: ModelConfig | None = None,
         model_provider_id: str = "echo",
         max_agent_depth: int | None = 4,
+        max_invocation_hops: int | None = None,
         max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         shell_sandbox: str | None = None,
         shell_root: str | None = None,
@@ -132,6 +133,7 @@ class RuntimeApi:
         self._instance_id = instance_id
         self._capabilities = capabilities
         self._max_agent_depth = max_agent_depth
+        self._max_invocation_hops = max_invocation_hops
         self._max_result_tokens = max_result_tokens
         self._shell_sandbox = shell_sandbox
         self._shell_root = shell_root
@@ -423,6 +425,7 @@ class RuntimeApi:
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
                 "max_agent_depth": self._max_agent_depth,
+                "max_invocation_hops": self._max_invocation_hops,
                 "max_result_tokens": self._max_result_tokens,
                 "shell_sandbox": self._shell_sandbox,
                 "shell_root": self._shell_root,
@@ -445,6 +448,7 @@ class RuntimeApi:
                 "description_generator": dict(self._description_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
+                    "max_invocation_hops": self._max_invocation_hops,
                     "max_result_tokens": self._max_result_tokens,
                     "shell_sandbox": self._shell_sandbox,
                     "shell_root": self._shell_root,

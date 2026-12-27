@@ -688,3 +688,280 @@ async def test_max_hops_chain_rejection_and_legacy_path(
         assert empty["invocations"] == []
     finally:
         runtime.stop()
+
+
+async def test_crash_after_send_recover_no_duplicate_and_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    data_dir = tmp_path / "data"
+    runtime = Runtime(data_dir, model_provider=RecordingProvider())
+    info = await runtime.start()
+    try:
+        sid = await _create_session(info, tmp_path)
+        await _add_participant(
+            info, sid, {"participant_id": "alice", "kind": "agent", "display_name": "Alice"}
+        )
+        await _add_participant(
+            info, sid, {"participant_id": "bob", "kind": "agent", "display_name": "Bob"}
+        )
+        assert runtime._agent is not None
+        preexisting = await runtime._call_on_loop(
+            runtime._agent.send(
+                SessionId(sid),
+                "already sent",
+                participant_id="bob",
+                exchange_id="inv-crash-after-send",
+            )
+        )
+        pre_user_id = str(preexisting.user_turn.id)
+        pre_agent_id = str(preexisting.agent_turn.id)
+        pre_text = preexisting.agent_turn.text
+        assert preexisting.agent_turn.exchange_id == "inv-crash-after-send"
+    finally:
+        runtime.stop()
+
+    now = datetime.now(UTC)
+    crash_id = "inv-crash-after-send"
+    runtime.invocation_store.enqueue(
+        InvocationRecord(
+            invocation_id=crash_id,
+            session_id=sid,
+            target_participant_id="bob",
+            from_participant_id="alice",
+            message="already sent",
+            exchange_id=crash_id,
+            hop=1,
+            chain=("alice", "bob"),
+            root_invocation_id=crash_id,
+            metadata={"phase": "after-send"},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    running = runtime.invocation_store.mark_running(crash_id)
+    assert running is not None and running.status is InvocationStatus.RUNNING
+    assert running.exchange_id == crash_id
+
+    recovered = Runtime(data_dir, model_provider=RecordingProvider())
+    recovered_info = await recovered.start()
+    try:
+        completed = await _wait_invocation(recovered_info, sid, crash_id)
+        assert completed["status"] == "completed"
+        assert completed["user_turn_id"] == pre_user_id
+        assert completed["agent_turn_id"] == pre_agent_id
+        assert completed["response_text"] == pre_text
+        assert completed["exchange_id"] == crash_id
+        status, history = _request(
+            recovered_info.api_url + f"/api/v1/sessions/{sid}/history",
+            token=recovered_info.token,
+        )
+        assert status == 200
+        assert len(history["turns"]) == 2
+        assert [turn["id"] for turn in history["turns"]] == [pre_user_id, pre_agent_id]
+    finally:
+        recovered.stop()
+
+    # Crash after mark_running but before target send: retried exactly once.
+    retry_id = "inv-retry-before-send"
+    now = datetime.now(UTC)
+    recovered.invocation_store.enqueue(
+        InvocationRecord(
+            invocation_id=retry_id,
+            session_id=sid,
+            target_participant_id="bob",
+            from_participant_id="alice",
+            message="retry once",
+            exchange_id=retry_id,
+            hop=1,
+            chain=("alice", "bob"),
+            root_invocation_id=retry_id,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    retry_running = recovered.invocation_store.mark_running(retry_id)
+    assert retry_running is not None
+
+    retried = Runtime(data_dir, model_provider=RecordingProvider())
+    retried_info = await retried.start()
+    try:
+        retry_completed = await _wait_invocation(retried_info, sid, retry_id)
+        assert retry_completed["status"] == "completed"
+        assert retry_completed["response_text"] == "echo: retry once"
+        assert retry_completed["exchange_id"] == retry_id
+        status, history = _request(
+            retried_info.api_url + f"/api/v1/sessions/{sid}/history",
+            token=retried_info.token,
+        )
+        assert status == 200
+        assert len(history["turns"]) == 4
+        exchange_turns = [turn for turn in history["turns"] if turn.get("exchange_id") == retry_id]
+        assert len(exchange_turns) == 2
+    finally:
+        retried.stop()
+
+    # Reopen completed execution again: no duplicate turns and no rerun.
+    reopened_again = Runtime(data_dir, model_provider=RecordingProvider())
+    reopened_again_info = await reopened_again.start()
+    try:
+        await asyncio.sleep(0.2)
+        status, history = _request(
+            reopened_again_info.api_url + f"/api/v1/sessions/{sid}/history",
+            token=reopened_again.token,
+        )
+        assert status == 200
+        assert len(history["turns"]) == 4
+        status, listed = _request(
+            reopened_again_info.api_url + f"/api/v1/sessions/{sid}/invocations",
+            token=reopened_again.token,
+        )
+        assert status == 200
+        by_id = {item["invocation_id"]: item for item in listed["invocations"]}
+        assert by_id[crash_id]["status"] == "completed"
+        assert by_id[retry_id]["status"] == "completed"
+    finally:
+        reopened_again.stop()
+
+
+async def test_invocation_metadata_redaction_and_safe_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    runtime = Runtime(tmp_path / "data", model_provider=RecordingProvider())
+    info = await runtime.start()
+    subscription = await runtime._call_on_loop(runtime._events.subscribe())
+    try:
+        sid = await _create_session(info, tmp_path)
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        await _add_participant(
+            info, sid, {"participant_id": "alice", "kind": "agent", "display_name": "Alice"}
+        )
+        await _add_participant(
+            info, sid, {"participant_id": "bob", "kind": "agent", "display_name": "Bob"}
+        )
+        result = await runtime._call_on_loop(
+            runtime.participant_invoker.invoke(
+                ParticipantInvocation(
+                    target_participant_id="bob",
+                    message="redact metadata",
+                    from_participant_id="alice",
+                    session_id=SessionId(sid),
+                    metadata={
+                        "safe": "visible",
+                        "api_key": "raw-secret-key",
+                        "nested": {
+                            "password": "raw-secret-password",
+                            "auth_token": "raw-secret-token",
+                            "items": [{"private_key": "raw-secret-private", "ok": True}],
+                        },
+                    },
+                )
+            )
+        )
+        expected = {
+            "safe": "visible",
+            "api_key": "<redacted>",
+            "nested": {
+                "password": "<redacted>",
+                "auth_token": "<redacted>",
+                "items": [{"private_key": "<redacted>", "ok": True}],
+            },
+        }
+        assert result["metadata"] == expected
+        raw_file = runtime.invocation_store.path.read_text(encoding="utf-8")
+        for secret in (
+            "raw-secret-key",
+            "raw-secret-password",
+            "raw-secret-token",
+            "raw-secret-private",
+        ):
+            assert secret not in raw_file
+            assert secret not in json.dumps(result)
+        invocation_id = str(result["invocation_id"])
+        await _wait_invocation(info, sid, invocation_id)
+        status, listed = _request(base + "/invocations", token=info.token)
+        assert status == 200
+        assert listed["invocations"][0]["metadata"] == expected
+        queued_event: dict[str, Any] | None = None
+        for _ in range(16):
+            event = await asyncio.wait_for(
+                runtime._call_on_loop(subscription.get()),
+                timeout=3,
+            )
+            if event is not None and event.type == "session.participant.invocation.queued":
+                queued_event = dict(event.data)
+                break
+        assert queued_event is not None
+        assert queued_event["metadata"] == expected
+        assert "raw-secret" not in json.dumps(queued_event)
+    finally:
+        await runtime._call_on_loop(runtime._events.unsubscribe(subscription))
+        runtime.stop()
+
+
+async def test_separate_max_invocation_hops_setting_overrides_agent_depth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    provider = ScriptedChainProvider()
+    runtime = Runtime(
+        tmp_path / "data",
+        model_provider=provider,
+        max_agent_depth=4,
+        max_invocation_hops=1,
+    )
+    info = await runtime.start()
+    try:
+        assert runtime.max_invocation_hops == 1
+        status, caps = _request(info.api_url + "/api/v1/capabilities", token=info.token)
+        assert status == 200
+        assert caps["config"]["max_invocation_hops"] == 1
+        assert caps["max_invocation_hops"] == 1
+        await _ensure_invoker_role(runtime)
+        sid = await _create_session(info, tmp_path, role="role-invoker")
+        base = info.api_url + f"/api/v1/sessions/{sid}"
+        for pid in ("alice", "bob", "carol"):
+            await _add_participant(
+                info,
+                sid,
+                {
+                    "participant_id": pid,
+                    "kind": "agent",
+                    "display_name": pid.title(),
+                    "role_id": "role-invoker",
+                },
+            )
+        status, sent = _request(
+            base + "/messages",
+            method="POST",
+            token=info.token,
+            payload={"text": "step-one", "participant_id": "alice"},
+        )
+        assert status == 200
+        assert sent["agent_turn"]["text"] == "done: step-one"
+        deadline = asyncio.get_running_loop().time() + 5
+        payload: dict[str, Any] = {}
+        while asyncio.get_running_loop().time() < deadline:
+            status, payload = _request(base + "/invocations", token=info.token)
+            assert status == 200
+            if payload["invocations"] and payload["invocations"][0]["status"] == "completed":
+                break
+            await asyncio.sleep(0.05)
+        assert len(payload["invocations"]) == 1
+        bob_result_requests = [
+            req
+            for req in provider.requests
+            if req.user_turn.text == "step-two" and req.tool_results
+        ]
+        assert bob_result_requests
+        assert any(
+            getattr(result, "error_code", None) == "invocation_max_hops"
+            for result in bob_result_requests[-1].tool_results
+        )
+        assert not any(req.user_turn.text == "step-three" for req in provider.requests)
+    finally:
+        runtime.stop()

@@ -25,6 +25,8 @@ from hellen_harness.psi.contracts.alpha import (
     ParticipantNotFoundError,
     SessionId,
     SessionNotFoundError,
+    Turn,
+    TurnAuthor,
     UnknownSessionError,
 )
 from hellen_harness.psi.core import AgentRuntime
@@ -155,7 +157,7 @@ class InvocationRecord:
             parent_invocation_id=opt_str("parent_invocation_id"),
             root_invocation_id=opt_str("root_invocation_id"),
             call_id=opt_str("call_id"),
-            metadata=dict(metadata_raw),
+            metadata=_safe_metadata(metadata_raw),
             error=opt_str("error"),
             error_code=opt_str("error_code"),
             user_turn_id=opt_str("user_turn_id"),
@@ -338,6 +340,7 @@ class InvocationStore:
                         updated_at=now,
                         started_at=now,
                         attempts=item.attempts + 1,
+                        exchange_id=item.exchange_id or item.invocation_id,
                         error=None,
                         error_code=None,
                     )
@@ -427,19 +430,37 @@ def invocation_payload(record: InvocationRecord) -> dict[str, object]:
     return payload
 
 
+_SENSITIVE_INVOCATION_PARTS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "private_key",
+)
+
+
 def _json_safe(value: object, *, depth: int = 0) -> object:
     if depth > 8:
         return "<truncated>"
     if isinstance(value, Mapping):
         result: dict[str, object] = {}
         for key, item in value.items():
-            result[str(key)] = _json_safe(item, depth=depth + 1)
+            key_text = str(key)
+            lowered = key_text.lower()
+            if lowered == "key" or any(part in lowered for part in _SENSITIVE_INVOCATION_PARTS):
+                result[key_text] = "<redacted>"
+            else:
+                result[key_text] = _json_safe(item, depth=depth + 1)
         return result
     if isinstance(value, list | tuple):
         return [_json_safe(item, depth=depth + 1) for item in value]
     if value is None or isinstance(value, bool | int | float | str):
         return value
-    return str(value)
+    return "<redacted>"
 
 
 class ParticipantInvocationService:
@@ -602,6 +623,7 @@ class ParticipantInvocationService:
             parent_invocation_id=parent_id,
             root_invocation_id=root_id,
             call_id=invocation.call_id,
+            exchange_id=invocation_id,
             metadata=_safe_metadata(invocation.metadata),
             created_at=now,
             updated_at=now,
@@ -696,16 +718,44 @@ class ParticipantInvocationService:
                 invocation_payload(marked),
             )
             try:
+                exchange_key = marked.exchange_id or marked.invocation_id
+                existing_user, existing_agent = await self._exchange_existing(
+                    agent,
+                    marked.session_id,
+                    exchange_key,
+                )
+                if existing_agent is not None:
+                    completed = self._store.mark_completed(
+                        marked.invocation_id,
+                        user_turn_id=(str(existing_user.id) if existing_user is not None else ""),
+                        agent_turn_id=str(existing_agent.id),
+                        exchange_id=exchange_key,
+                        response_text=existing_agent.text,
+                    )
+                    if completed is not None:
+                        await self._emit(
+                            "session.participant.invocation.completed",
+                            invocation_payload(completed),
+                        )
+                    return True
+                if existing_user is not None:
+                    await self._fail(
+                        marked.invocation_id,
+                        "invocation exchange exists with user turn but no agent turn",
+                        "invocation_partial_exchange",
+                    )
+                    return True
                 result = await agent.send(
                     SessionId(marked.session_id),
                     marked.message,
                     participant_id=marked.target_participant_id,
+                    exchange_id=exchange_key,
                 )
                 completed = self._store.mark_completed(
                     marked.invocation_id,
                     user_turn_id=str(result.user_turn.id),
                     agent_turn_id=str(result.agent_turn.id),
-                    exchange_id=result.agent_turn.exchange_id,
+                    exchange_id=exchange_key,
                     response_text=result.agent_turn.text,
                 )
                 if completed is not None:
@@ -732,6 +782,27 @@ class ParticipantInvocationService:
                 self._tracker.end(marked.session_id, run_id)
             return True
         return False
+
+    @staticmethod
+    async def _exchange_existing(
+        agent: AgentRuntime,
+        session_id: str,
+        exchange_id: str,
+    ) -> tuple[Turn | None, Turn | None]:
+        try:
+            turns = await agent.history(SessionId(session_id))
+        except (SessionNotFoundError, UnknownSessionError):
+            return None, None
+        matching = [turn for turn in turns if getattr(turn, "exchange_id", None) == exchange_id]
+        user_turn = next(
+            (turn for turn in matching if turn.author is TurnAuthor.USER),
+            None,
+        )
+        agent_turn = next(
+            (turn for turn in matching if turn.author is TurnAuthor.AGENT),
+            None,
+        )
+        return user_turn, agent_turn
 
     async def _fail(self, invocation_id: str, error: str, error_code: str) -> None:
         failed = self._store.mark_failed(

@@ -180,12 +180,22 @@ sequential scheduler (`ParticipantInvocationService`):
   `invocation_id`, `status=queued`, `from_participant_id`,
   `target_participant_id`, `hop`, `chain`, `parent_invocation_id`;
   invoker never calls `send` inside the active run lease;
+- metadata is safely stored with sensitive keys
+  (`secret`/`token`/`password`/`api_key`/...) replaced by `<redacted>` and
+  non-JSON values/over-deep values neutralized;
+- scheduler uses `exchange_id = invocation_id` as deterministic idempotency
+  key; `exchange_id` is persisted before target `send`, and before sending it
+  checks archive history for existing exchange turns. A crash after send but
+  before `mark_completed` recovers as completed from existing user/agent
+  turns without duplicating shared timeline; a partial exchange (user turn
+  only) fails as `invocation_partial_exchange` instead of duplicating;
 - scheduler runs one active run per session at a time, waits for the current
   run to finish, then starts the target participant run through public
   harness `AgentRuntime.send`, preserving shared timeline response, and
   stores invocation/from/target/hop metadata + turn/exchange ids;
 - `running` items are requeued on Runtime reopen (crash recovery); max hops
-  follows runtime `max_agent_depth` (default cap 4);
+  uses separate `Runtime(max_invocation_hops=...)` setting, falling back to
+  `max_agent_depth` (default cap 4);
 - API:
   - `GET /api/v1/sessions/{id}/invocations[?status=...]`
   - `GET /api/v1/sessions/{id}/participants/invocations`

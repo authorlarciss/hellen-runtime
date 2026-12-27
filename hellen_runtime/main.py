@@ -125,6 +125,7 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "models": list(info.models),
         "tools": list(info.tools),
         "max_agent_depth": info.max_agent_depth,
+        "max_invocation_hops": info.max_invocation_hops,
         "max_result_tokens": info.max_result_tokens,
         "shell_sandbox": info.shell_sandbox,
         "shell_root": info.shell_root,

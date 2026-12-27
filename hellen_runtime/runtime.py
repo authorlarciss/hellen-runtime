@@ -72,6 +72,7 @@ from hellen_runtime.inbox import (
     InboxStore,
 )
 from hellen_runtime.invocations import (
+    DEFAULT_MAX_INVOCATION_HOPS,
     InvocationStore,
     ParticipantInvocationService,
 )
@@ -112,6 +113,16 @@ def _resolve_max_agent_depth(value: object) -> int | None:
         isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0
     ):
         raise ValueError("max_agent_depth must be a non-negative integer or None")
+    return resolved
+
+
+def _resolve_max_invocation_hops(value: object, fallback: int | None) -> int:
+    if value is _UNSET or value is None:
+        resolved: object = fallback if fallback is not None else DEFAULT_MAX_INVOCATION_HOPS
+    else:
+        resolved = value
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0:
+        raise ValueError("max_invocation_hops must be a non-negative integer")
     return resolved
 
 
@@ -485,6 +496,7 @@ class RuntimeInfo:
     models: tuple[dict[str, object], ...] = ()
     tools: tuple[dict[str, object], ...] = ()
     max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
+    max_invocation_hops: int = DEFAULT_MAX_INVOCATION_HOPS
     description_generator: dict[str, object] = field(default_factory=dict)
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
@@ -530,6 +542,7 @@ class Runtime:
         image_api_key: str | None = None,
         image_timeout: float | None = None,
         max_agent_depth: int | None | _Unset = _UNSET,
+        max_invocation_hops: int | None | _Unset = _UNSET,
         max_result_tokens: int | None | _Unset = _UNSET,
         shell_sandbox: str | SandboxBackend | None | _Unset = _UNSET,
         shell_root: Path | str | None = None,
@@ -559,6 +572,10 @@ class Runtime:
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
+        self._max_invocation_hops = _resolve_max_invocation_hops(
+            max_invocation_hops,
+            self._max_agent_depth,
+        )
         self._max_result_tokens = _resolve_max_result_tokens(max_result_tokens)
         self._shell_sandbox_backend, self._shell_sandbox_name = _resolve_shell_sandbox(
             shell_sandbox,
@@ -741,7 +758,7 @@ class Runtime:
             self._invocation_store,
             tracker=self._inbox_tracker,
             events=self._events,
-            max_hops=self._max_agent_depth,
+            max_hops=self._max_invocation_hops,
         )
         if token_registry is not None and client_tokens is not None:
             raise ValueError("pass token_registry or client_tokens, not both")
@@ -959,6 +976,7 @@ class Runtime:
                 model_config=self._model_config,
                 model_provider_id=self._model_provider_id,
                 max_agent_depth=self._max_agent_depth,
+                max_invocation_hops=self._max_invocation_hops,
                 max_result_tokens=self._max_result_tokens,
                 shell_sandbox=self._shell_sandbox_name,
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
@@ -1017,6 +1035,7 @@ class Runtime:
             models=self._models,
             tools=self._tools,
             max_agent_depth=self._max_agent_depth,
+            max_invocation_hops=self._max_invocation_hops,
             description_generator=self._description_metadata,
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
@@ -1107,6 +1126,10 @@ class Runtime:
     @property
     def max_agent_depth(self) -> int | None:
         return self._max_agent_depth
+
+    @property
+    def max_invocation_hops(self) -> int:
+        return self._max_invocation_hops
 
     @property
     def description_generator(self) -> ToolDescriptionGenerator | None:
