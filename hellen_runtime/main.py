@@ -96,6 +96,34 @@ def _parser() -> argparse.ArgumentParser:
         help="opt-in durable JSONL tool audit log path",
     )
     parser.add_argument(
+        "--web-allowed-hosts",
+        "--web-fetch-allowed-hosts",
+        dest="web_allowed_hosts",
+        default=None,
+        help="opt-in web.fetch comma-list or list of allowed hosts",
+    )
+    parser.add_argument(
+        "--web-blocked-hosts",
+        "--web-fetch-blocked-hosts",
+        dest="web_blocked_hosts",
+        default=None,
+        help="optional web.fetch comma-list of blocked hosts",
+    )
+    parser.add_argument(
+        "--web-max-bytes",
+        "--web-fetch-max-bytes",
+        dest="web_max_bytes",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--web-timeout",
+        "--web-fetch-timeout",
+        dest="web_timeout",
+        type=float,
+        default=None,
+    )
+    parser.add_argument(
         "--lsp-config",
         "--lsp-server",
         dest="lsp_config",
@@ -152,6 +180,10 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "browser_enabled": bool(info.browser.get("enabled", False)),
         "browser_allowed_domains": browser_domains,
         "browser_allow_private": bool(info.browser.get("allow_private", False)),
+        "web_fetch": dict(info.web_fetch),
+        "web_fetch_enabled": bool(info.web_fetch.get("enabled", False)),
+        "web_fetch_allowed_hosts": list(info.web_fetch_allowed_hosts),
+        "web_fetch_blocked_hosts": list(info.web_fetch_blocked_hosts),
         "mcp": dict(info.mcp),
         "mcp_enabled": bool(info.mcp.get("enabled", False)),
         "mcp_servers": mcp_servers,
@@ -196,6 +228,10 @@ async def _run(namespace: argparse.Namespace) -> int:
     lsp_config_value = getattr(namespace, "lsp_config", _CLI_UNSET)
     if lsp_config_value is not _CLI_UNSET:
         runtime_kwargs["lsp_config"] = lsp_config_value
+    for web_key in ("web_allowed_hosts", "web_blocked_hosts", "web_max_bytes", "web_timeout"):
+        web_value = getattr(namespace, web_key, None)
+        if web_value is not None:
+            runtime_kwargs[web_key] = web_value
     runtime = Runtime(namespace.data_dir, **runtime_kwargs)
     info = await runtime.start()
     print(json.dumps(ready_payload(info)), flush=True)

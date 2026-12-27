@@ -469,6 +469,39 @@ Blob store exposes safe inventory and garbage collection endpoints:
 - FileBlobStore stats/GC persist across reopen; MemoryBlobStore works over the
   same API surface.
 
+## Web fetch (opt-in)
+
+`web.fetch` is disabled by default and wired to harness `WebFetchTool` +
+allowlist-first `WebFetchPolicy`:
+
+```bash
+HELLEN_WEB_ALLOWED_HOSTS="example.com,sub.example.org" \
+HELLEN_WEB_BLOCKED_HOSTS="blocked.example.com" \
+HELLEN_WEB_MAX_BYTES=200000 \
+HELLEN_WEB_TIMEOUT=30.0 \
+uv run python -m hellen_runtime
+```
+
+Runtime args: `web_allowed_hosts` / `web_fetch_allowed_hosts` (comma-list or
+string list; `None` disables even env; empty string/list enables with empty
+allowlist), `web_blocked_hosts` / `web_fetch_blocked_hosts`,
+`web_max_bytes` / `web_fetch_max_bytes`, `web_timeout` / `web_fetch_timeout`;
+CLI flags `--web-allowed-hosts`, `--web-blocked-hosts`, `--web-max-bytes`,
+`--web-timeout` (plus `--web-fetch-*` aliases).
+
+- allowlisted host -> allowed without approval;
+- host outside allowlist (or no/empty allowlist) -> allowed but requires
+  approval (allowlist-first, not deny);
+- blocked host / invalid scheme / credentials / malformed URL -> denied;
+- SSRF checks, redirect validation, content-type allowlist and limits remain in
+  `WebFetchTool`; tool scope is `web.read` and metadata contains no secrets;
+- capabilities include `web.fetch` when enabled; safe metadata `web_fetch`
+  (`enabled`, allowed/blocked hosts, max_bytes, timeout, approval_policy,
+  ssrf_protection) is exposed in `RuntimeInfo`, ready JSON and
+  `/api/v1/capabilities`/`config`; hosts/env config never include secrets;
+- Runtime passes `web_fetch_tool`, `web_fetch_allowed_hosts` and
+  `web_fetch_blocked_hosts` into `build_runtime`.
+
 ## Shell jobs HTTP API
 
 When `shell_sandbox` is enabled, runtime exposes harness `JobManager` over

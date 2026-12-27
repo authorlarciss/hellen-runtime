@@ -49,6 +49,7 @@ from hellen_harness.psi.contracts.beta import (
     ToolDescriptionGenerator,
     ToolDispatcher,
     ToolRegistry,
+    WebFetchTool,
 )
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
@@ -95,6 +96,15 @@ from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
 from hellen_runtime.shell_jobs import shell_jobs_api_metadata
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
+from hellen_runtime.web_fetch import (
+    DEFAULT_WEB_MAX_BYTES,
+    DEFAULT_WEB_TIMEOUT,
+    WebFetchConfig,
+    WebFetchConfigError,
+    parse_web_hosts,
+    parse_web_max_bytes,
+    parse_web_timeout,
+)
 from hellen_runtime.worker import RuntimeWorker
 
 T = TypeVar("T")
@@ -626,6 +636,117 @@ def _resolve_browser_config(
     return enabled, domains, allow_private
 
 
+def _resolve_web_fetch_config(
+    *,
+    web_allowed_hosts: object,
+    web_fetch_allowed_hosts: object,
+    web_blocked_hosts: object,
+    web_fetch_blocked_hosts: object,
+    web_max_bytes: int | None,
+    web_fetch_max_bytes: int | None,
+    web_timeout: float | None,
+    web_fetch_timeout: float | None,
+    env: Mapping[str, str],
+) -> WebFetchConfig:
+    def _alias_hosts(
+        left: object,
+        right: object,
+        *,
+        name: str,
+    ) -> object:
+        if left is not _UNSET and right is not _UNSET:
+            if left is None or right is None:
+                if left is not right:
+                    raise WebFetchConfigError(f"web {name} aliases conflict")
+                return None
+            parsed_left = parse_web_hosts(left, name=name)
+            parsed_right = parse_web_hosts(right, name=name)
+            if parsed_left != parsed_right:
+                raise WebFetchConfigError(f"web {name} aliases conflict")
+            return left
+        if left is not _UNSET:
+            return left
+        if right is not _UNSET:
+            return right
+        return _UNSET
+
+    allowed_raw = _alias_hosts(
+        web_allowed_hosts,
+        web_fetch_allowed_hosts,
+        name="allowed_hosts",
+    )
+    if allowed_raw is _UNSET:
+        if "HELLEN_WEB_ALLOWED_HOSTS" in env:
+            enabled = True
+            allowed_hosts = parse_web_hosts(
+                env.get("HELLEN_WEB_ALLOWED_HOSTS") or "",
+                name="allowed_hosts",
+            )
+        else:
+            enabled = False
+            allowed_hosts = ()
+    elif allowed_raw is None:
+        enabled = False
+        allowed_hosts = ()
+    else:
+        enabled = True
+        allowed_hosts = parse_web_hosts(allowed_raw, name="allowed_hosts")
+
+    blocked_raw = _alias_hosts(
+        web_blocked_hosts,
+        web_fetch_blocked_hosts,
+        name="blocked_hosts",
+    )
+    if blocked_raw is _UNSET:
+        if "HELLEN_WEB_BLOCKED_HOSTS" in env:
+            blocked_hosts = parse_web_hosts(
+                env.get("HELLEN_WEB_BLOCKED_HOSTS") or "",
+                name="blocked_hosts",
+            )
+        else:
+            blocked_hosts = ()
+    elif blocked_raw is None:
+        blocked_hosts = ()
+    else:
+        blocked_hosts = parse_web_hosts(blocked_raw, name="blocked_hosts")
+
+    max_values = [value for value in (web_max_bytes, web_fetch_max_bytes) if value is not None]
+    if len(max_values) == 2:
+        if parse_web_max_bytes(max_values[0]) != parse_web_max_bytes(max_values[1]):
+            raise WebFetchConfigError("web max_bytes aliases conflict")
+        max_bytes = parse_web_max_bytes(max_values[0])
+    elif max_values:
+        max_bytes = parse_web_max_bytes(max_values[0])
+    else:
+        raw_max = env.get("HELLEN_WEB_MAX_BYTES")
+        if raw_max is None or not raw_max.strip():
+            max_bytes = DEFAULT_WEB_MAX_BYTES
+        else:
+            max_bytes = parse_web_max_bytes(raw_max, name="web max_bytes")
+
+    timeout_values = [value for value in (web_timeout, web_fetch_timeout) if value is not None]
+    if len(timeout_values) == 2:
+        if parse_web_timeout(timeout_values[0]) != parse_web_timeout(timeout_values[1]):
+            raise WebFetchConfigError("web timeout aliases conflict")
+        timeout = parse_web_timeout(timeout_values[0])
+    elif timeout_values:
+        timeout = parse_web_timeout(timeout_values[0])
+    else:
+        raw_timeout = env.get("HELLEN_WEB_TIMEOUT")
+        if raw_timeout is None or not raw_timeout.strip():
+            timeout = DEFAULT_WEB_TIMEOUT
+        else:
+            timeout = parse_web_timeout(raw_timeout, name="web timeout")
+
+    return WebFetchConfig(
+        enabled=enabled,
+        allowed_hosts=allowed_hosts,
+        blocked_hosts=blocked_hosts,
+        max_bytes=max_bytes,
+        timeout=timeout,
+    )
+
+
 def _load_mcp_payload(raw: object) -> object:
     if isinstance(raw, McpServerConfig):
         return [raw]
@@ -827,6 +948,10 @@ class RuntimeInfo:
     shell_jobs_api: dict[str, object] = field(default_factory=dict)
     shell: dict[str, object] = field(default_factory=dict)
     browser: dict[str, object] = field(default_factory=dict)
+    web_fetch: dict[str, object] = field(default_factory=dict)
+    web_fetch_enabled: bool = False
+    web_fetch_allowed_hosts: tuple[str, ...] = ()
+    web_fetch_blocked_hosts: tuple[str, ...] = ()
     mcp: dict[str, object] = field(default_factory=dict)
     browser_enabled: bool = False
     browser_allowed_domains: tuple[str, ...] = ()
@@ -877,6 +1002,14 @@ class Runtime:
         browser_allowed_domains: Sequence[str] | str | None | _Unset = _UNSET,
         browser_allow_private: bool | None = None,
         browser_tool: BrowserTool | None = None,
+        web_allowed_hosts: Sequence[str] | str | None | _Unset = _UNSET,
+        web_fetch_allowed_hosts: Sequence[str] | str | None | _Unset = _UNSET,
+        web_blocked_hosts: Sequence[str] | str | None | _Unset = _UNSET,
+        web_fetch_blocked_hosts: Sequence[str] | str | None | _Unset = _UNSET,
+        web_max_bytes: int | None = None,
+        web_fetch_max_bytes: int | None = None,
+        web_timeout: float | None = None,
+        web_fetch_timeout: float | None = None,
         mcp_servers: (
             Sequence[McpServerConfig | Mapping[str, object]] | str | Path | None | _Unset
         ) = _UNSET,
@@ -975,6 +1108,26 @@ class Runtime:
             "allowed_domains": list(browser_domains),
             "allow_private": resolved_browser_private,
         }
+        self._web_fetch_config = _resolve_web_fetch_config(
+            web_allowed_hosts=web_allowed_hosts,
+            web_fetch_allowed_hosts=web_fetch_allowed_hosts,
+            web_blocked_hosts=web_blocked_hosts,
+            web_fetch_blocked_hosts=web_fetch_blocked_hosts,
+            web_max_bytes=web_max_bytes,
+            web_fetch_max_bytes=web_fetch_max_bytes,
+            web_timeout=web_timeout,
+            web_fetch_timeout=web_fetch_timeout,
+            env=os.environ,
+        )
+        self._web_fetch_tool: WebFetchTool | None = None
+        if self._web_fetch_config.enabled:
+            self._web_fetch_tool = WebFetchTool(
+                timeout_s=self._web_fetch_config.timeout,
+                max_bytes=self._web_fetch_config.max_bytes,
+                allowed_hosts=self._web_fetch_config.allowed_hosts or None,
+                blocked_hosts=self._web_fetch_config.blocked_hosts or None,
+            )
+        self._web_fetch_metadata = self._web_fetch_config.metadata()
         self._mcp_configs = _resolve_mcp_servers(mcp_servers, env=os.environ)
         if self._mcp_configs:
             try:
@@ -1205,6 +1358,8 @@ class Runtime:
             )
         if self._browser_tool is not None:
             capabilities.append("browser")
+        if self._web_fetch_tool is not None:
+            capabilities.append("web.fetch")
         if self._mcp_adapters:
             capabilities.append("mcp")
         if self._lsp_tool is not None:
@@ -1289,6 +1444,13 @@ class Runtime:
             job_manager=self._shell_job_manager,
             mcp_adapters=self._mcp_adapters,
             browser_tool=self._browser_tool,
+            web_fetch_tool=self._web_fetch_tool,
+            web_fetch_allowed_hosts=(
+                self._web_fetch_config.allowed_hosts if self._web_fetch_config.enabled else None
+            ),
+            web_fetch_blocked_hosts=(
+                self._web_fetch_config.blocked_hosts if self._web_fetch_config.enabled else None
+            ),
             description_generator=self._description_generator,
             dyn_generator=self._dyn_generator,
             dyn_generator_timeout_s=self._dyn_summary_config.timeout_s,
@@ -1447,6 +1609,7 @@ class Runtime:
                 ),
                 job_manager=self._shell_job_manager,
                 browser=self._browser_metadata,
+                web_fetch=self._web_fetch_metadata,
                 mcp=self._mcp_metadata,
                 lsp=self._lsp_metadata,
                 tool_audit=self._tool_audit_metadata,
@@ -1537,6 +1700,10 @@ class Runtime:
                 "tools": list(self._shell_tools_metadata),
             },
             browser=dict(self._browser_metadata),
+            web_fetch=dict(self._web_fetch_metadata),
+            web_fetch_enabled=self._web_fetch_tool is not None,
+            web_fetch_allowed_hosts=self._web_fetch_config.allowed_hosts,
+            web_fetch_blocked_hosts=self._web_fetch_config.blocked_hosts,
             mcp=dict(self._mcp_metadata),
             browser_enabled=bool(self._browser_metadata.get("enabled", False)),
             browser_allowed_domains=tuple(str(item) for item in browser_domains_meta),
@@ -1673,6 +1840,14 @@ class Runtime:
     @property
     def browser_tool(self) -> BrowserTool | None:
         return self._browser_tool
+
+    @property
+    def web_fetch_tool(self) -> WebFetchTool | None:
+        return self._web_fetch_tool
+
+    @property
+    def web_fetch_config(self) -> WebFetchConfig:
+        return self._web_fetch_config
 
     @property
     def mcp_adapters(self) -> tuple[McpToolAdapter, ...]:
@@ -1835,6 +2010,8 @@ __all__ = [
     "BrowserConfigError",
     "DynSummaryConfig",
     "DynSummaryConfigError",
+    "WebFetchConfig",
+    "WebFetchConfigError",
     "JsonlToolAuditSink",
     "LspConfigError",
     "LspQueryTool",

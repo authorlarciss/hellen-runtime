@@ -83,6 +83,10 @@ from hellen_runtime.tokens import SCOPE_SETTINGS_READ as SCOPE_SETTINGS_READ
 from hellen_runtime.tokens import SCOPE_SETTINGS_WRITE as SCOPE_SETTINGS_WRITE
 from hellen_runtime.tokens import ClientToken as ClientToken
 from hellen_runtime.tokens import RuntimeTokenRegistry as RuntimeTokenRegistry
+from hellen_runtime.web_fetch import DEFAULT_WEB_MAX_BYTES as DEFAULT_WEB_MAX_BYTES
+from hellen_runtime.web_fetch import DEFAULT_WEB_TIMEOUT as DEFAULT_WEB_TIMEOUT
+from hellen_runtime.web_fetch import WebFetchConfig as WebFetchConfig
+from hellen_runtime.web_fetch import WebFetchConfigError as WebFetchConfigError
 from hellen_runtime.worker import RuntimeWorker as RuntimeWorker
 
 __all__ = [
@@ -134,6 +138,10 @@ __all__ = [
     "ParticipantInvoker",
     "Runtime",
     "ShellConfigError",
+    "DEFAULT_WEB_MAX_BYTES",
+    "DEFAULT_WEB_TIMEOUT",
+    "WebFetchConfig",
+    "WebFetchConfigError",
     "ShellJobApiError",
     "ShellJobService",
     "shell_jobs_api_metadata",

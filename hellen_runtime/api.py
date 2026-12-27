@@ -127,6 +127,7 @@ class RuntimeApi:
         shell_jobs_api: Mapping[str, object] | None = None,
         job_manager: JobManager | None = None,
         browser: Mapping[str, object] | None = None,
+        web_fetch: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
         lsp: Mapping[str, object] | None = None,
         tool_audit: Mapping[str, object] | None = None,
@@ -158,6 +159,7 @@ class RuntimeApi:
         self._shell_jobs_api = dict(shell_jobs_api or {})
         self._shell_job_service = ShellJobService(job_manager) if job_manager is not None else None
         self._browser = dict(browser or {})
+        self._web_fetch = dict(web_fetch or {})
         self._mcp = dict(mcp or {})
         self._lsp = dict(lsp or {})
         self._tool_audit = dict(tool_audit or {})
@@ -444,6 +446,10 @@ class RuntimeApi:
             browser_domains = (
                 list(browser_domains_raw) if isinstance(browser_domains_raw, list) else []
             )
+            web_allowed_raw = self._web_fetch.get("allowed_hosts", [])
+            web_allowed_hosts = list(web_allowed_raw) if isinstance(web_allowed_raw, list) else []
+            web_blocked_raw = self._web_fetch.get("blocked_hosts", [])
+            web_blocked_hosts = list(web_blocked_raw) if isinstance(web_blocked_raw, list) else []
             mcp_servers_raw = self._mcp.get("servers", [])
             mcp_servers = list(mcp_servers_raw) if isinstance(mcp_servers_raw, list) else []
             lsp_server_raw = self._lsp.get("server")
@@ -476,6 +482,12 @@ class RuntimeApi:
                 "browser_enabled": bool(self._browser.get("enabled", False)),
                 "browser_allowed_domains": browser_domains,
                 "browser_allow_private": bool(self._browser.get("allow_private", False)),
+                "web_fetch": dict(self._web_fetch),
+                "web_fetch_enabled": bool(self._web_fetch.get("enabled", False)),
+                "web_fetch_allowed_hosts": web_allowed_hosts,
+                "web_fetch_blocked_hosts": web_blocked_hosts,
+                "web_fetch_max_bytes": self._web_fetch.get("max_bytes"),
+                "web_fetch_timeout": self._web_fetch.get("timeout"),
                 "mcp": dict(self._mcp),
                 "mcp_enabled": bool(self._mcp.get("enabled", False)),
                 "lsp": dict(self._lsp),
@@ -506,6 +518,7 @@ class RuntimeApi:
                     "shell_tools": list(self._shell_tools),
                     "shell_jobs_api": dict(self._shell_jobs_api),
                     "browser": dict(self._browser),
+                    "web_fetch": dict(self._web_fetch),
                     "mcp": dict(self._mcp),
                     "lsp": dict(self._lsp),
                     "tool_audit": dict(self._tool_audit),
