@@ -146,6 +146,7 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "shell_root": info.shell_root,
         "shell_jobs": dict(info.shell_jobs),
         "shell_tools": list(info.shell_tools),
+        "shell_jobs_api": dict(info.shell_jobs_api),
         "shell": dict(info.shell),
         "browser": dict(info.browser),
         "browser_enabled": bool(info.browser.get("enabled", False)),

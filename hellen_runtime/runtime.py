@@ -93,6 +93,7 @@ from hellen_runtime.invocations import (
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
+from hellen_runtime.shell_jobs import shell_jobs_api_metadata
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.worker import RuntimeWorker
 
@@ -823,6 +824,7 @@ class RuntimeInfo:
     shell_root: str | None = None
     shell_jobs: dict[str, object] = field(default_factory=dict)
     shell_tools: tuple[str, ...] = ()
+    shell_jobs_api: dict[str, object] = field(default_factory=dict)
     shell: dict[str, object] = field(default_factory=dict)
     browser: dict[str, object] = field(default_factory=dict)
     mcp: dict[str, object] = field(default_factory=dict)
@@ -1192,6 +1194,8 @@ class Runtime:
                 [
                     "shell.exec",
                     "shell.jobs",
+                    "shell.jobs.http",
+                    "shell.jobs.api",
                     "shell.job_start",
                     "shell.job_status",
                     "shell.job_output",
@@ -1438,6 +1442,10 @@ class Runtime:
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
                 shell_jobs=self._shell_jobs_metadata,
                 shell_tools=self._shell_tools_metadata,
+                shell_jobs_api=shell_jobs_api_metadata(
+                    enabled=self._shell_job_manager is not None,
+                ),
+                job_manager=self._shell_job_manager,
                 browser=self._browser_metadata,
                 mcp=self._mcp_metadata,
                 lsp=self._lsp_metadata,
@@ -1518,6 +1526,9 @@ class Runtime:
             shell_root=str(self._shell_root) if self._shell_root is not None else None,
             shell_jobs=dict(self._shell_jobs_metadata),
             shell_tools=self._shell_tools_metadata,
+            shell_jobs_api=shell_jobs_api_metadata(
+                enabled=self._shell_job_manager is not None,
+            ),
             shell={
                 "enabled": self._shell_sandbox_name is not None,
                 "sandbox": self._shell_sandbox_name,

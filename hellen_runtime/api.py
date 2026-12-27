@@ -29,7 +29,11 @@ from hellen_harness.psi.contracts.alpha import (
     StreamEvent,
     UnknownSessionError,
 )
-from hellen_harness.psi.contracts.beta import DEFAULT_MAX_RESULT_TOKENS, AgentStore
+from hellen_harness.psi.contracts.beta import (
+    DEFAULT_MAX_RESULT_TOKENS,
+    AgentStore,
+    JobManager,
+)
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.alpha import IBlobStore
 
@@ -59,6 +63,10 @@ from hellen_runtime.sessions import (
     parse_blocks,
     parse_message_exchange_id,
     parse_message_participant_selection,
+)
+from hellen_runtime.shell_jobs import (
+    ShellJobApiError,
+    ShellJobService,
 )
 from hellen_runtime.tokens import (
     SCOPE_AGENTS_READ,
@@ -116,6 +124,8 @@ class RuntimeApi:
         shell_root: str | None = None,
         shell_jobs: Mapping[str, object] | None = None,
         shell_tools: Sequence[str] | None = None,
+        shell_jobs_api: Mapping[str, object] | None = None,
+        job_manager: JobManager | None = None,
         browser: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
         lsp: Mapping[str, object] | None = None,
@@ -145,6 +155,8 @@ class RuntimeApi:
         self._shell_root = shell_root
         self._shell_jobs = dict(shell_jobs or {})
         self._shell_tools = tuple(shell_tools or ())
+        self._shell_jobs_api = dict(shell_jobs_api or {})
+        self._shell_job_service = ShellJobService(job_manager) if job_manager is not None else None
         self._browser = dict(browser or {})
         self._mcp = dict(mcp or {})
         self._lsp = dict(lsp or {})
@@ -346,7 +358,11 @@ class RuntimeApi:
         if length > limit:
             raise _RequestTooLarge
         body = await reader.readexactly(length) if length else b""
-        return method, parsed.path, parse_qs(parsed.query), headers, body
+        query = parse_qs(
+            parsed.query,
+            keep_blank_values="/shell-jobs" in parsed.path,
+        )
+        return method, parsed.path, query, headers, body
 
     async def _write_json(
         self,
@@ -450,6 +466,7 @@ class RuntimeApi:
                 "shell_root": self._shell_root,
                 "shell_jobs": dict(self._shell_jobs),
                 "shell_tools": list(self._shell_tools),
+                "shell_jobs_api": dict(self._shell_jobs_api),
                 "shell": {
                     "enabled": self._shell_sandbox is not None,
                     "sandbox": self._shell_sandbox,
@@ -487,6 +504,7 @@ class RuntimeApi:
                     "shell_root": self._shell_root,
                     "shell_jobs": dict(self._shell_jobs),
                     "shell_tools": list(self._shell_tools),
+                    "shell_jobs_api": dict(self._shell_jobs_api),
                     "browser": dict(self._browser),
                     "mcp": dict(self._mcp),
                     "lsp": dict(self._lsp),
@@ -1518,6 +1536,14 @@ class RuntimeApi:
                     tail[1],
                     _json_body(body) if body else {},
                 )
+            if tail and tail[0] == "shell-jobs":
+                return await self._route_shell_jobs(
+                    method,
+                    session_id,
+                    tail[1:],
+                    query,
+                    service,
+                )
             return 404, {"code": "not_found"}
         except SessionApiError as error:
             return error.http_status, error.to_problem()
@@ -1553,6 +1579,63 @@ class RuntimeApi:
             return 404, {"code": "not_found", "message": str(error)}
         except (TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
+
+    async def _route_shell_jobs(
+        self,
+        method: str,
+        session_id: str,
+        tail: list[str],
+        query: dict[str, list[str]],
+        session_service: SessionServiceApi,
+    ) -> tuple[int, dict[str, object]]:
+        if self._shell_job_service is None:
+            return 503, {
+                "code": "shell_jobs_unavailable",
+                "message": "shell jobs are not configured",
+            }
+        await session_service.get(session_id)
+        try:
+            if not tail:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                status_values = query.get("status")
+                status = status_values[0] if status_values else None
+                return 200, self._shell_job_service.list(
+                    session_id,
+                    query,
+                    status=status,
+                )
+            if len(tail) == 1:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, self._shell_job_service.get(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                )
+            if len(tail) == 2 and tail[1] == "output":
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                offset_values = query.get("offset")
+                limit_values = query.get("limit")
+                return 200, self._shell_job_service.output(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                    offset_raw=offset_values[0] if offset_values else None,
+                    limit_raw=limit_values[0] if limit_values else None,
+                )
+            if len(tail) == 2 and tail[1] == "kill":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await self._shell_job_service.kill(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                )
+            return 404, {"code": "not_found"}
+        except ShellJobApiError as error:
+            return error.http_status, error.to_problem()
 
     async def _route_lease(
         self,

@@ -59,6 +59,9 @@ from hellen_runtime.runtime import McpServerConfig as McpServerConfig
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
 from hellen_runtime.runtime import ShellConfigError as ShellConfigError
+from hellen_runtime.shell_jobs import ShellJobApiError as ShellJobApiError
+from hellen_runtime.shell_jobs import ShellJobService as ShellJobService
+from hellen_runtime.shell_jobs import shell_jobs_api_metadata as shell_jobs_api_metadata
 from hellen_runtime.tokens import SCOPE_AGENTS_READ as SCOPE_AGENTS_READ
 from hellen_runtime.tokens import SCOPE_AGENTS_WRITE as SCOPE_AGENTS_WRITE
 from hellen_runtime.tokens import SCOPE_APPROVAL as SCOPE_APPROVAL
@@ -131,6 +134,9 @@ __all__ = [
     "ParticipantInvoker",
     "Runtime",
     "ShellConfigError",
+    "ShellJobApiError",
+    "ShellJobService",
+    "shell_jobs_api_metadata",
     "RuntimeLeaseBackend",
     "RuntimeApi",
     "RuntimeInfo",

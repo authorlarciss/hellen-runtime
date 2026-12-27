@@ -465,6 +465,42 @@ Blob store exposes safe inventory and garbage collection endpoints:
 - FileBlobStore stats/GC persist across reopen; MemoryBlobStore works over the
   same API surface.
 
+## Shell jobs HTTP API
+
+When `shell_sandbox` is enabled, runtime exposes harness `JobManager` over
+session-scoped endpoints:
+
+- `GET /api/v1/sessions/{id}/shell-jobs?status=&owner=&participant_id=`;
+- `GET /api/v1/sessions/{id}/shell-jobs/{job_id}`;
+- `GET /api/v1/sessions/{id}/shell-jobs/{job_id}/output?offset=&limit=`;
+- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/kill`.
+
+Isolation and auth:
+
+- session path is validated; unknown session → 404 `session_not_found`;
+- jobs are isolated by session **and** owner; default owner is `shared`, use
+  `?owner=participant:<id>` or `?participant_id=<id>`; mismatched session/owner
+  returns 404 (no existence leak);
+- scopes are conservative: GET endpoints require `sessions.read`, kill requires
+  `sessions.write` (master/admin token works for both);
+- invalid status/owner/job_id/offset/limit → 400 `bad_request`; unknown job →
+  404 `not_found`; killing non-running job → 409 `shell_job_not_running`;
+  wrong method → 405; shell sandbox off → 503 `shell_jobs_unavailable`.
+
+Safe payload:
+
+- list/get/kill expose `id/job_id/session_id/owner/status/command/cwd/exit_code/
+  timed_out/truncated/error/error_code/timeout_s/max_output_bytes/timestamps`,
+  never env/root or raw output;
+- output endpoint returns bounded `stdout`/`stderr` with `offset`, `limit` and
+  `truncated` (offset/limit slice both streams; truncation is set when output
+  extends past `offset+limit`);
+- capabilities include `shell.jobs.http`/`shell.jobs.api`; safe metadata
+  `shell_jobs_api` (endpoints/scopes/owner/payload fields) is exposed in
+  `RuntimeInfo`, ready JSON and `/api/v1/capabilities`/`config`;
+- jobs are in-memory: reopen creates a fresh JobManager (old job ids → 404) and
+  stop cleans up running jobs.
+
 ## Agents wait (interruptible)
 
 `POST /api/v1/agents/{id}/wait` supports optional flags:
