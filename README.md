@@ -469,6 +469,29 @@ Blob store exposes safe inventory and garbage collection endpoints:
 - FileBlobStore stats/GC persist across reopen; MemoryBlobStore works over the
   same API surface.
 
+## Tool result spill artifacts
+
+Runtime wires a private blob-backed spill sink for truncated tool results:
+
+- full `ToolResult` JSON (`call_id`, `name`, `ok`, `output`, `error`,
+  `status`, `error_code`) is stored as `application/json` in the runtime
+  `blob_store` and the model copy receives `spill_ref` / `spill` = BlobRef dict
+  `{sha256, media_type, size}`;
+- the full ToolResult/step stays unchanged in archive/history/API; only the
+  model-facing truncated copy contains preview + `spill_ref`;
+- `spill_sink` is passed to `build_runtime` only when runtime blob storage is
+  available and `max_result_tokens` is not `None`/off; with `None`/off or
+  without runtime blob store no spill sink is installed;
+- spill failure (quota/put error) is best-effort: model copy gets
+  `spill_failed`/`spill_error`, full archive step remains and the tool call
+  still completes;
+- capabilities include `spill` / `tool.spill` / `tool_result.spill`; safe
+  metadata `spill` (`enabled`, `storage`, `private`, `media_type`,
+  `max_result_tokens`, `error_fallback`, `content_addressed`) is exposed in
+  `RuntimeInfo`, ready JSON and `/api/v1/capabilities`/`config`; no secrets;
+- spill blob persists across reopen; full archive step and BlobStore ref stay
+  readable.
+
 ## Web fetch (opt-in)
 
 `web.fetch` is disabled by default and wired to harness `WebFetchTool` +

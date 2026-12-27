@@ -128,6 +128,7 @@ class RuntimeApi:
         job_manager: JobManager | None = None,
         browser: Mapping[str, object] | None = None,
         web_fetch: Mapping[str, object] | None = None,
+        spill: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
         lsp: Mapping[str, object] | None = None,
         tool_audit: Mapping[str, object] | None = None,
@@ -160,6 +161,7 @@ class RuntimeApi:
         self._shell_job_service = ShellJobService(job_manager) if job_manager is not None else None
         self._browser = dict(browser or {})
         self._web_fetch = dict(web_fetch or {})
+        self._spill = dict(spill or {})
         self._mcp = dict(mcp or {})
         self._lsp = dict(lsp or {})
         self._tool_audit = dict(tool_audit or {})
@@ -488,6 +490,8 @@ class RuntimeApi:
                 "web_fetch_blocked_hosts": web_blocked_hosts,
                 "web_fetch_max_bytes": self._web_fetch.get("max_bytes"),
                 "web_fetch_timeout": self._web_fetch.get("timeout"),
+                "spill": dict(self._spill),
+                "spill_enabled": bool(self._spill.get("enabled", False)),
                 "mcp": dict(self._mcp),
                 "mcp_enabled": bool(self._mcp.get("enabled", False)),
                 "lsp": dict(self._lsp),
@@ -519,6 +523,7 @@ class RuntimeApi:
                     "shell_jobs_api": dict(self._shell_jobs_api),
                     "browser": dict(self._browser),
                     "web_fetch": dict(self._web_fetch),
+                    "spill": dict(self._spill),
                     "mcp": dict(self._mcp),
                     "lsp": dict(self._lsp),
                     "tool_audit": dict(self._tool_audit),

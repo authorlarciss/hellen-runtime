@@ -184,6 +184,8 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "web_fetch_enabled": bool(info.web_fetch.get("enabled", False)),
         "web_fetch_allowed_hosts": list(info.web_fetch_allowed_hosts),
         "web_fetch_blocked_hosts": list(info.web_fetch_blocked_hosts),
+        "spill": dict(info.spill),
+        "spill_enabled": info.spill_enabled,
         "mcp": dict(info.mcp),
         "mcp_enabled": bool(info.mcp.get("enabled", False)),
         "mcp_servers": mcp_servers,

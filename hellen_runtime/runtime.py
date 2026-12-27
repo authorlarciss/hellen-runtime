@@ -95,6 +95,7 @@ from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
 from hellen_runtime.shell_jobs import shell_jobs_api_metadata
+from hellen_runtime.spill import RuntimeSpillSink, spill_metadata
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.web_fetch import (
     DEFAULT_WEB_MAX_BYTES,
@@ -952,6 +953,8 @@ class RuntimeInfo:
     web_fetch_enabled: bool = False
     web_fetch_allowed_hosts: tuple[str, ...] = ()
     web_fetch_blocked_hosts: tuple[str, ...] = ()
+    spill: dict[str, object] = field(default_factory=dict)
+    spill_enabled: bool = False
     mcp: dict[str, object] = field(default_factory=dict)
     browser_enabled: bool = False
     browser_allowed_domains: tuple[str, ...] = ()
@@ -1315,6 +1318,17 @@ class Runtime:
             self.token,
             clients=client_tokens,
         )
+        self._spill_sink: RuntimeSpillSink | None = None
+        if (
+            self._max_result_tokens is not None
+            and self._blob_store is not None
+            and self._runtime_blob_store_available()
+        ):
+            self._spill_sink = RuntimeSpillSink(self._blob_store)
+        self._spill_metadata = spill_metadata(
+            enabled=self._spill_sink is not None,
+            max_result_tokens=self._max_result_tokens,
+        )
         self.instance_id = uuid.uuid4().hex
         self.api_version = API_VERSION
         capabilities = [
@@ -1368,6 +1382,10 @@ class Runtime:
         if self._dyn_generator is not None:
             capabilities.append("dyn_summary")
             capabilities.append("dyn_generator")
+        if self._spill_sink is not None:
+            capabilities.append("spill")
+            capabilities.append("tool.spill")
+            capabilities.append("tool_result.spill")
         if self._tool_audit_sink is not None:
             capabilities.append("tool.audit")
         capabilities.append("sessions.inbox")
@@ -1384,6 +1402,17 @@ class Runtime:
         self._archive_engine: ArchiveEngine | None = None
         self.info: RuntimeInfo | None = None
 
+    def _runtime_blob_store_available(self) -> bool:
+        return (
+            self._responder is None
+            or self._image_backend is not None
+            or self._model_provider is not None
+            or self._description_generator is not None
+            or self._tool_dispatcher is not None
+            or self._browser_tool is not None
+            or bool(self._mcp_adapters)
+        )
+
     async def _bootstrap(
         self,
         ledger_root: Path,
@@ -1395,17 +1424,10 @@ class Runtime:
         session_storage = StorageResolver().make_json_storage(ledger_root)
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
         archive_engine = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
-        runtime_blob_store = (
-            self._blob_store
-            if (
-                self._responder is None
-                or self._image_backend is not None
-                or self._model_provider is not None
-                or self._description_generator is not None
-                or self._tool_dispatcher is not None
-                or self._browser_tool is not None
-                or bool(self._mcp_adapters)
-            )
+        runtime_blob_store = self._blob_store if self._runtime_blob_store_available() else None
+        active_spill_sink = (
+            self._spill_sink
+            if runtime_blob_store is not None and self._max_result_tokens is not None
             else None
         )
         plugin_mode_without_invoker = (
@@ -1439,6 +1461,7 @@ class Runtime:
             image_backend=self._image_backend,
             max_agent_depth=self._max_agent_depth,
             max_result_tokens=self._max_result_tokens,
+            spill_sink=active_spill_sink,
             shell_sandbox=self._shell_sandbox_backend,
             shell_root=self._shell_root,
             job_manager=self._shell_job_manager,
@@ -1610,6 +1633,7 @@ class Runtime:
                 job_manager=self._shell_job_manager,
                 browser=self._browser_metadata,
                 web_fetch=self._web_fetch_metadata,
+                spill=self._spill_metadata,
                 mcp=self._mcp_metadata,
                 lsp=self._lsp_metadata,
                 tool_audit=self._tool_audit_metadata,
@@ -1704,6 +1728,8 @@ class Runtime:
             web_fetch_enabled=self._web_fetch_tool is not None,
             web_fetch_allowed_hosts=self._web_fetch_config.allowed_hosts,
             web_fetch_blocked_hosts=self._web_fetch_config.blocked_hosts,
+            spill=dict(self._spill_metadata),
+            spill_enabled=self._spill_sink is not None,
             mcp=dict(self._mcp_metadata),
             browser_enabled=bool(self._browser_metadata.get("enabled", False)),
             browser_allowed_domains=tuple(str(item) for item in browser_domains_meta),
@@ -1820,6 +1846,10 @@ class Runtime:
     @property
     def max_result_tokens(self) -> int | None:
         return self._max_result_tokens
+
+    @property
+    def spill_sink(self) -> RuntimeSpillSink | None:
+        return self._spill_sink
 
     @property
     def shell_sandbox(self) -> str | None:
@@ -2010,6 +2040,7 @@ __all__ = [
     "BrowserConfigError",
     "DynSummaryConfig",
     "DynSummaryConfigError",
+    "RuntimeSpillSink",
     "WebFetchConfig",
     "WebFetchConfigError",
     "JsonlToolAuditSink",
