@@ -558,6 +558,14 @@ _MCP_SERVER_FIELDS = frozenset(
         "token",
         "oauth",
         "oauth_config",
+        "ca_bundle",
+        "caBundle",
+        "ca_file",
+        "cafile",
+        "tls_verify",
+        "tlsVerify",
+        "verify_tls",
+        "verifyTls",
         "max_redirects",
     }
 )
@@ -688,6 +696,46 @@ def _validate_mcp_oauth(data: Mapping[str, object]) -> McpOAuthConfig | None:
     if any(data.get(key) is not None for key in ("bearer_token", "bearer", "auth_token", "token")):
         raise McpConfigError("MCP oauth is mutually exclusive with bearer_token")
     return config
+
+
+def _normalize_mcp_ca_bundle(value: object) -> str:
+    if not isinstance(value, str | Path):
+        raise McpConfigError("MCP ca_bundle must be a filesystem path or None")
+    raw = str(value)
+    if not raw.strip() or any(ch in raw for ch in "\r\n\x00"):
+        raise McpConfigError("MCP ca_bundle must be a non-empty valid path or None")
+    return str(Path(raw).expanduser())
+
+
+def _normalize_mcp_tls(data: dict[str, object]) -> tuple[bool, bool]:
+    ca_keys = ("ca_bundle", "caBundle", "ca_file", "cafile")
+    present_ca = [key for key in ca_keys if key in data and data[key] is not None]
+    has_ca = bool(present_ca)
+    ca_value: str | None = None
+    if present_ca:
+        normalized = [_normalize_mcp_ca_bundle(data[key]) for key in present_ca]
+        if any(item != normalized[0] for item in normalized[1:]):
+            raise McpConfigError("MCP ca_bundle aliases conflict")
+        ca_value = normalized[0]
+    for key in ca_keys:
+        data.pop(key, None)
+    if has_ca:
+        data["ca_bundle"] = ca_value
+    tls_keys = ("tls_verify", "tlsVerify", "verify_tls", "verifyTls")
+    present_tls = [key for key in tls_keys if key in data]
+    tls_verify = True
+    if present_tls:
+        values = [data[key] for key in present_tls]
+        if any(not isinstance(value, bool) for value in values):
+            raise McpConfigError("MCP tls_verify must be bool")
+        if any(value != values[0] for value in values[1:]):
+            raise McpConfigError("MCP tls_verify aliases conflict")
+        tls_verify = bool(values[0])
+    for key in tls_keys:
+        data.pop(key, None)
+    if present_tls:
+        data["tls_verify"] = tls_verify
+    return has_ca, tls_verify
 
 
 def _parse_env_bool(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
@@ -939,6 +987,7 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
         _validate_mcp_headers(data.get("headers"))
     _validate_mcp_bearer_token(data)
     oauth_config = _validate_mcp_oauth(data)
+    has_tls, tls_verify = _normalize_mcp_tls(data)
     if "max_redirects" in data:
         raw_redirects = data["max_redirects"]
         if (
@@ -960,6 +1009,8 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
     if config.is_stdio:
         if oauth_config is not None:
             raise McpConfigError("MCP oauth requires http(s) transport")
+        if has_tls or tls_verify is False:
+            raise McpConfigError("MCP TLS options require http(s) transport")
         if has_url or has_headers or has_token or "max_redirects" in data:
             raise McpConfigError("MCP HTTP fields are not allowed for stdio transport")
         if config.is_http:  # pragma: no cover - defensive
@@ -1025,6 +1076,9 @@ def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str
                     "transport": config.transport,
                     "url": config.safe_url,
                     "max_redirects": config.max_redirects,
+                    "ca_bundle": (str(config.ca_bundle) if config.ca_bundle is not None else None),
+                    "tls_verify": config.tls_verify,
+                    "tls_insecure": not config.tls_verify,
                 }
             )
         if config.oauth is not None:
@@ -1509,6 +1563,8 @@ class Runtime:
             capabilities.append("web.fetch")
         if self._mcp_adapters:
             capabilities.append("mcp")
+            if any(config.is_http for config in self._mcp_configs):
+                capabilities.append("mcp.tls")
             if any(config.oauth is not None for config in self._mcp_configs):
                 capabilities.append("mcp.oauth")
         if self._lsp_tool is not None:

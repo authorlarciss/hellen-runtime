@@ -534,6 +534,34 @@ fields, bearer+OAuth and stdio+OAuth are rejected (`McpConfigError`).
 - capabilities include `mcp.oauth` when an OAuth server is configured;
 - `Runtime.stop()` closes OAuth MCP clients/sessions (HTTP DELETE).
 
+## MCP TLS runtime config
+
+Runtime `mcp_servers` supports HTTP(S) TLS fields:
+
+```json
+{
+  "server_id": "remote",
+  "transport": "https",
+  "url": "https://mcp.example/mcp",
+  "allowed": true,
+  "ca_bundle": "/path/to/ca.pem",
+  "tls_verify": true
+}
+```
+
+Aliases: `caBundle`, `ca_file`, `cafile`; `tlsVerify`, `verify_tls`,
+`verifyTls`. Validation rejects invalid types/paths/control characters, alias
+conflicts, and TLS fields on stdio (`McpConfigError`). `McpServerConfig` is
+created with `ca_bundle`/`tls_verify`; harness applies TLS to both MCP HTTP
+client and OAuth token endpoint. `tls_verify=false` is an explicit insecure
+opt-in and emits a `RuntimeWarning` (metadata `tls_insecure=true`).
+
+Safe HTTP server metadata includes `ca_bundle` (path or null), `tls_verify`,
+`tls_insecure`; capabilities include `mcp.tls` for HTTP MCP servers. Secrets
+are not exposed. Invalid/missing CA bundle fails closed at TLS context creation
+during MCP/OAuth discovery; a local custom CA + HTTPS OAuth MCP server works
+with `ca_bundle`.
+
 ## Web fetch (opt-in)
 
 `web.fetch` is disabled by default and wired to harness `WebFetchTool` +
