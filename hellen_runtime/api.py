@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -112,6 +112,8 @@ class RuntimeApi:
         max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         shell_sandbox: str | None = None,
         shell_root: str | None = None,
+        shell_jobs: Mapping[str, object] | None = None,
+        shell_tools: Sequence[str] | None = None,
         browser: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
         lsp: Mapping[str, object] | None = None,
@@ -138,6 +140,8 @@ class RuntimeApi:
         self._max_result_tokens = max_result_tokens
         self._shell_sandbox = shell_sandbox
         self._shell_root = shell_root
+        self._shell_jobs = dict(shell_jobs or {})
+        self._shell_tools = tuple(shell_tools or ())
         self._browser = dict(browser or {})
         self._mcp = dict(mcp or {})
         self._lsp = dict(lsp or {})
@@ -435,6 +439,8 @@ class RuntimeApi:
                 "max_result_tokens": self._max_result_tokens,
                 "shell_sandbox": self._shell_sandbox,
                 "shell_root": self._shell_root,
+                "shell_jobs": dict(self._shell_jobs),
+                "shell_tools": list(self._shell_tools),
                 "shell": {
                     "enabled": self._shell_sandbox is not None,
                     "sandbox": self._shell_sandbox,
@@ -461,6 +467,8 @@ class RuntimeApi:
                     "max_result_tokens": self._max_result_tokens,
                     "shell_sandbox": self._shell_sandbox,
                     "shell_root": self._shell_root,
+                    "shell_jobs": dict(self._shell_jobs),
+                    "shell_tools": list(self._shell_tools),
                     "browser": dict(self._browser),
                     "mcp": dict(self._mcp),
                     "lsp": dict(self._lsp),

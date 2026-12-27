@@ -447,6 +447,23 @@ MCP servers are also opt-in and configured through Runtime arg or env
 
 ## Shell sandbox (opt-in)
 
+When `shell_sandbox` is enabled, `build_runtime` registers both `shell.exec`
+and the background job tools `shell.job_start`, `shell.job_status`,
+`shell.job_output`, `shell.job_kill`, `shell.job_list` (manifest
+`shell.jobs`). Runtime owns a `JobManager` bound to the shared sandbox:
+
+- capabilities include `shell.jobs` plus every `shell.job_*` tool and
+  `shell.exec`; `RuntimeInfo.tools` exposes the tool specs;
+- safe metadata `info.shell_jobs` (`enabled`, `manifest`, `tools`,
+  `cleanup_on_stop`) and `info.shell_tools` (all shell tool names) is mirrored
+  in `ready_payload`/`/api/v1/capabilities`; no command/env/secrets;
+- `Runtime.stop()` closes the job manager (cancelling running jobs and
+  clearing in-memory jobs) but never closes the shared sandbox backend;
+- jobs are runtime-local/in-memory; reopening creates a fresh job manager
+  while shell tools remain registered.
+
+### Shell sandbox details
+
 `shell.exec` по умолчанию не регистрируется. Включение через bubblewrap:
 
 ```bash

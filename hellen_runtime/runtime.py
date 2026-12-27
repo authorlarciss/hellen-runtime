@@ -34,6 +34,7 @@ from hellen_harness.psi.contracts.beta import (
     AgentStore,
     BrowserTool,
     BwrapSandbox,
+    JobManager,
     LspQueryTool,
     LspServerConfig,
     McpServerConfig,
@@ -803,6 +804,9 @@ class RuntimeInfo:
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
+    shell_jobs: dict[str, object] = field(default_factory=dict)
+    shell_tools: tuple[str, ...] = ()
+    shell: dict[str, object] = field(default_factory=dict)
     browser: dict[str, object] = field(default_factory=dict)
     mcp: dict[str, object] = field(default_factory=dict)
     browser_enabled: bool = False
@@ -893,6 +897,19 @@ class Runtime:
             env=os.environ,
         )
         self._shell_root = _resolve_shell_root(shell_root, env=os.environ)
+        self._shell_job_manager: JobManager | None = None
+        if self._shell_sandbox_backend is not None:
+            self._shell_job_manager = JobManager(
+                self._shell_root,
+                sandbox=self._shell_sandbox_backend,
+            )
+        self._shell_jobs_metadata: dict[str, object] = {
+            "enabled": self._shell_job_manager is not None,
+            "manifest": "shell.jobs",
+            "tools": [],
+            "cleanup_on_stop": True,
+        }
+        self._shell_tools_metadata: tuple[str, ...] = ()
         self._blob_max_bytes = blob_max_bytes if blob_max_bytes is not None else MAX_BLOB_BYTES
         if self._blob_max_bytes < 1:
             raise ValueError("blob_max_bytes must be positive")
@@ -1112,7 +1129,17 @@ class Runtime:
             "archive.entities",
         ]
         if self._shell_sandbox_backend is not None:
-            capabilities.append("shell.exec")
+            capabilities.extend(
+                [
+                    "shell.exec",
+                    "shell.jobs",
+                    "shell.job_start",
+                    "shell.job_status",
+                    "shell.job_output",
+                    "shell.job_kill",
+                    "shell.job_list",
+                ]
+            )
         if self._browser_tool is not None:
             capabilities.append("browser")
         if self._mcp_adapters:
@@ -1193,6 +1220,7 @@ class Runtime:
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_backend,
             shell_root=self._shell_root,
+            job_manager=self._shell_job_manager,
             mcp_adapters=self._mcp_adapters,
             browser_tool=self._browser_tool,
             description_generator=self._description_generator,
@@ -1300,6 +1328,16 @@ class Runtime:
                     for item in self._tools
                     if str(item.get("name", "")).startswith("lsp.")
                 ]
+            if self._shell_job_manager is not None:
+                shell_tool_names = [
+                    str(item.get("name"))
+                    for item in self._tools
+                    if str(item.get("name", "")).startswith("shell.")
+                ]
+                self._shell_tools_metadata = tuple(shell_tool_names)
+                self._shell_jobs_metadata["tools"] = [
+                    name for name in shell_tool_names if name.startswith("shell.job_")
+                ]
             self._api = RuntimeApi(
                 self._leases,
                 token=self.token,
@@ -1318,6 +1356,8 @@ class Runtime:
                 max_result_tokens=self._max_result_tokens,
                 shell_sandbox=self._shell_sandbox_name,
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
+                shell_jobs=self._shell_jobs_metadata,
+                shell_tools=self._shell_tools_metadata,
                 browser=self._browser_metadata,
                 mcp=self._mcp_metadata,
                 lsp=self._lsp_metadata,
@@ -1381,6 +1421,15 @@ class Runtime:
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,
+            shell_jobs=dict(self._shell_jobs_metadata),
+            shell_tools=self._shell_tools_metadata,
+            shell={
+                "enabled": self._shell_sandbox_name is not None,
+                "sandbox": self._shell_sandbox_name,
+                "root": (str(self._shell_root) if self._shell_root is not None else None),
+                "jobs": dict(self._shell_jobs_metadata),
+                "tools": list(self._shell_tools_metadata),
+            },
             browser=dict(self._browser_metadata),
             mcp=dict(self._mcp_metadata),
             browser_enabled=bool(self._browser_metadata.get("enabled", False)),
@@ -1492,6 +1541,14 @@ class Runtime:
         return self._shell_root
 
     @property
+    def shell_job_manager(self) -> JobManager | None:
+        return self._shell_job_manager
+
+    @property
+    def job_manager(self) -> JobManager | None:
+        return self._shell_job_manager
+
+    @property
     def browser_tool(self) -> BrowserTool | None:
         return self._browser_tool
 
@@ -1592,6 +1649,9 @@ class Runtime:
         if self._worker is not None and self._lsp_tool is not None:
             with contextlib.suppress(Exception):
                 self._worker.submit(self._lsp_tool.close()).result(timeout=5)
+        if self._worker is not None and self._shell_job_manager is not None:
+            with contextlib.suppress(Exception):
+                self._worker.submit(self._shell_job_manager.close()).result(timeout=5)
         if self._worker is not None and self._agent is not None:
             registry = self._agent.tool_registry
             if registry is not None:
