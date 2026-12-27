@@ -1798,6 +1798,12 @@ def _turn_payload(
         sender = "user" if turn.author is TurnAuthor.USER else "agent"
     target = getattr(turn, "target_participant_id", None)
     exchange_id = getattr(turn, "exchange_id", None)
+    raw_status = getattr(turn, "status", None)
+    status = str(getattr(raw_status, "value", raw_status or "complete"))
+    raw_finish = getattr(turn, "finish_reason", None)
+    finish_reason = None if raw_finish is None else str(getattr(raw_finish, "value", raw_finish))
+    raw_error_code = getattr(turn, "error_code", None)
+    error_code = None if raw_error_code is None else str(raw_error_code)
     return {
         "id": str(turn.id),
         "session_id": str(turn.session_id),
@@ -1807,6 +1813,9 @@ def _turn_payload(
         "sender_participant_id": str(sender),
         "target_participant_id": target,
         "exchange_id": exchange_id,
+        "status": status,
+        "finish_reason": finish_reason,
+        "error_code": error_code,
         "text": turn.text,
         "created_at": turn.created_at.isoformat(),
         "parent_id": str(turn.parent_id) if turn.parent_id is not None else None,

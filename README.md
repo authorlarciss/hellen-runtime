@@ -155,10 +155,14 @@ owner                   shared | participant:<id>
 sender_participant_id   default user for user turns, agent for agent turns
 target_participant_id   optional addressed recipient
 exchange_id             optional exchange identifier
+status                  complete | partial | interrupted | failed
+finish_reason           stop | max_output | interrupted | error | budget_exhausted | null
+error_code              optional safe error code or null
 ```
 
 Legacy turns default to `kind` from author, `owner=shared`,
-`sender_participant_id=user|agent`, and `null` target/exchange.
+`sender_participant_id=user|agent`, `null` target/exchange, and lifecycle
+defaults `status=complete`, `finish_reason=null`, `error_code=null`.
 `GET /history` and `/line` accept optional `participant_id=<id>` (validated
 against session participants) or `owner=shared|participant:<id>` context
 filtering: shared turns plus the selected participant's private turns (or
