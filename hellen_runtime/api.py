@@ -127,6 +127,7 @@ class RuntimeApi:
         shell_jobs_api: Mapping[str, object] | None = None,
         job_manager: JobManager | None = None,
         browser: Mapping[str, object] | None = None,
+        desktop: Mapping[str, object] | None = None,
         web_fetch: Mapping[str, object] | None = None,
         spill: Mapping[str, object] | None = None,
         mcp: Mapping[str, object] | None = None,
@@ -160,6 +161,7 @@ class RuntimeApi:
         self._shell_jobs_api = dict(shell_jobs_api or {})
         self._shell_job_service = ShellJobService(job_manager) if job_manager is not None else None
         self._browser = dict(browser or {})
+        self._desktop = dict(desktop or {})
         self._web_fetch = dict(web_fetch or {})
         self._spill = dict(spill or {})
         self._mcp = dict(mcp or {})
@@ -482,6 +484,9 @@ class RuntimeApi:
                 },
                 "browser": dict(self._browser),
                 "browser_enabled": bool(self._browser.get("enabled", False)),
+                "desktop": dict(self._desktop),
+                "desktop_enabled": bool(self._desktop.get("enabled", False)),
+                "desktop_backend": self._desktop.get("backend"),
                 "browser_allowed_domains": browser_domains,
                 "browser_allow_private": bool(self._browser.get("allow_private", False)),
                 "web_fetch": dict(self._web_fetch),
@@ -522,6 +527,7 @@ class RuntimeApi:
                     "shell_tools": list(self._shell_tools),
                     "shell_jobs_api": dict(self._shell_jobs_api),
                     "browser": dict(self._browser),
+                    "desktop": dict(self._desktop),
                     "web_fetch": dict(self._web_fetch),
                     "spill": dict(self._spill),
                     "mcp": dict(self._mcp),

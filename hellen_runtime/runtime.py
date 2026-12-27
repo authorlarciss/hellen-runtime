@@ -38,6 +38,7 @@ from hellen_harness.psi.contracts.beta import (
     AgentStore,
     BrowserTool,
     BwrapSandbox,
+    DesktopBackend,
     JobManager,
     LspQueryTool,
     LspServerConfig,
@@ -1140,6 +1141,26 @@ def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str
     return {"enabled": enabled, "servers": servers}
 
 
+def _resolve_desktop_backend(
+    desktop_backend: DesktopBackend | None,
+) -> DesktopBackend | None:
+    if desktop_backend is None:
+        return None
+    if not callable(getattr(desktop_backend, "list_windows", None)) or not callable(
+        getattr(desktop_backend, "screenshot", None)
+    ):
+        raise ValueError("desktop_backend must implement DesktopBackend protocol")
+    return desktop_backend
+
+
+def _desktop_metadata(backend: DesktopBackend | None) -> dict[str, object]:
+    return {
+        "enabled": backend is not None,
+        "backend": type(backend).__name__ if backend is not None else None,
+        "tools": [],
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeInfo:
     """Что shell должен знать о запущенном sidecar."""
@@ -1170,6 +1191,9 @@ class RuntimeInfo:
     shell_jobs_api: dict[str, object] = field(default_factory=dict)
     shell: dict[str, object] = field(default_factory=dict)
     browser: dict[str, object] = field(default_factory=dict)
+    desktop: dict[str, object] = field(default_factory=dict)
+    desktop_enabled: bool = False
+    desktop_backend: str | None = None
     web_fetch: dict[str, object] = field(default_factory=dict)
     web_fetch_enabled: bool = False
     web_fetch_allowed_hosts: tuple[str, ...] = ()
@@ -1226,6 +1250,7 @@ class Runtime:
         browser_allowed_domains: Sequence[str] | str | None | _Unset = _UNSET,
         browser_allow_private: bool | None = None,
         browser_tool: BrowserTool | None = None,
+        desktop_backend: DesktopBackend | None = None,
         web_allowed_hosts: Sequence[str] | str | None | _Unset = _UNSET,
         web_fetch_allowed_hosts: Sequence[str] | str | None | _Unset = _UNSET,
         web_blocked_hosts: Sequence[str] | str | None | _Unset = _UNSET,
@@ -1331,6 +1356,8 @@ class Runtime:
             "allowed_domains": list(browser_domains),
             "allow_private": resolved_browser_private,
         }
+        self._desktop_backend = _resolve_desktop_backend(desktop_backend)
+        self._desktop_metadata: dict[str, object] = _desktop_metadata(self._desktop_backend)
         self._web_fetch_config = _resolve_web_fetch_config(
             web_allowed_hosts=web_allowed_hosts,
             web_fetch_allowed_hosts=web_fetch_allowed_hosts,
@@ -1598,6 +1625,8 @@ class Runtime:
             )
         if self._browser_tool is not None:
             capabilities.append("browser")
+        if self._desktop_backend is not None:
+            capabilities.append("desktop")
         if self._web_fetch_tool is not None:
             capabilities.append("web.fetch")
         if self._mcp_adapters:
@@ -1642,6 +1671,7 @@ class Runtime:
             or self._description_generator is not None
             or self._tool_dispatcher is not None
             or self._browser_tool is not None
+            or self._desktop_backend is not None
             or bool(self._mcp_adapters)
         )
 
@@ -1673,6 +1703,7 @@ class Runtime:
             or bool(self._mcp_adapters)
             or self._lsp_tool is not None
             or self._browser_tool is not None
+            or self._desktop_backend is not None
             or self._tool_audit_sink is not None
         )
         lsp_kwargs: dict[str, Any] = {}
@@ -1699,6 +1730,7 @@ class Runtime:
             job_manager=self._shell_job_manager,
             mcp_adapters=self._mcp_adapters,
             browser_tool=self._browser_tool,
+            desktop_backend=self._desktop_backend,
             web_fetch_tool=self._web_fetch_tool,
             web_fetch_allowed_hosts=(
                 self._web_fetch_config.allowed_hosts if self._web_fetch_config.enabled else None
@@ -1817,6 +1849,12 @@ class Runtime:
                     for item in self._tools
                     if str(item.get("name", "")).startswith("browser.")
                 ]
+            if self._desktop_backend is not None:
+                self._desktop_metadata["tools"] = [
+                    str(item.get("name"))
+                    for item in self._tools
+                    if str(item.get("name", "")).startswith("desktop.")
+                ]
             if self._mcp_adapters:
                 self._mcp_metadata["tools"] = [
                     str(item.get("name"))
@@ -1864,6 +1902,7 @@ class Runtime:
                 ),
                 job_manager=self._shell_job_manager,
                 browser=self._browser_metadata,
+                desktop=self._desktop_metadata,
                 web_fetch=self._web_fetch_metadata,
                 spill=self._spill_metadata,
                 mcp=self._mcp_metadata,
@@ -1956,6 +1995,13 @@ class Runtime:
                 "tools": list(self._shell_tools_metadata),
             },
             browser=dict(self._browser_metadata),
+            desktop=dict(self._desktop_metadata),
+            desktop_enabled=bool(self._desktop_metadata.get("enabled", False)),
+            desktop_backend=(
+                str(self._desktop_metadata.get("backend"))
+                if self._desktop_metadata.get("backend") is not None
+                else None
+            ),
             web_fetch=dict(self._web_fetch_metadata),
             web_fetch_enabled=self._web_fetch_tool is not None,
             web_fetch_allowed_hosts=self._web_fetch_config.allowed_hosts,
@@ -2102,6 +2148,10 @@ class Runtime:
     @property
     def browser_tool(self) -> BrowserTool | None:
         return self._browser_tool
+
+    @property
+    def desktop_backend(self) -> DesktopBackend | None:
+        return self._desktop_backend
 
     @property
     def web_fetch_tool(self) -> WebFetchTool | None:

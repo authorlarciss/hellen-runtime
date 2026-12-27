@@ -496,6 +496,36 @@ Runtime wires a private blob-backed spill sink for truncated tool results:
 - spill blob persists across reopen; full archive step and BlobStore ref stay
   readable.
 
+## Desktop runtime backend (opt-in)
+
+`Runtime(..., desktop_backend=backend)` accepts an optional
+`DesktopBackend` protocol object (harness `hellen_harness.psi.contracts.beta`).
+It is passed to `build_runtime(desktop_backend=...)`, switching plugin mode on
+and registering the `desktop.*` tool family:
+
+```text
+desktop.list_windows   (desktop.read)
+desktop.screenshot    (desktop.read, requires_approval)
+desktop.click/type/key (desktop.input, requires_approval)
+```
+
+- default is **off**: no backend is created, `UnavailableDesktopBackend` is
+  **not** instantiated/registered, no `desktop.*` tools exist, and metadata is
+  `{"enabled": false, "backend": null, "tools": []}`; capabilities omit
+  `desktop`;
+- when configured: capabilities include `desktop`; metadata
+  `info.desktop`/`ready["desktop"]` has `enabled`, safe backend class name
+  (`backend`) and `tools` names; `info.desktop_enabled` /
+  `desktop_backend` mirror it; no backend repr/attributes/secrets are exposed;
+- screenshot returns a PNG `BlobRef` via runtime private blob store; owner is
+  scoped by `desktop_owner`/`owner` metadata or `actor:session`; approval is
+  enforced by the runtime tool dispatcher (`desktop.screenshot` and input tools
+  require approval);
+- passing `UnavailableDesktopBackend()` explicitly registers desktop tools
+  that fail closed with `desktop_unavailable`;
+- `Runtime.stop()` closes the tool registry/DesktopTool and calls backend
+  cleanup (`backend.close()`); reopen without a backend stays default off.
+
 ## MCP OAuth runtime config
 
 `mcp_servers` supports `oauth` / `oauth_config` for HTTP(S) servers (mutually
