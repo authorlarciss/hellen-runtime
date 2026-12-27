@@ -196,7 +196,11 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   aliases); list returns `compactions`/`checkpoints`/`items`;
 - capabilities include `sessions.compactions`; checkpoints persist in archive
   across reopen and are consumed by harness context (non-sealed/non-active/
-  stale checkpoints fall back to raw history).
+  stale checkpoints fall back to raw history);
+- successful POST publishes runtime event `session.compaction.created` via
+  existing event bus with safe payload `session_id`, `id`, `owner`, `status`,
+  `sealed`, `turn_ids`, `tip`, `source_hash` (no compaction text); SSE clients
+  receive it on `/api/v1/events`; failed POST emits no event.
 
 ## Range/owner dynamic summaries
 

@@ -579,6 +579,19 @@ class SessionServiceApi:
         except ValueError as error:
             raise SessionApiError(str(error), code="bad_request", status=400) from error
         result_payload = _compaction_payload(checkpoint)
+        await self._emit(
+            "session.compaction.created",
+            {
+                "session_id": session_id,
+                "id": str(checkpoint.id),
+                "owner": str(checkpoint.owner),
+                "status": checkpoint.status.value,
+                "sealed": checkpoint.sealed,
+                "turn_ids": [str(turn_id) for turn_id in checkpoint.turn_ids],
+                "tip": str(checkpoint.tip) if checkpoint.tip is not None else None,
+                "source_hash": checkpoint.source_hash,
+            },
+        )
         return {
             **result_payload,
             "checkpoint": result_payload,
