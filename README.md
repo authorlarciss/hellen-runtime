@@ -763,12 +763,35 @@ uv run python -m hellen_runtime \
 - `HELLEN_SHELL_SANDBOX` / `--shell-sandbox`: `off` (default) или `bwrap`;
 - `HELLEN_SHELL_ROOT` / `--shell-root`: optional workspace root;
 - `off`/`none`/`false`/`0` отключает sandbox;
-- при `bwrap` runtime создаёт `BwrapSandbox` и проверяет readiness probe
-  при `start()`; недоступный/непрошедший probe sandbox завершает start
-  fail-closed с `ShellConfigError` (`sandbox_unavailable`);
-- при успешном старте `shell.exec` появляется в `tools` и capabilities,
-  metadata `shell_sandbox`/`shell_root` доступна в `RuntimeInfo`, ready JSON,
-  `/api/v1/capabilities` и `config`; секреты не логируются.
+- shell controls:
+  - `HELLEN_SHELL_MODE` / `--shell-mode` / `Runtime(shell_sandbox_mode=...)`:
+    `read-only|workspace-write|danger-full-access`, default `workspace-write`;
+  - `HELLEN_SHELL_ALLOW_DANGER_FULL_ACCESS` /
+    `--shell-allow-danger-full-access` (есть
+    `--no-shell-allow-danger-full-access`) /
+    `Runtime(shell_allow_danger_full_access=...)`: explicit bool, default
+    `false`; `danger-full-access` без явного opt-in fail-closed
+    (`danger_full_access_denied` / `SandboxDangerFullAccessError`);
+  - `HELLEN_SHELL_RLIMITS` JSON-объект (`cpu`/`as`/`as_mb`/`nproc`/`nofile`)
+    или separate env `HELLEN_SHELL_RLIMIT_CPU/AS/NPROC/NOFILE` (также
+    `HELLEN_SHELL_RLIMITS_*` / `HELLEN_SHELL_CPU/AS/NPROC/NOFILE`) /
+    `--shell-rlimits JSON` / `Runtime(shell_rlimits=...)`; default
+    `SandboxRlimits` (cpu=30s, as=1GiB, nproc=256, nofile=256); invalid
+    JSON/types/values → `ShellConfigError`;
+  - precedence: explicit Runtime/CLI args > env > defaults; controls
+    передаются в `build_runtime(shell_sandbox_mode=...,
+    shell_allow_danger_full_access=..., shell_rlimits=...)` (ShellExecTool /
+    ShellJobsTool) и `JobManager`/`BwrapSandbox` только при включённом shell
+    sandbox;
+- `BwrapSandbox` получает mode/allow/rlimits и проверяет readiness probe при
+  `start()`; недоступный/непрошедший probe sandbox завершает start fail-closed
+  с `ShellConfigError` (`sandbox_unavailable`);
+- при успешном старте `shell.exec` появляется в `tools` и capabilities;
+  safe metadata `shell` (`enabled/sandbox/root/mode/allow_danger_full_access/
+  rlimits/jobs/tools`) и top-level `shell_mode/shell_sandbox_mode/
+  shell_allow_danger_full_access/shell_rlimits` доступны в `RuntimeInfo`,
+  ready JSON, `/api/v1/capabilities` и `config`; секреты/command/env не
+  логируются.
 
 ## Tool result budget
 

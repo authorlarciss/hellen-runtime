@@ -25,6 +25,23 @@ def _default_data_dir() -> Path:
 _CLI_UNSET = object()
 
 
+def _parse_shell_mode_cli(raw: str) -> str:
+    text = raw.strip().lower().replace("_", "-")
+    aliases = {
+        "read-only": "read-only",
+        "readonly": "read-only",
+        "workspace-write": "workspace-write",
+        "workspace": "workspace-write",
+        "danger-full-access": "danger-full-access",
+        "danger": "danger-full-access",
+    }
+    if text in aliases:
+        return aliases[text]
+    raise argparse.ArgumentTypeError(
+        "shell mode must be read-only, workspace-write, or danger-full-access"
+    )
+
+
 def _parse_shell_sandbox_cli(raw: str) -> str:
     text = raw.strip().lower() or "off"
     if text in {"off", "none", "false", "0"}:
@@ -86,6 +103,35 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="optional workspace root for shell.exec",
+    )
+    parser.add_argument(
+        "--shell-mode",
+        "--shell-sandbox-mode",
+        dest="shell_sandbox_mode",
+        type=_parse_shell_mode_cli,
+        default=_CLI_UNSET,
+        metavar="read-only|workspace-write|danger-full-access",
+        help="shell sandbox mode (default workspace-write)",
+    )
+    parser.add_argument(
+        "--shell-allow-danger-full-access",
+        dest="shell_allow_danger_full_access",
+        action="store_true",
+        default=_CLI_UNSET,
+        help="explicit opt-in for danger-full-access shell mode (default false)",
+    )
+    parser.add_argument(
+        "--no-shell-allow-danger-full-access",
+        dest="shell_allow_danger_full_access",
+        action="store_false",
+        default=_CLI_UNSET,
+        help="explicitly deny danger-full-access shell mode",
+    )
+    parser.add_argument(
+        "--shell-rlimits",
+        default=_CLI_UNSET,
+        metavar="JSON",
+        help="shell rlimits JSON object (cpu/as/nproc/nofile)",
     )
     parser.add_argument(
         "--tool-audit-log",
@@ -172,6 +218,10 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "max_result_tokens": info.max_result_tokens,
         "shell_sandbox": info.shell_sandbox,
         "shell_root": info.shell_root,
+        "shell_mode": info.shell_mode,
+        "shell_sandbox_mode": info.shell_sandbox_mode,
+        "shell_allow_danger_full_access": info.shell_allow_danger_full_access,
+        "shell_rlimits": dict(info.shell_rlimits),
         "shell_jobs": dict(info.shell_jobs),
         "shell_tools": list(info.shell_tools),
         "shell_jobs_api": dict(info.shell_jobs_api),
@@ -230,6 +280,15 @@ async def _run(namespace: argparse.Namespace) -> int:
     shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if shell_sandbox is None or isinstance(shell_sandbox, str):
         runtime_kwargs["shell_sandbox"] = shell_sandbox
+    shell_mode = getattr(namespace, "shell_sandbox_mode", _CLI_UNSET)
+    if shell_mode is not _CLI_UNSET:
+        runtime_kwargs["shell_sandbox_mode"] = shell_mode
+    shell_danger = getattr(namespace, "shell_allow_danger_full_access", _CLI_UNSET)
+    if isinstance(shell_danger, bool):
+        runtime_kwargs["shell_allow_danger_full_access"] = shell_danger
+    shell_rlimits = getattr(namespace, "shell_rlimits", _CLI_UNSET)
+    if shell_rlimits is not _CLI_UNSET:
+        runtime_kwargs["shell_rlimits"] = shell_rlimits
     lsp_config_value = getattr(namespace, "lsp_config", _CLI_UNSET)
     if lsp_config_value is not _CLI_UNSET:
         runtime_kwargs["lsp_config"] = lsp_config_value

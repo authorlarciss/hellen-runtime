@@ -175,6 +175,14 @@ async def test_shell_sandbox_bwrap_env_registers_shell_exec_and_metadata(
             "enabled": True,
             "sandbox": "bwrap",
             "root": str(tmp_path.resolve()),
+            "mode": "workspace-write",
+            "allow_danger_full_access": False,
+            "rlimits": {
+                "cpu_seconds": 30,
+                "address_space_bytes": 1024 * 1024 * 1024,
+                "max_processes": 256,
+                "open_files": 256,
+            },
         }
         assert capabilities["config"]["shell_sandbox"] == "bwrap"
         assert capabilities["config"]["shell_root"] == str(tmp_path.resolve())

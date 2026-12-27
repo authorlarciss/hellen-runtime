@@ -35,6 +35,7 @@ from hellen_harness.psi.contracts.alpha import (
 )
 from hellen_harness.psi.contracts.beta import (
     DEFAULT_MAX_RESULT_TOKENS,
+    DEFAULT_RLIMITS,
     AgentStore,
     BrowserTool,
     BwrapSandbox,
@@ -48,11 +49,14 @@ from hellen_harness.psi.contracts.beta import (
     ModelRegistry,
     PlaywrightBrowserBackend,
     SandboxBackend,
+    SandboxMode,
+    SandboxRlimits,
     ToolAuditSink,
     ToolDescriptionGenerator,
     ToolDispatcher,
     ToolRegistry,
     WebFetchTool,
+    coerce_sandbox_mode,
 )
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
@@ -194,10 +198,158 @@ class ShellConfigError(ValueError):
     """Invalid or unavailable opt-in shell sandbox configuration."""
 
 
+def _parse_shell_env_bool(value: object, name: str, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        raise ShellConfigError(f"{name} must be a boolean")
+    text = value.strip().lower()
+    if not text:
+        return default
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ShellConfigError(f"{name} must be a boolean")
+
+
+def _resolve_shell_mode(value: object, *, env: Mapping[str, str]) -> SandboxMode:
+    if value is not _UNSET and value is not None:
+        raw: object = value
+    else:
+        raw = env.get("HELLEN_SHELL_MODE")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            raw = SandboxMode.WORKSPACE_WRITE
+    try:
+        return coerce_sandbox_mode(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as error:
+        raise ShellConfigError(f"invalid shell_sandbox_mode: {error}") from error
+
+
+def _resolve_shell_allow_danger(value: object, *, env: Mapping[str, str]) -> bool:
+    if value is not _UNSET and value is not None:
+        if not isinstance(value, bool):
+            raise ShellConfigError("shell_allow_danger_full_access must be bool")
+        return value
+    return _parse_shell_env_bool(
+        env.get("HELLEN_SHELL_ALLOW_DANGER_FULL_ACCESS"),
+        "HELLEN_SHELL_ALLOW_DANGER_FULL_ACCESS",
+        default=False,
+    )
+
+
+def _parse_rlimit_env_value(name: str, raw: str) -> int | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.lower() in {"none", "null", "off", "unlimited"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise ShellConfigError(f"{name} must be a positive integer or None") from error
+    if value < 1:
+        raise ShellConfigError(f"{name} must be a positive integer or None")
+    return value
+
+
+def _resolve_shell_rlimits(value: object, *, env: Mapping[str, str]) -> SandboxRlimits:
+    try:
+        if value is not _UNSET:
+            if isinstance(value, str):
+                return SandboxRlimits.coerce(
+                    _parse_shell_rlimits_json(value, "shell_rlimits"),
+                    default=DEFAULT_RLIMITS,
+                )
+            if value is None:
+                return SandboxRlimits.coerce(None, default=DEFAULT_RLIMITS)
+            if isinstance(value, SandboxRlimits):
+                return value
+            if isinstance(value, Mapping):
+                return SandboxRlimits.coerce(value, default=DEFAULT_RLIMITS)
+            raise ShellConfigError(
+                "shell_rlimits must be SandboxRlimits, object, JSON string, or null"
+            )
+        raw_limits: SandboxRlimits | Mapping[str, Any] | None = None
+        merged: dict[str, Any] = {}
+        has_env_limits = False
+        json_raw = env.get("HELLEN_SHELL_RLIMITS")
+        if json_raw is not None and json_raw.strip():
+            parsed = _parse_shell_rlimits_json(json_raw, "HELLEN_SHELL_RLIMITS")
+            if parsed is not None:
+                merged.update(parsed)
+                has_env_limits = True
+        for env_name, alias in (
+            ("HELLEN_SHELL_RLIMIT_CPU", "cpu"),
+            ("HELLEN_SHELL_RLIMIT_AS", "as"),
+            ("HELLEN_SHELL_RLIMIT_NPROC", "nproc"),
+            ("HELLEN_SHELL_RLIMIT_NOFILE", "nofile"),
+            ("HELLEN_SHELL_RLIMITS_CPU", "cpu"),
+            ("HELLEN_SHELL_RLIMITS_AS", "as"),
+            ("HELLEN_SHELL_RLIMITS_NPROC", "nproc"),
+            ("HELLEN_SHELL_RLIMITS_NOFILE", "nofile"),
+            ("HELLEN_SHELL_CPU", "cpu"),
+            ("HELLEN_SHELL_AS", "as"),
+            ("HELLEN_SHELL_NPROC", "nproc"),
+            ("HELLEN_SHELL_NOFILE", "nofile"),
+        ):
+            raw_text = env.get(env_name)
+            if raw_text is not None and raw_text.strip():
+                merged[alias] = _parse_rlimit_env_value(env_name, raw_text)
+                has_env_limits = True
+        if has_env_limits:
+            raw_limits = merged
+        return SandboxRlimits.coerce(raw_limits, default=DEFAULT_RLIMITS)
+    except ShellConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ShellConfigError(f"invalid shell_rlimits: {error}") from error
+
+
+def _parse_shell_rlimits_json(raw: str, label: str) -> dict[str, object] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ShellConfigError(f"{label} must be valid JSON object") from error
+    if parsed is None:
+        return None
+    if not isinstance(parsed, Mapping):
+        raise ShellConfigError(f"{label} must be a JSON object")
+    return {str(key): item for key, item in parsed.items()}
+
+
+def _make_bwrap_sandbox(
+    mode: SandboxMode,
+    allow_danger_full_access: bool,
+    rlimits: SandboxRlimits,
+) -> BwrapSandbox:
+    kwargs: dict[str, object] = {
+        "mode": mode,
+        "allow_danger_full_access": allow_danger_full_access,
+        "rlimits": rlimits,
+    }
+    try:
+        signature = inspect.signature(BwrapSandbox)
+    except (TypeError, ValueError):
+        return BwrapSandbox()
+    parameters = signature.parameters
+    if not any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+        kwargs = {key: val for key, val in kwargs.items() if key in parameters}
+    return BwrapSandbox(**kwargs)  # type: ignore[arg-type]
+
+
 def _resolve_shell_sandbox(
     value: object,
     *,
     env: Mapping[str, str],
+    mode: SandboxMode = SandboxMode.WORKSPACE_WRITE,
+    allow_danger_full_access: bool = False,
+    rlimits: SandboxRlimits = DEFAULT_RLIMITS,
 ) -> tuple[SandboxBackend | None, str | None]:
     raw: object = value
     configured_mode: str | None = None
@@ -215,7 +367,10 @@ def _resolve_shell_sandbox(
     if configured_mode in {"off", "none", "false", "0"}:
         return None, None
     if configured_mode == "bwrap":
-        return BwrapSandbox(), "bwrap"
+        return (
+            _make_bwrap_sandbox(mode, allow_danger_full_access, rlimits),
+            "bwrap",
+        )
     raise ShellConfigError("HELLEN_SHELL_SANDBOX/shell_sandbox must be 'off' or 'bwrap'")
 
 
@@ -1186,6 +1341,10 @@ class RuntimeInfo:
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
+    shell_mode: str = "workspace-write"
+    shell_sandbox_mode: str = "workspace-write"
+    shell_allow_danger_full_access: bool = False
+    shell_rlimits: dict[str, int | None] = field(default_factory=dict)
     shell_jobs: dict[str, object] = field(default_factory=dict)
     shell_tools: tuple[str, ...] = ()
     shell_jobs_api: dict[str, object] = field(default_factory=dict)
@@ -1247,6 +1406,9 @@ class Runtime:
         max_result_tokens: int | None | _Unset = _UNSET,
         shell_sandbox: str | SandboxBackend | None | _Unset = _UNSET,
         shell_root: Path | str | None = None,
+        shell_sandbox_mode: SandboxMode | str | None | _Unset = _UNSET,
+        shell_allow_danger_full_access: bool | None | _Unset = _UNSET,
+        shell_rlimits: SandboxRlimits | Mapping[str, object] | str | None | _Unset = _UNSET,
         browser_allowed_domains: Sequence[str] | str | None | _Unset = _UNSET,
         browser_allow_private: bool | None = None,
         browser_tool: BrowserTool | None = None,
@@ -1298,9 +1460,19 @@ class Runtime:
             max_invocation_hops,
             self._max_agent_depth,
         )
+        self._shell_mode = _resolve_shell_mode(shell_sandbox_mode, env=os.environ)
+        self._shell_allow_danger_full_access = _resolve_shell_allow_danger(
+            shell_allow_danger_full_access,
+            env=os.environ,
+        )
+        self._shell_rlimits = _resolve_shell_rlimits(shell_rlimits, env=os.environ)
+        self._shell_rlimits_metadata: dict[str, int | None] = self._shell_rlimits.to_dict()
         self._shell_sandbox_backend, self._shell_sandbox_name = _resolve_shell_sandbox(
             shell_sandbox,
             env=os.environ,
+            mode=self._shell_mode,
+            allow_danger_full_access=self._shell_allow_danger_full_access,
+            rlimits=self._shell_rlimits,
         )
         self._shell_root = _resolve_shell_root(shell_root, env=os.environ)
         self._shell_job_manager: JobManager | None = None
@@ -1308,6 +1480,9 @@ class Runtime:
             self._shell_job_manager = JobManager(
                 self._shell_root,
                 sandbox=self._shell_sandbox_backend,
+                mode=self._shell_mode,
+                allow_danger_full_access=self._shell_allow_danger_full_access,
+                rlimits=self._shell_rlimits,
             )
         self._shell_jobs_metadata: dict[str, object] = {
             "enabled": self._shell_job_manager is not None,
@@ -1706,6 +1881,13 @@ class Runtime:
             or self._desktop_backend is not None
             or self._tool_audit_sink is not None
         )
+        shell_config_kwargs: dict[str, Any] = {}
+        if self._shell_sandbox_backend is not None:
+            shell_config_kwargs = {
+                "shell_sandbox_mode": self._shell_mode,
+                "shell_allow_danger_full_access": self._shell_allow_danger_full_access,
+                "shell_rlimits": self._shell_rlimits,
+            }
         lsp_kwargs: dict[str, Any] = {}
         if self._lsp_tool is not None:
             if self._lsp_source == "lsp_server":
@@ -1748,6 +1930,7 @@ class Runtime:
             ),
             participant_invoke_requires_approval=False,
             discover_plugins=self._responder is None,
+            **shell_config_kwargs,
             **lsp_kwargs,
         )
         if agent.tool_loop is not None:
@@ -1897,6 +2080,9 @@ class Runtime:
                 shell_root=str(self._shell_root) if self._shell_root is not None else None,
                 shell_jobs=self._shell_jobs_metadata,
                 shell_tools=self._shell_tools_metadata,
+                shell_mode=self._shell_mode.value,
+                shell_allow_danger_full_access=self._shell_allow_danger_full_access,
+                shell_rlimits=self._shell_rlimits_metadata,
                 shell_jobs_api=shell_jobs_api_metadata(
                     enabled=self._shell_job_manager is not None,
                 ),
@@ -1982,6 +2168,10 @@ class Runtime:
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,
+            shell_mode=self._shell_mode.value,
+            shell_sandbox_mode=self._shell_mode.value,
+            shell_allow_danger_full_access=self._shell_allow_danger_full_access,
+            shell_rlimits=dict(self._shell_rlimits_metadata),
             shell_jobs=dict(self._shell_jobs_metadata),
             shell_tools=self._shell_tools_metadata,
             shell_jobs_api=shell_jobs_api_metadata(
@@ -1991,6 +2181,9 @@ class Runtime:
                 "enabled": self._shell_sandbox_name is not None,
                 "sandbox": self._shell_sandbox_name,
                 "root": (str(self._shell_root) if self._shell_root is not None else None),
+                "mode": self._shell_mode.value,
+                "allow_danger_full_access": self._shell_allow_danger_full_access,
+                "rlimits": dict(self._shell_rlimits_metadata),
                 "jobs": dict(self._shell_jobs_metadata),
                 "tools": list(self._shell_tools_metadata),
             },
@@ -2136,6 +2329,22 @@ class Runtime:
     @property
     def shell_root(self) -> Path | None:
         return self._shell_root
+
+    @property
+    def shell_mode(self) -> str:
+        return self._shell_mode.value
+
+    @property
+    def shell_sandbox_mode(self) -> str:
+        return self._shell_mode.value
+
+    @property
+    def shell_allow_danger_full_access(self) -> bool:
+        return self._shell_allow_danger_full_access
+
+    @property
+    def shell_rlimits(self) -> SandboxRlimits:
+        return self._shell_rlimits
 
     @property
     def shell_job_manager(self) -> JobManager | None:

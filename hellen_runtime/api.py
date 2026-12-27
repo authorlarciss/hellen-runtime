@@ -122,6 +122,9 @@ class RuntimeApi:
         max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         shell_sandbox: str | None = None,
         shell_root: str | None = None,
+        shell_mode: str = "workspace-write",
+        shell_allow_danger_full_access: bool = False,
+        shell_rlimits: Mapping[str, object] | None = None,
         shell_jobs: Mapping[str, object] | None = None,
         shell_tools: Sequence[str] | None = None,
         shell_jobs_api: Mapping[str, object] | None = None,
@@ -156,6 +159,9 @@ class RuntimeApi:
         self._max_result_tokens = max_result_tokens
         self._shell_sandbox = shell_sandbox
         self._shell_root = shell_root
+        self._shell_mode = shell_mode
+        self._shell_allow_danger_full_access = shell_allow_danger_full_access
+        self._shell_rlimits = dict(shell_rlimits or {})
         self._shell_jobs = dict(shell_jobs or {})
         self._shell_tools = tuple(shell_tools or ())
         self._shell_jobs_api = dict(shell_jobs_api or {})
@@ -474,6 +480,10 @@ class RuntimeApi:
                 "max_result_tokens": self._max_result_tokens,
                 "shell_sandbox": self._shell_sandbox,
                 "shell_root": self._shell_root,
+                "shell_mode": self._shell_mode,
+                "shell_sandbox_mode": self._shell_mode,
+                "shell_allow_danger_full_access": self._shell_allow_danger_full_access,
+                "shell_rlimits": dict(self._shell_rlimits),
                 "shell_jobs": dict(self._shell_jobs),
                 "shell_tools": list(self._shell_tools),
                 "shell_jobs_api": dict(self._shell_jobs_api),
@@ -481,6 +491,9 @@ class RuntimeApi:
                     "enabled": self._shell_sandbox is not None,
                     "sandbox": self._shell_sandbox,
                     "root": self._shell_root,
+                    "mode": self._shell_mode,
+                    "allow_danger_full_access": self._shell_allow_danger_full_access,
+                    "rlimits": dict(self._shell_rlimits),
                 },
                 "browser": dict(self._browser),
                 "browser_enabled": bool(self._browser.get("enabled", False)),
@@ -523,6 +536,18 @@ class RuntimeApi:
                     "max_result_tokens": self._max_result_tokens,
                     "shell_sandbox": self._shell_sandbox,
                     "shell_root": self._shell_root,
+                    "shell_mode": self._shell_mode,
+                    "shell_sandbox_mode": self._shell_mode,
+                    "shell_allow_danger_full_access": self._shell_allow_danger_full_access,
+                    "shell_rlimits": dict(self._shell_rlimits),
+                    "shell": {
+                        "enabled": self._shell_sandbox is not None,
+                        "sandbox": self._shell_sandbox,
+                        "root": self._shell_root,
+                        "mode": self._shell_mode,
+                        "allow_danger_full_access": self._shell_allow_danger_full_access,
+                        "rlimits": dict(self._shell_rlimits),
+                    },
                     "shell_jobs": dict(self._shell_jobs),
                     "shell_tools": list(self._shell_tools),
                     "shell_jobs_api": dict(self._shell_jobs_api),
