@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from hellen_harness.psi.contracts.beta import DEFAULT_MAX_RESULT_TOKENS
+
 from hellen_runtime.description_config import (
     DEFAULT_DESCRIPTION_MAX_CHARS,
     DEFAULT_DESCRIPTION_TIMEOUT,
@@ -46,6 +48,7 @@ SETTINGS_FIELDS = frozenset(
         "dyn_summary_model",
         "dyn_summary_max_chars",
         "dyn_summary_timeout",
+        "tool_max_result_tokens",
     }
 )
 
@@ -81,6 +84,7 @@ class ModelSettings:
     dyn_summary_model: str | None = None
     dyn_summary_max_chars: int = DEFAULT_DYN_SUMMARY_MAX_CHARS
     dyn_summary_timeout: float = DEFAULT_DYN_SUMMARY_TIMEOUT_S
+    tool_max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
 
     @property
     def configured(self) -> bool:
@@ -110,6 +114,7 @@ class ModelSettings:
             "dyn_summary_model": self.dyn_summary_model,
             "dyn_summary_max_chars": self.dyn_summary_max_chars,
             "dyn_summary_timeout": self.dyn_summary_timeout,
+            "tool_max_result_tokens": self.tool_max_result_tokens,
         }
 
     @classmethod
@@ -139,10 +144,14 @@ class ModelSettings:
                 and not (isinstance(raw_dyn_model, str) and not raw_dyn_model.strip())
             )
             if not (
-                ("url" in payload and "model" in payload) or has_description or has_dyn_summary
+                ("url" in payload and "model" in payload)
+                or has_description
+                or has_dyn_summary
+                or "tool_max_result_tokens" in payload
             ):
                 raise ModelSettingsError(
-                    "url and model are required, or description_model or dyn_summary_model"
+                    "url and model are required, or description_model, "
+                    "dyn_summary_model, or tool_max_result_tokens"
                 )
         raw_url = payload.get("url", base.url if base is not None else None)
         raw_model = payload.get("model", base.model if base is not None else None)
@@ -218,6 +227,11 @@ class ModelSettings:
             raw_dyn_timeout,
             "dyn_summary_timeout",
         )
+        raw_tool_max = payload.get(
+            "tool_max_result_tokens",
+            base.tool_max_result_tokens if base is not None else DEFAULT_MAX_RESULT_TOKENS,
+        )
+        tool_max_result_tokens = _parse_tool_max_result_tokens(raw_tool_max)
         return cls(
             url=url,
             model=model,
@@ -233,6 +247,7 @@ class ModelSettings:
             dyn_summary_model=dyn_summary_model,
             dyn_summary_max_chars=dyn_summary_max_chars,
             dyn_summary_timeout=dyn_summary_timeout,
+            tool_max_result_tokens=tool_max_result_tokens,
         )
 
 
@@ -341,6 +356,7 @@ def _safe_payload(
         "dyn_summary_max_chars": display.dyn_summary_max_chars,
         "dyn_summary_timeout": display.dyn_summary_timeout,
         "dyn_summary_configured": bool(display.dyn_summary_model),
+        "tool_max_result_tokens": display.tool_max_result_tokens,
         "saved": saved,
         "applied": not restart_required,
         "restart_required": restart_required,
@@ -363,6 +379,7 @@ def _same_settings(left: ModelSettings, right: ModelConfig) -> bool:
         and left.dyn_summary_model == right.dyn_summary_model
         and left.dyn_summary_max_chars == right.dyn_summary_max_chars
         and left.dyn_summary_timeout == right.dyn_summary_timeout
+        and left.tool_max_result_tokens == right.tool_max_result_tokens
     )
 
 
@@ -404,6 +421,23 @@ def _optional_text(value: object, name: str) -> str | None:
         raise ModelSettingsError(f"{name} must be a string or null")
     text = value.strip()
     return text or None
+
+
+def _parse_tool_max_result_tokens(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"", "off", "none", "null"}:
+            return None
+        raise ModelSettingsError(
+            "tool_max_result_tokens must be a positive integer, 'off', or null"
+        )
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ModelSettingsError(
+            "tool_max_result_tokens must be a positive integer, 'off', or null"
+        )
+    return value
 
 
 def _positive_finite(value: object, name: str) -> float:

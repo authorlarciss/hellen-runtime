@@ -93,7 +93,7 @@ from hellen_runtime.invocations import (
 )
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
-from hellen_runtime.model_settings import ModelSettingsStore
+from hellen_runtime.model_settings import ModelSettings, ModelSettingsStore
 from hellen_runtime.shell_jobs import shell_jobs_api_metadata
 from hellen_runtime.spill import RuntimeSpillSink, spill_metadata
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
@@ -152,26 +152,39 @@ def _resolve_max_invocation_hops(value: object, fallback: int | None) -> int:
     return resolved
 
 
-def _resolve_max_result_tokens(value: object) -> int | None:
+def _resolve_max_result_tokens(
+    value: object,
+    *,
+    env: Mapping[str, str] | None = None,
+    settings: ModelSettings | None = None,
+) -> int | None:
     if value is not _UNSET:
         if value is None:
             return None
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("max_result_tokens must be a positive integer or None")
         return value
-    raw = os.environ.get("HELLEN_TOOL_MAX_RESULT_TOKENS")
-    if raw is None or not raw.strip():
-        return DEFAULT_MAX_RESULT_TOKENS
-    text = raw.strip()
-    if text.lower() in {"none", "null", "off"}:
-        return None
-    try:
-        parsed = int(text)
-    except ValueError as error:
-        raise ValueError("max_result_tokens must be a positive integer or None") from error
-    if parsed < 1:
-        raise ValueError("max_result_tokens must be a positive integer or None")
-    return parsed
+    source_env = os.environ if env is None else env
+    raw = source_env.get("HELLEN_TOOL_MAX_RESULT_TOKENS")
+    if raw is not None and raw.strip():
+        text = raw.strip()
+        if text.lower() in {"none", "null", "off"}:
+            return None
+        try:
+            parsed = int(text)
+        except ValueError as error:
+            raise ValueError("max_result_tokens must be a positive integer or None") from error
+        if parsed < 1:
+            raise ValueError("max_result_tokens must be a positive integer or None")
+        return parsed
+    if settings is not None:
+        stored = settings.tool_max_result_tokens
+        if stored is None:
+            return None
+        if isinstance(stored, bool) or not isinstance(stored, int) or stored < 1:
+            raise ValueError("max_result_tokens must be a positive integer or None")
+        return stored
+    return DEFAULT_MAX_RESULT_TOKENS
 
 
 class ShellConfigError(ValueError):
@@ -1052,7 +1065,6 @@ class Runtime:
             max_invocation_hops,
             self._max_agent_depth,
         )
-        self._max_result_tokens = _resolve_max_result_tokens(max_result_tokens)
         self._shell_sandbox_backend, self._shell_sandbox_name = _resolve_shell_sandbox(
             shell_sandbox,
             env=os.environ,
@@ -1212,6 +1224,11 @@ class Runtime:
                 self._image_backend = self._image_config.make_backend()
         self._model_settings_store = ModelSettingsStore(self.data_dir)
         file_model_settings = self._model_settings_store.load()
+        self._max_result_tokens = _resolve_max_result_tokens(
+            max_result_tokens,
+            env=os.environ,
+            settings=file_model_settings,
+        )
         self._model_config = ModelConfig.from_sources(
             os.environ,
             settings=file_model_settings,
@@ -1233,6 +1250,7 @@ class Runtime:
             dyn_summary_max_chars=dyn_summary_max_chars,
             dyn_summary_timeout=dyn_summary_timeout,
             dyn_summary_timeout_s=dyn_generator_timeout_s,
+            tool_max_result_tokens=self._max_result_tokens,
         )
         self._model_provider: IModelProvider | None = model_provider
         if self._model_provider is None and self._model_config.configured:

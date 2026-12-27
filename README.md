@@ -752,5 +752,21 @@ clear (`null`/`""` для модели с сохранением max/time); из
 ошибкой конфигурации; явный валидный Runtime arg может переопределить
 сохранённую модель. Секреты (`api_key`) не попадают в safe metadata/API.
 
+Настройка `tool_max_result_tokens` также сохраняется в `model.json` и
+доступна через `GET/PUT /api/v1/model-settings`:
+
+- `tool_max_result_tokens` — nullable positive int, default `4000`;
+  `null` / `""` / `"off"` / `"none"` / `"null"` отключают лимит (off);
+- partial PUT сохраняет остальные поля; standalone PUT только этого поля
+  разрешён;
+- приоритет: явный Runtime/CLI `max_result_tokens` → env
+  `HELLEN_TOOL_MAX_RESULT_TOKENS` → `model.json` → default `4000`;
+- изменения применяются после restart (`restart_required`/`applied`);
+  effective значение отражается в `RuntimeInfo.max_result_tokens`, ready JSON,
+  `/api/v1/capabilities`/`config`, а также в `ToolLoop.max_result_tokens` и
+  spill sink (off/None отключает spill);
+- invalid значения (0,负数, bool, float, неизвестные строки) → 400
+  `bad_request`; безопасная metadata не содержит `api_key`.
+
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.

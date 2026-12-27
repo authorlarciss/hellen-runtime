@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from hellen_harness.psi.contracts.alpha import IModelProvider
+from hellen_harness.psi.contracts.beta import DEFAULT_MAX_RESULT_TOKENS
 from hellen_harness.psi.contracts.delta import AgentResolver
 from hellen_storage.psi.contracts.alpha import IBlobStore
 
@@ -48,6 +49,7 @@ class ModelConfig:
     dyn_summary_model: str | None = None
     dyn_summary_max_chars: int = DEFAULT_DYN_SUMMARY_MAX_CHARS
     dyn_summary_timeout: float = DEFAULT_DYN_SUMMARY_TIMEOUT_S
+    tool_max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
 
     @property
     def configured(self) -> bool:
@@ -76,6 +78,7 @@ class ModelConfig:
         dyn_summary_max_chars: int | None = None,
         dyn_summary_timeout: float | None = None,
         dyn_summary_timeout_s: float | None = None,
+        tool_max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS,
         settings: ModelSettings | None = None,
     ) -> ModelConfig:
         description = DescriptionConfig.from_sources(
@@ -93,6 +96,12 @@ class ModelConfig:
             dyn_summary_timeout_s=dyn_summary_timeout_s,
             settings=settings,
         )
+        if tool_max_result_tokens is not None and (
+            isinstance(tool_max_result_tokens, bool)
+            or not isinstance(tool_max_result_tokens, int)
+            or tool_max_result_tokens < 1
+        ):
+            raise ValueError("max_result_tokens must be a positive integer or None")
         raw_url = _pick(
             model_url,
             _env_value(env, "HELLEN_MODEL_URL"),
@@ -115,6 +124,7 @@ class ModelConfig:
                 dyn_summary_model=dyn_summary.model,
                 dyn_summary_max_chars=dyn_summary.max_chars,
                 dyn_summary_timeout=dyn_summary.timeout_s,
+                tool_max_result_tokens=tool_max_result_tokens,
             )
         raw_key = _pick(
             api_key,
@@ -176,6 +186,7 @@ class ModelConfig:
             dyn_summary_model=dyn_summary.model,
             dyn_summary_max_chars=dyn_summary.max_chars,
             dyn_summary_timeout=dyn_summary.timeout_s,
+            tool_max_result_tokens=tool_max_result_tokens,
         )
 
     def make_provider(self, *, blob_store: IBlobStore | None = None) -> IModelProvider:
