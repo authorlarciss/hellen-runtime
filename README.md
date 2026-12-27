@@ -398,12 +398,22 @@ MCP servers are also opt-in and configured through Runtime arg or env
 ]
 ```
 
-- `Runtime(..., mcp_servers=[...] or "/path/to/mcp.json")`;
+- `Runtime(..., mcp_servers=[...] or "/path/to/mcp.json")` accepts mappings,
+  config files/env JSON and `McpServerConfig` objects;
+- transport `stdio|http|https` (aliases `type`/`streamable-http`/...),
+  `url` or `endpoint` (required for HTTP), `headers`, `bearer_token`
+  (aliases `bearer`/`auth_token`/`token`) and `max_redirects` (0..20) are
+  supported; HTTP URLs must be absolute http(s), headers/values/tokens are
+  validated against control chars, and stdio rejects HTTP-only fields;
 - `allowed` is fail-closed: omitted/false servers are denied before process
-  spawn (`McpServerNotAllowedError`);
-- config/env values are never exposed in metadata; only safe server metadata
-  (`server_id`, `allowed`, `timeout_s`, tool names) is published;
-- `Runtime.stop()` closes MCP adapters/browser tools via registry cleanup.
+  spawn / HTTP connect (`McpServerNotAllowedError`);
+- config/env values are never exposed in metadata; safe server metadata
+  (`server_id`, `allowed`, `timeout_s`) is published for stdio, and HTTP adds
+  `transport`, sanitized `url` (query/userinfo redacted) and `max_redirects`;
+  headers/bearer tokens/env/query secrets are never published;
+- mixed stdio+HTTP configs discover and call tools; `Runtime.stop()` closes
+  MCP adapters/browser tools via registry cleanup (HTTP DELETE session, stdio
+  process termination).
 
 ## Shell sandbox (opt-in)
 

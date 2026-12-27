@@ -42,6 +42,7 @@ from hellen_runtime.model_settings import ModelSettingsError as ModelSettingsErr
 from hellen_runtime.model_settings import ModelSettingsStore as ModelSettingsStore
 from hellen_runtime.runtime import BrowserConfigError as BrowserConfigError
 from hellen_runtime.runtime import McpConfigError as McpConfigError
+from hellen_runtime.runtime import McpServerConfig as McpServerConfig
 from hellen_runtime.runtime import Runtime as Runtime
 from hellen_runtime.runtime import RuntimeInfo as RuntimeInfo
 from hellen_runtime.runtime import ShellConfigError as ShellConfigError
@@ -89,6 +90,7 @@ __all__ = [
     "ModelSettingsStore",
     "BrowserConfigError",
     "McpConfigError",
+    "McpServerConfig",
     "InboxConflictError",
     "InboxError",
     "InboxInputSource",

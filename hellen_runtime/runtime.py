@@ -289,8 +289,52 @@ _MCP_SERVER_FIELDS = frozenset(
         "trusted",
         "protocol_version",
         "protocolVersion",
+        "transport",
+        "type",
+        "url",
+        "endpoint",
+        "headers",
+        "bearer_token",
+        "bearer",
+        "auth_token",
+        "token",
+        "max_redirects",
     }
 )
+
+
+def _validate_mcp_headers(raw_headers: object) -> None:
+    if raw_headers is None:
+        return
+    if not isinstance(raw_headers, Mapping):
+        raise McpConfigError("MCP headers must be an object")
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise McpConfigError("MCP headers must map strings to strings")
+        if (
+            not key.strip()
+            or any(character.isspace() for character in key)
+            or any(character in key for character in ":\r\n\x00")
+        ):
+            raise McpConfigError(f"MCP header name is invalid: {key!r}")
+        if any(character in value for character in "\r\n\x00"):
+            raise McpConfigError(f"MCP header value for {key!r} is invalid")
+
+
+def _validate_mcp_bearer_token(data: Mapping[str, object]) -> None:
+    token_keys = ("bearer_token", "bearer", "auth_token", "token")
+    provided: list[str] = []
+    for key in token_keys:
+        if key not in data or data[key] is None:
+            continue
+        raw = data[key]
+        if not isinstance(raw, str) or not raw.strip():
+            raise McpConfigError(f"MCP {key} must be a non-empty string or null")
+        if any(character in raw for character in "\r\n\x00"):
+            raise McpConfigError(f"MCP {key} contains invalid characters")
+        provided.append(raw)
+    if len(set(provided)) > 1:
+        raise McpConfigError("MCP bearer token fields conflict")
 
 
 def _parse_env_bool(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
@@ -423,10 +467,42 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
             or float(timeout) <= 0
         ):
             raise McpConfigError("MCP timeout_s must be a positive finite number")
+    if "transport" in data and "type" in data and data.get("transport") != data.get("type"):
+        raise McpConfigError("MCP transport and type differ")
+    if "url" in data and "endpoint" in data and data.get("url") != data.get("endpoint"):
+        raise McpConfigError("MCP url and endpoint differ")
+    if "headers" in data:
+        _validate_mcp_headers(data.get("headers"))
+    _validate_mcp_bearer_token(data)
+    if "max_redirects" in data:
+        raw_redirects = data["max_redirects"]
+        if (
+            isinstance(raw_redirects, bool)
+            or not isinstance(raw_redirects, int)
+            or raw_redirects < 0
+            or raw_redirects > 20
+        ):
+            raise McpConfigError("MCP max_redirects must be an integer between 0 and 20")
     try:
-        return McpServerConfig.from_mapping(data)
+        config = McpServerConfig.from_mapping(data)
     except (TypeError, ValueError) as error:
         raise McpConfigError(f"invalid MCP server config: {error}") from error
+    has_url = data.get("url") is not None or data.get("endpoint") is not None
+    has_headers = bool(data.get("headers"))
+    has_token = any(
+        data.get(key) is not None for key in ("bearer_token", "bearer", "auth_token", "token")
+    )
+    if config.is_stdio:
+        if has_url or has_headers or has_token or "max_redirects" in data:
+            raise McpConfigError("MCP HTTP fields are not allowed for stdio transport")
+        if config.is_http:  # pragma: no cover - defensive
+            raise McpConfigError("invalid MCP transport")
+    else:
+        if config.url is None:
+            raise McpConfigError("MCP HTTP server url is required")
+        if data.get("command") is not None or "args" in data:
+            raise McpConfigError("MCP HTTP server must not specify command or args")
+    return config
 
 
 def _resolve_mcp_servers(value: object, *, env: Mapping[str, str]) -> tuple[McpServerConfig, ...]:
@@ -469,17 +545,23 @@ def _resolve_mcp_servers(value: object, *, env: Mapping[str, str]) -> tuple[McpS
 
 
 def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str, object]:
-    return {
-        "enabled": enabled,
-        "servers": [
-            {
-                "server_id": config.server_id,
-                "allowed": config.allowed is True,
-                "timeout_s": config.timeout_s,
-            }
-            for config in configs
-        ],
-    }
+    servers: list[dict[str, object]] = []
+    for config in configs:
+        entry: dict[str, object] = {
+            "server_id": config.server_id,
+            "allowed": config.allowed is True,
+            "timeout_s": config.timeout_s,
+        }
+        if config.is_http:
+            entry.update(
+                {
+                    "transport": config.transport,
+                    "url": config.safe_url,
+                    "max_redirects": config.max_redirects,
+                }
+            )
+        servers.append(entry)
+    return {"enabled": enabled, "servers": servers}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1299,6 +1381,7 @@ __all__ = [
     "BrowserConfigError",
     "JsonlToolAuditSink",
     "McpConfigError",
+    "McpServerConfig",
     "Runtime",
     "RuntimeInfo",
     "ShellConfigError",
