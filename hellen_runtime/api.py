@@ -41,6 +41,7 @@ from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.inbox import InboxInputSource, InboxRunTracker, InboxStore
+from hellen_runtime.invocations import ParticipantInvocationService
 from hellen_runtime.lease import LeaseError, SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import (
@@ -116,6 +117,7 @@ class RuntimeApi:
         inbox_store: InboxStore | None = None,
         inbox_source: InboxInputSource | None = None,
         inbox_tracker: InboxRunTracker | None = None,
+        participant_invoker: ParticipantInvocationService | None = None,
         description_generator: dict[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
@@ -140,6 +142,7 @@ class RuntimeApi:
         self._models = models
         self._tools = tools
         self._events = events or RuntimeEventBus()
+        self._participant_invoker = participant_invoker
         self._sse_heartbeat_s = sse_heartbeat_s
         if chat_stream_timeout_s <= 0:
             raise ValueError("chat_stream_timeout_s must be positive")
@@ -452,6 +455,28 @@ class RuntimeApi:
                     "description_generator": dict(self._description_generator),
                 },
             }
+
+        if path == "/api/v1/invocations":
+            if method != "GET":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_SESSIONS_READ)
+            if scope_error is not None:
+                return scope_error
+            service = self._participant_invoker
+            if service is None:
+                return 503, {
+                    "code": "participant_invocations_unavailable",
+                    "message": "participant invocations are not configured",
+                }
+            session_values = query.get("session_id")
+            status_values = query.get("status")
+            try:
+                return 200, await service.list_invocations(
+                    session_id=session_values[0] if session_values else None,
+                    status=status_values[0] if status_values else None,
+                )
+            except ValueError as error:
+                return 400, {"code": "bad_request", "message": str(error)}
 
         if path == "/api/v1/model-settings":
             return await self._route_model_settings(method, body, auth)
@@ -1250,6 +1275,24 @@ class RuntimeApi:
                     tail[1],
                     _json_body(body),
                 )
+            if tail in (["invocations"], ["participants", "invocations"]):
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                await service.get(session_id)
+                inv_service = self._participant_invoker
+                if inv_service is None:
+                    return 503, {
+                        "code": "participant_invocations_unavailable",
+                        "message": "participant invocations are not configured",
+                    }
+                status_values = query.get("status")
+                try:
+                    return 200, await inv_service.list_invocations(
+                        session_id=session_id,
+                        status=status_values[0] if status_values else None,
+                    )
+                except ValueError as error:
+                    return 400, {"code": "bad_request", "message": str(error)}
             if tail == ["participants"]:
                 if method == "GET":
                     implicit_values = query.get("include_implicit")
@@ -1282,6 +1325,21 @@ class RuntimeApi:
                         replace_all=method == "PUT",
                     )
                 return 405, {"code": "method_not_allowed"}
+            if len(tail) == 2 and tail[0] == "invocations":
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                inv_service = self._participant_invoker
+                if inv_service is None:
+                    return 503, {
+                        "code": "participant_invocations_unavailable",
+                        "message": "participant invocations are not configured",
+                    }
+                item = await inv_service.get_invocation(tail[1])
+                if item is None:
+                    return 404, {"code": "invocation_not_found"}
+                if item.get("session_id") != session_id:
+                    return 404, {"code": "invocation_not_found"}
+                return 200, item
             if tail == ["inbox"] or tail == ["messages", "inbox"]:
                 if method == "GET":
                     status_values = query.get("status")

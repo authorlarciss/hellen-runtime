@@ -71,6 +71,10 @@ from hellen_runtime.inbox import (
     InboxRunTracker,
     InboxStore,
 )
+from hellen_runtime.invocations import (
+    InvocationStore,
+    ParticipantInvocationService,
+)
 from hellen_runtime.lease import SessionLease, SessionLeaseManager
 from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettingsStore
@@ -732,6 +736,13 @@ class Runtime:
             self._inbox_store,
             tracker=self._inbox_tracker,
         )
+        self._invocation_store = InvocationStore(self.data_dir)
+        self._participant_invoker = ParticipantInvocationService(
+            self._invocation_store,
+            tracker=self._inbox_tracker,
+            events=self._events,
+            max_hops=self._max_agent_depth,
+        )
         if token_registry is not None and client_tokens is not None:
             raise ValueError("pass token_registry or client_tokens, not both")
         self.token = (
@@ -773,6 +784,7 @@ class Runtime:
             capabilities.append("tool.audit")
         capabilities.append("sessions.inbox")
         capabilities.append("sessions.participants")
+        capabilities.append("sessions.participant_invoke")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -807,6 +819,18 @@ class Runtime:
             )
             else None
         )
+        plugin_mode_without_invoker = (
+            self._responder is None
+            or self._model_provider is not None
+            or self._model_registry is not None
+            or runtime_blob_store is not None
+            or self._tool_dispatcher is not None
+            or self._description_generator is not None
+            or self._shell_sandbox_backend is not None
+            or bool(self._mcp_adapters)
+            or self._browser_tool is not None
+            or self._tool_audit_sink is not None
+        )
         agent = await build_runtime(
             ledger_root,
             model_root,
@@ -826,6 +850,10 @@ class Runtime:
             description_generator=self._description_generator,
             tool_dispatcher=self._tool_dispatcher,
             audit_sink=self._tool_audit_sink,
+            participant_invoker=(
+                self._participant_invoker if plugin_mode_without_invoker else None
+            ),
+            participant_invoke_requires_approval=False,
             discover_plugins=self._responder is None,
         )
         if agent.tool_loop is not None:
@@ -844,6 +872,8 @@ class Runtime:
             await agent.create_session("role-assistant", cwd=str(Path.home()))
         agent_store = AgentStore(archive_engine)
         await agent_store.ensure_schema()
+        self._participant_invoker.attach(agent)
+        await self._participant_invoker.start()
         return agent, leases, archive_engine, agent_store
 
     async def _check_shell_sandbox_ready(self) -> None:
@@ -938,6 +968,7 @@ class Runtime:
                 inbox_store=self._inbox_store,
                 inbox_source=self._inbox_input_source,
                 inbox_tracker=self._inbox_tracker,
+                participant_invoker=self._participant_invoker,
                 description_generator=self._description_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
@@ -1140,6 +1171,14 @@ class Runtime:
         return self._inbox_store
 
     @property
+    def invocation_store(self) -> InvocationStore:
+        return self._invocation_store
+
+    @property
+    def participant_invoker(self) -> ParticipantInvocationService:
+        return self._participant_invoker
+
+    @property
     def tool_audit_sink(self) -> ToolAuditSink | None:
         return self._tool_audit_sink
 
@@ -1170,6 +1209,9 @@ class Runtime:
             thread.join(timeout=2)
         self._servers.clear()
         self._threads.clear()
+        if self._worker is not None:
+            with contextlib.suppress(Exception):
+                self._worker.submit(self._participant_invoker.stop()).result(timeout=5)
         if self._worker is not None and self._api is not None:
             self._worker.submit(self._api.stop()).result(timeout=5)
         if self._worker is not None and self._agent is not None:
@@ -1181,6 +1223,7 @@ class Runtime:
         if self._worker is not None:
             self._worker.stop()
             self._worker = None
+        self._participant_invoker.detach()
         self._leases = None
         self._archive_engine = None
         self._agent = None

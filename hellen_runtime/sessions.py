@@ -480,7 +480,14 @@ class SessionServiceApi:
     ) -> str | None:
         if self._inbox_tracker is None:
             return None
-        return self._inbox_tracker.begin(session_id, participant_id)
+        run_id = self._inbox_tracker.try_begin(session_id, participant_id)
+        if run_id is None:
+            raise SessionApiError(
+                f"session {session_id!r} already has an active run",
+                code="session_busy",
+                status=409,
+            )
+        return run_id
 
     def _end_inbox_run(self, session_id: str, run_id: str | None) -> None:
         if self._inbox_tracker is not None and run_id is not None:

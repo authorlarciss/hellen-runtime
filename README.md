@@ -165,6 +165,38 @@ filtering: shared turns plus the selected participant's private turns (or
 shared only for `owner=shared`). Participant responses/session payloads also
 include `participants_by_id`/`by_id` maps.
 
+## Agent invocation (`agent.invoke`)
+
+Runtime wires the harness `agent.invoke` tool to a durable invocation queue and
+sequential scheduler (`ParticipantInvocationService`):
+
+- invoker validates target participant is an active agent, optional from
+  participant is active agent in the same session, and session exists;
+  disabled/unknown/loop/max-hops rejections return `ok=false` with
+  `error_code` (`participant_disabled`, `participant_not_found`,
+  `invocation_loop`, `invocation_max_hops`, ...);
+- accepted invocation is persisted atomically in
+  `<data_dir>/participant_invocations.json` and returns immediately with
+  `invocation_id`, `status=queued`, `from_participant_id`,
+  `target_participant_id`, `hop`, `chain`, `parent_invocation_id`;
+  invoker never calls `send` inside the active run lease;
+- scheduler runs one active run per session at a time, waits for the current
+  run to finish, then starts the target participant run through public
+  harness `AgentRuntime.send`, preserving shared timeline response, and
+  stores invocation/from/target/hop metadata + turn/exchange ids;
+- `running` items are requeued on Runtime reopen (crash recovery); max hops
+  follows runtime `max_agent_depth` (default cap 4);
+- API:
+  - `GET /api/v1/sessions/{id}/invocations[?status=...]`
+  - `GET /api/v1/sessions/{id}/participants/invocations`
+  - `GET /api/v1/sessions/{id}/invocations/{invocation_id}`
+  - `GET /api/v1/invocations[?session_id=...&status=...]`
+- SSE events:
+  - `session.participant.invocation.queued`
+  - `session.participant.invocation.started`
+  - `session.participant.invocation.completed`
+  - `session.participant.invocation.failed`.
+
 ## Session participants (ADR-0011)
 
 Runtime exposes archive-backed participant management (capability

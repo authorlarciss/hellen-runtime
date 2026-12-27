@@ -25,6 +25,12 @@ from hellen_runtime.inbox import InboxRunTracker as InboxRunTracker
 from hellen_runtime.inbox import InboxStatus as InboxStatus
 from hellen_runtime.inbox import InboxStore as InboxStore
 from hellen_runtime.inbox import InboxStoreError as InboxStoreError
+from hellen_runtime.invocations import InvocationRecord as InvocationRecord
+from hellen_runtime.invocations import InvocationStatus as InvocationStatus
+from hellen_runtime.invocations import InvocationStore as InvocationStore
+from hellen_runtime.invocations import InvocationStoreError as InvocationStoreError
+from hellen_runtime.invocations import ParticipantInvocationService as ParticipantInvocationService
+from hellen_runtime.invocations import ParticipantInvoker as ParticipantInvoker
 from hellen_runtime.lease import LeaseError as LeaseError
 from hellen_runtime.lease import LeaseLostError as LeaseLostError
 from hellen_runtime.lease import SessionBusyError as SessionBusyError
@@ -92,6 +98,12 @@ __all__ = [
     "InboxStatus",
     "InboxStore",
     "InboxStoreError",
+    "InvocationRecord",
+    "InvocationStatus",
+    "InvocationStore",
+    "InvocationStoreError",
+    "ParticipantInvocationService",
+    "ParticipantInvoker",
     "Runtime",
     "ShellConfigError",
     "RuntimeLeaseBackend",

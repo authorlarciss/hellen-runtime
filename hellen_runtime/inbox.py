@@ -277,34 +277,116 @@ def item_to_user_input(item: InboxItem) -> UserInputStep:
         raise InboxError(f"cannot build user input step: {error}") from error
 
 
+@dataclass(frozen=True, slots=True)
+class InboxRunContext:
+    """Active run context shared by inbox targeting and agent invocations."""
+
+    run_id: str
+    participant_id: str | None = None
+    invocation_id: str | None = None
+    hop: int = 0
+    chain: tuple[str, ...] = ()
+    parent_invocation_id: str | None = None
+    root_invocation_id: str | None = None
+
+
 class InboxRunTracker:
     """Tracks the single active agent run per session for inbox targeting."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: dict[str, tuple[str, str | None]] = {}
+        self._active: dict[str, InboxRunContext] = {}
 
-    def begin(self, session_id: str, participant_id: str | None = None) -> str:
-        run_id = f"run-{uuid.uuid4().hex}"
+    def begin(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+        *,
+        invocation_id: str | None = None,
+        hop: int = 0,
+        chain: tuple[str, ...] = (),
+        parent_invocation_id: str | None = None,
+        root_invocation_id: str | None = None,
+    ) -> str:
+        context = self._make_context(
+            participant_id=participant_id,
+            invocation_id=invocation_id,
+            hop=hop,
+            chain=chain,
+            parent_invocation_id=parent_invocation_id,
+            root_invocation_id=root_invocation_id,
+        )
         with self._lock:
-            self._active[session_id] = (run_id, participant_id)
-        return run_id
+            self._active[session_id] = context
+        return context.run_id
+
+    def try_begin(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+        *,
+        invocation_id: str | None = None,
+        hop: int = 0,
+        chain: tuple[str, ...] = (),
+        parent_invocation_id: str | None = None,
+        root_invocation_id: str | None = None,
+    ) -> str | None:
+        context = self._make_context(
+            participant_id=participant_id,
+            invocation_id=invocation_id,
+            hop=hop,
+            chain=chain,
+            parent_invocation_id=parent_invocation_id,
+            root_invocation_id=root_invocation_id,
+        )
+        with self._lock:
+            if session_id in self._active:
+                return None
+            self._active[session_id] = context
+            return context.run_id
+
+    @staticmethod
+    def _make_context(
+        *,
+        participant_id: str | None,
+        invocation_id: str | None,
+        hop: int,
+        chain: tuple[str, ...],
+        parent_invocation_id: str | None,
+        root_invocation_id: str | None,
+    ) -> InboxRunContext:
+        resolved_chain = tuple(chain)
+        if not resolved_chain and participant_id is not None:
+            resolved_chain = (participant_id,)
+        return InboxRunContext(
+            run_id=f"run-{uuid.uuid4().hex}",
+            participant_id=participant_id,
+            invocation_id=invocation_id,
+            hop=hop,
+            chain=resolved_chain,
+            parent_invocation_id=parent_invocation_id,
+            root_invocation_id=root_invocation_id,
+        )
 
     def end(self, session_id: str, run_id: str) -> None:
         with self._lock:
             current = self._active.get(session_id)
-            if current is not None and current[0] == run_id:
+            if current is not None and current.run_id == run_id:
                 self._active.pop(session_id, None)
 
     def active(self, session_id: str) -> str | None:
         with self._lock:
             current = self._active.get(session_id)
-            return None if current is None else current[0]
+            return None if current is None else current.run_id
 
     def active_participant(self, session_id: str) -> str | None:
         with self._lock:
             current = self._active.get(session_id)
-            return None if current is None else current[1]
+            return None if current is None else current.participant_id
+
+    def active_context(self, session_id: str) -> InboxRunContext | None:
+        with self._lock:
+            return self._active.get(session_id)
 
 
 class InboxStore:
@@ -926,6 +1008,7 @@ __all__ = [
     "InboxInputSource",
     "InboxItem",
     "InboxNotFoundError",
+    "InboxRunContext",
     "InboxRunTracker",
     "InboxStatus",
     "InboxStore",
