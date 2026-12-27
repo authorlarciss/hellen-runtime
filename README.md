@@ -445,6 +445,38 @@ MCP servers are also opt-in and configured through Runtime arg or env
   MCP adapters/browser tools via registry cleanup (HTTP DELETE session, stdio
   process termination).
 
+## Agents wait (interruptible)
+
+`POST /api/v1/agents/{id}/wait` supports optional flags:
+
+```json
+{
+  "timeout_ms": 5000,
+  "interruptible": true,
+  "wake_on_input": true
+}
+```
+
+- without `interruptible`/`wake_on_input` legacy behavior is preserved
+  (old response shape, harness `wait_agent` returns `AgentResult | None`);
+- with either flag the wait returns `outcome` = `completed|timeout|interrupted`
+  plus `status`, `pending`, `result`; completed returns HTTP 200, timeout and
+  interrupted return HTTP 202;
+- `wake_on_input` watches the parent session inbox/event
+  (`session.user_input.queued`) and interrupts only the wait when a new queued
+  user input appears; the subagent keeps running and repeated waits still
+  receive its eventual result; per-agent seen input ids prevent the same queued
+  input from interrupting repeated waits;
+- `timeout_ms` / `timeout_sec` / `timeout_s` / `timeout` are validated (positive,
+  capped at 60s); invalid flags/timeouts return HTTP 400 `bad_request`;
+- capabilities include `agents.wait` / `agents.wait_interruptible`; safe
+  metadata `agents_wait` and `agents.wait` appears in `RuntimeInfo`, ready JSON,
+  `/api/v1/capabilities` and agent payloads without secrets;
+- SSE publishes `agent.wait` with outcome/status/result metadata; stop resolves
+  an active interruptible wait as `completed` with `stopped` status/result;
+- completed results persist in AgentStore and reopen returns the persisted
+  result for both interruptible and legacy waits.
+
 ## Shell sandbox (opt-in)
 
 When `shell_sandbox` is enabled, `build_runtime` registers both `shell.exec`

@@ -36,6 +36,7 @@ from hellen_storage.psi.contracts.alpha import IBlobStore
 from hellen_runtime.agents import (
     AgentApiError,
     AgentService,
+    wait_metadata,
 )
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
@@ -161,7 +162,12 @@ class RuntimeApi:
         self._connections: set[asyncio.StreamWriter] = set()
         self._connection_tasks: set[asyncio.Task[None]] = set()
         self._agents = (
-            AgentService(agent_runtime, self._events, store=agent_store)
+            AgentService(
+                agent_runtime,
+                self._events,
+                store=agent_store,
+                inbox_store=inbox_store,
+            )
             if agent_runtime is not None
             else None
         )
@@ -466,6 +472,8 @@ class RuntimeApi:
                 "dyn_generator": dict(self._dyn_generator),
                 "dyn_summary_generator": dict(self._dyn_generator),
                 "dyn_summary": dict(self._dyn_generator),
+                "agents_wait": wait_metadata(),
+                "agents": {"wait": wait_metadata()},
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
                     "max_invocation_hops": self._max_invocation_hops,
@@ -483,6 +491,7 @@ class RuntimeApi:
                     "dyn_generator": dict(self._dyn_generator),
                     "dyn_summary_generator": dict(self._dyn_generator),
                     "dyn_summary": dict(self._dyn_generator),
+                    "agents_wait": wait_metadata(),
                 },
             }
 

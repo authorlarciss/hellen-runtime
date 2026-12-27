@@ -58,6 +58,7 @@ from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
 
+from hellen_runtime.agents import wait_metadata
 from hellen_runtime.api import API_VERSION, RuntimeApi
 from hellen_runtime.audit_log import (
     DEFAULT_MAX_AUDIT_BYTES,
@@ -814,6 +815,8 @@ class RuntimeInfo:
     dyn_generator: dict[str, object] = field(default_factory=dict)
     dyn_summary_generator: dict[str, object] = field(default_factory=dict)
     dyn_summary: dict[str, object] = field(default_factory=dict)
+    agents_wait: dict[str, object] = field(default_factory=dict)
+    agents: dict[str, object] = field(default_factory=dict)
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
@@ -1166,6 +1169,8 @@ class Runtime:
             "sessions.range_summaries",
             "roles",
             "agents",
+            "agents.wait",
+            "agents.wait_interruptible",
             "approvals",
             "models",
             "model.settings",
@@ -1492,6 +1497,8 @@ class Runtime:
             dyn_generator=dict(self._dyn_summary_metadata),
             dyn_summary_generator=dict(self._dyn_summary_metadata),
             dyn_summary=dict(self._dyn_summary_metadata),
+            agents_wait=wait_metadata(),
+            agents={"wait": wait_metadata()},
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,

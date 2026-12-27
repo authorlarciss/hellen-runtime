@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +15,8 @@ from hellen_harness.psi.contracts.alpha import (
     AgentRecordData,
     AgentResult,
     AgentStatus,
+    AgentWaitOutcome,
+    AgentWaitResult,
     ReviewReport,
     ReviewRequest,
     Session,
@@ -23,10 +27,26 @@ from hellen_harness.psi.contracts.alpha import (
 from hellen_harness.psi.contracts.beta import AgentStore
 from hellen_harness.psi.core import AgentRuntime
 
-from hellen_runtime.events import RuntimeEventBus
+from hellen_runtime.events import RuntimeEventBus, Subscription
+from hellen_runtime.inbox import InboxStatus, InboxStore
 
 MAX_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_SECONDS = 30.0
+_PENDING_STATUSES = frozenset({AgentStatus.STARTING, AgentStatus.RUNNING, AgentStatus.WAITING})
+_TERMINAL_STATUSES = frozenset({AgentStatus.DONE, AgentStatus.FAILED, AgentStatus.STOPPED})
+
+
+def wait_metadata() -> dict[str, object]:
+    """Safe metadata describing interruptible wait support."""
+    return {
+        "interruptible": True,
+        "wake_on_input": True,
+        "legacy_compatible": True,
+        "outcomes": ["completed", "timeout", "interrupted"],
+        "default_wait_seconds": DEFAULT_WAIT_SECONDS,
+        "max_wait_seconds": MAX_WAIT_SECONDS,
+        "wake_source": "parent_session_inbox",
+    }
 
 
 class AgentApiError(Exception):
@@ -92,11 +112,17 @@ class AgentService:
         runtime: AgentRuntime,
         event_bus: RuntimeEventBus | None = None,
         store: AgentStore | None = None,
+        inbox_store: InboxStore | None = None,
     ) -> None:
         self._runtime = runtime
         self._events = event_bus
         self._store = store
+        self._inbox_store = inbox_store
         self._records: dict[str, AgentRecord] = {}
+        self._seen_wake_inputs: dict[str, set[str]] = {}
+
+    def metadata(self) -> dict[str, object]:
+        return {"wait": wait_metadata()}
 
     async def load(self) -> None:
         """Загрузить checkpoint'ы при старте; stale running → stopped."""
@@ -153,6 +179,7 @@ class AgentService:
             "messages": items,
             "result": _result_payload(record.result),
             "report": _report_payload(record.report),
+            "wait": wait_metadata(),
             "created_at": None if record.created_at is None else record.created_at.isoformat(),
             "updated_at": None if record.updated_at is None else record.updated_at.isoformat(),
         }
@@ -265,7 +292,21 @@ class AgentService:
         self, agent_id: str, payload: dict[str, object]
     ) -> tuple[int, dict[str, object]]:
         record = await self._get(agent_id)
+        interruptible, wake_on_input = _wait_mode(payload)
         timeout_s = _timeout_seconds(payload)
+        if not interruptible:
+            return await self._legacy_wait(record, timeout_s)
+        return await self._interruptible_wait(
+            record,
+            timeout_s,
+            wake_on_input=wake_on_input,
+        )
+
+    async def _legacy_wait(
+        self,
+        record: AgentRecord,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, object]]:
         try:
             result = await self._runtime.wait_agent(record.agent_id, timeout_s=timeout_s)
         except KeyError:
@@ -295,6 +336,401 @@ class AgentService:
             "pending": False,
             "result": _result_payload(result),
         }
+
+    async def _interruptible_wait(
+        self,
+        record: AgentRecord,
+        timeout_s: float,
+        *,
+        wake_on_input: bool,
+    ) -> tuple[int, dict[str, object]]:
+        if record.status in _TERMINAL_STATUSES and record.result is not None:
+            response = _interruptible_wait_response(
+                record,
+                AgentWaitOutcome.COMPLETED,
+                record.status,
+                record.result,
+                wake_on_input=wake_on_input,
+            )
+            await self._emit_wait(record, response)
+            return 200, response
+
+        wake_event: asyncio.Event | None = None
+        subscription: Subscription | None = None
+        listener: asyncio.Task[None] | None = None
+        if wake_on_input:
+            (
+                wake_event,
+                subscription,
+                listener,
+            ) = await self._start_input_wake(record)
+        try:
+            try:
+                wait_result = await self._runtime_wait_interruptible(
+                    record,
+                    timeout_s,
+                    wake_event,
+                )
+            except KeyError:
+                if record.result is not None:
+                    response = _interruptible_wait_response(
+                        record,
+                        AgentWaitOutcome.COMPLETED,
+                        record.status,
+                        record.result,
+                        wake_on_input=wake_on_input,
+                    )
+                    await self._emit_wait(record, response)
+                    return 200, response
+                response = _interruptible_wait_response(
+                    record,
+                    AgentWaitOutcome.TIMEOUT,
+                    record.status,
+                    None,
+                    wake_on_input=wake_on_input,
+                )
+                await self._emit_wait(record, response)
+                return 202, response
+        finally:
+            await self._stop_input_wake(
+                self._events,
+                subscription,
+                listener,
+            )
+
+        outcome = wait_result.outcome
+        result = wait_result.result
+        if outcome is AgentWaitOutcome.COMPLETED:
+            if result is None:
+                result = record.result
+            if result is not None:
+                await self._record_result(record, result)
+            else:
+                await self._refresh(record)
+            status = record.status
+            response = _interruptible_wait_response(
+                record,
+                AgentWaitOutcome.COMPLETED,
+                status,
+                result,
+                wake_on_input=wake_on_input,
+            )
+            await self._emit_wait(record, response)
+            return 200, response
+        if outcome is AgentWaitOutcome.INTERRUPTED:
+            status = wait_result.status
+            if status is not None:
+                record.status = status
+            response = _interruptible_wait_response(
+                record,
+                AgentWaitOutcome.INTERRUPTED,
+                status or record.status,
+                None,
+                wake_on_input=wake_on_input,
+            )
+            await self._emit_wait(record, response)
+            return 202, response
+        await self._refresh(record)
+        if record.result is not None and record.status in _TERMINAL_STATUSES:
+            response = _interruptible_wait_response(
+                record,
+                AgentWaitOutcome.COMPLETED,
+                record.status,
+                record.result,
+                wake_on_input=wake_on_input,
+            )
+            await self._emit_wait(record, response)
+            return 200, response
+        status = wait_result.status or record.status
+        response = _interruptible_wait_response(
+            record,
+            AgentWaitOutcome.TIMEOUT,
+            status,
+            None,
+            wake_on_input=wake_on_input,
+        )
+        await self._emit_wait(record, response)
+        return 202, response
+
+    async def _runtime_wait_interruptible(
+        self,
+        record: AgentRecord,
+        timeout_s: float,
+        wake_event: asyncio.Event | None,
+    ) -> AgentWaitResult:
+        runtime = self._runtime
+        for name in ("wait_agent_interruptible", "wait_interruptible"):
+            method = getattr(runtime, name, None)
+            if not callable(method):
+                continue
+            try:
+                raw = method(
+                    record.agent_id,
+                    timeout_s=timeout_s,
+                    wake_event=wake_event,
+                )
+            except TypeError:
+                raw = method(record.agent_id, timeout_s=timeout_s)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            return self._coerce_wait_result(record, raw)
+        return await self._fallback_interruptible_wait(record, timeout_s, wake_event)
+
+    def _coerce_wait_result(
+        self,
+        record: AgentRecord,
+        raw: object,
+    ) -> AgentWaitResult:
+        if isinstance(raw, AgentWaitResult):
+            return raw
+        if isinstance(raw, AgentResult):
+            return AgentWaitResult(
+                outcome=AgentWaitOutcome.COMPLETED,
+                status=raw.status,
+                result=raw,
+                agent_id=record.agent_id,
+            )
+        outcome = getattr(raw, "outcome", None)
+        status = getattr(raw, "status", None)
+        result = getattr(raw, "result", None)
+        if outcome is not None:
+            try:
+                parsed_outcome = (
+                    outcome
+                    if isinstance(outcome, AgentWaitOutcome)
+                    else AgentWaitOutcome(str(outcome))
+                )
+                parsed_status = (
+                    status
+                    if isinstance(status, AgentStatus)
+                    else AgentStatus(str(status))
+                    if status is not None
+                    else self._agent_status(record)
+                )
+            except ValueError as error:
+                raise AgentApiError("invalid agent wait result") from error
+            return AgentWaitResult(
+                outcome=parsed_outcome,
+                status=parsed_status,
+                result=result if isinstance(result, AgentResult) else None,
+                agent_id=record.agent_id,
+            )
+        if raw is None:
+            return AgentWaitResult(
+                outcome=AgentWaitOutcome.TIMEOUT,
+                status=self._agent_status(record),
+                result=None,
+                agent_id=record.agent_id,
+            )
+        raise AgentApiError("invalid agent wait result")
+
+    async def _fallback_interruptible_wait(
+        self,
+        record: AgentRecord,
+        timeout_s: float,
+        wake_event: asyncio.Event | None,
+    ) -> AgentWaitResult:
+        runtime = self._runtime
+
+        async def call_legacy() -> object:
+            method = getattr(runtime, "wait_agent", None)
+            if not callable(method):
+                raise AgentApiError("agent runtime does not support wait")
+            raw = method(record.agent_id, timeout_s=timeout_s)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            return raw
+
+        if wake_event is None:
+            raw = await call_legacy()
+            if raw is None:
+                return AgentWaitResult(
+                    outcome=AgentWaitOutcome.TIMEOUT,
+                    status=self._agent_status(record),
+                    result=None,
+                    agent_id=record.agent_id,
+                )
+            if isinstance(raw, AgentResult):
+                return AgentWaitResult(
+                    outcome=AgentWaitOutcome.COMPLETED,
+                    status=raw.status,
+                    result=raw,
+                    agent_id=record.agent_id,
+                )
+            return self._coerce_wait_result(record, raw)
+
+        wait_task: asyncio.Task[object] = asyncio.create_task(call_legacy())
+        wake_task: asyncio.Task[bool] = asyncio.create_task(wake_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {wait_task, wake_task},
+                timeout=timeout_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if wait_task in done:
+                raw = wait_task.result()
+                if raw is None:
+                    return AgentWaitResult(
+                        outcome=AgentWaitOutcome.TIMEOUT,
+                        status=self._agent_status(record),
+                        result=None,
+                        agent_id=record.agent_id,
+                    )
+                if isinstance(raw, AgentResult):
+                    return AgentWaitResult(
+                        outcome=AgentWaitOutcome.COMPLETED,
+                        status=raw.status,
+                        result=raw,
+                        agent_id=record.agent_id,
+                    )
+                return self._coerce_wait_result(record, raw)
+            if wake_task in done:
+                return AgentWaitResult(
+                    outcome=AgentWaitOutcome.INTERRUPTED,
+                    status=self._agent_status(record),
+                    result=None,
+                    agent_id=record.agent_id,
+                )
+            return AgentWaitResult(
+                outcome=AgentWaitOutcome.TIMEOUT,
+                status=self._agent_status(record),
+                result=None,
+                agent_id=record.agent_id,
+            )
+        finally:
+            for task in (wait_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.gather(wait_task, wake_task, return_exceptions=True)
+
+    def _agent_status(self, record: AgentRecord) -> AgentStatus:
+        try:
+            return self._runtime.agent_status(record.agent_id)
+        except KeyError:
+            return record.status
+
+    async def _start_input_wake(
+        self,
+        record: AgentRecord,
+    ) -> tuple[asyncio.Event, Subscription | None, asyncio.Task[None]]:
+        wake = asyncio.Event()
+        parent_id = str(record.parent_session_id)
+        subscription: Subscription | None = None
+        if self._events is not None:
+            subscription = await self._events.subscribe()
+        seen = self._seen_wake_inputs.setdefault(record.agent_id, set())
+        queued_now = self._queued_message_ids(parent_id)
+        new_inputs = queued_now - seen
+        if new_inputs:
+            seen.update(new_inputs)
+            wake.set()
+        listener = asyncio.create_task(
+            self._watch_input(
+                parent_id,
+                wake,
+                subscription,
+                seen,
+            )
+        )
+        return wake, subscription, listener
+
+    async def _watch_input(
+        self,
+        parent_session_id: str,
+        wake: asyncio.Event,
+        subscription: Subscription | None,
+        seen: set[str],
+    ) -> None:
+        try:
+            while not wake.is_set():
+                if subscription is not None:
+                    try:
+                        event = await asyncio.wait_for(
+                            subscription.get(),
+                            timeout=0.05,
+                        )
+                    except TimeoutError:
+                        event = None
+                    if (
+                        event is not None
+                        and event.type.endswith(".queued")
+                        and self._event_matches(event.data, parent_session_id)
+                    ):
+                        message_id = event.data.get("message_id")
+                        if isinstance(message_id, str) and message_id:
+                            seen.add(message_id)
+                        seen.update(self._queued_message_ids(parent_session_id))
+                        wake.set()
+                        return
+                else:
+                    await asyncio.sleep(0.05)
+                queued = self._queued_message_ids(parent_session_id)
+                new_inputs = queued - seen
+                if new_inputs:
+                    seen.update(new_inputs)
+                    wake.set()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - wake watcher must not break wait
+            return
+
+    @staticmethod
+    def _event_matches(data: dict[str, object], parent_session_id: str) -> bool:
+        raw = data.get("session_id")
+        if raw is not None and str(raw) == parent_session_id:
+            return True
+        item = data.get("item")
+        if isinstance(item, dict):
+            raw_item = item.get("session_id")
+            if raw_item is not None and str(raw_item) == parent_session_id:
+                return True
+        return False
+
+    def _queued_message_ids(self, parent_session_id: str) -> set[str]:
+        store = self._inbox_store
+        if store is None:
+            return set()
+        try:
+            items = store.list(parent_session_id, status=InboxStatus.QUEUED)
+        except Exception:  # noqa: BLE001 - store errors do not break wait
+            return set()
+        return {item.message_id for item in items}
+
+    @staticmethod
+    async def _stop_input_wake(
+        events: RuntimeEventBus | None,
+        subscription: Subscription | None,
+        listener: asyncio.Task[None] | None,
+    ) -> None:
+        if listener is not None:
+            if not listener.done():
+                listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await listener
+        if events is not None and subscription is not None:
+            with contextlib.suppress(Exception):
+                await events.unsubscribe(subscription)
+
+    async def _emit_wait(
+        self,
+        record: AgentRecord,
+        response: dict[str, object],
+    ) -> None:
+        await self._emit(
+            "agent.wait",
+            {
+                "agent_id": record.agent_id,
+                "session_id": str(record.session_id),
+                "parent_session_id": str(record.parent_session_id),
+                "outcome": response.get("outcome"),
+                "status": response.get("status"),
+                "pending": response.get("pending"),
+                "result": response.get("result"),
+                "wake_on_input": bool(response.get("wake_on_input", False)),
+            },
+        )
 
     async def stop(self, agent_id: str) -> dict[str, object]:
         record = await self._get(agent_id)
@@ -502,6 +938,7 @@ class AgentService:
             "timeout_sec": record.timeout_sec,
             "result": _result_payload(record.result),
             "report": _report_payload(record.report),
+            "wait": wait_metadata(),
             "created_at": None if record.created_at is None else record.created_at.isoformat(),
             "updated_at": None if record.updated_at is None else record.updated_at.isoformat(),
         }
@@ -592,11 +1029,23 @@ def _optional_float(value: object, name: str) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float | str):
-        raise AgentApiError(f"{name} must be a number")
+        raise AgentApiError(f"{name} must be a number", code="bad_request")
     try:
         return float(value)
     except ValueError as error:
-        raise AgentApiError(f"{name} must be a number") from error
+        raise AgentApiError(f"{name} must be a number", code="bad_request") from error
+
+
+def _wait_mode(payload: dict[str, object]) -> tuple[bool, bool]:
+    raw_interruptible = payload.get("interruptible", False)
+    raw_wake = payload.get("wake_on_input", False)
+    if not isinstance(raw_interruptible, bool):
+        raise AgentApiError("interruptible must be bool", code="bad_request")
+    if not isinstance(raw_wake, bool):
+        raise AgentApiError("wake_on_input must be bool", code="bad_request")
+    interruptible = raw_interruptible or raw_wake
+    wake_on_input = raw_wake or raw_interruptible
+    return interruptible, wake_on_input
 
 
 def _timeout_seconds(payload: dict[str, object]) -> float:
@@ -604,15 +1053,47 @@ def _timeout_seconds(payload: dict[str, object]) -> float:
     if "timeout_ms" in payload:
         raw = payload["timeout_ms"]
         if isinstance(raw, bool) or not isinstance(raw, int | float):
-            raise AgentApiError("timeout_ms must be a number")
+            raise AgentApiError("timeout_ms must be a number", code="bad_request")
         based = float(raw) / 1000.0
-    elif "timeout_sec" in payload:
-        based = _optional_float(payload.get("timeout_sec"), "timeout_sec")
+    elif any(key in payload for key in ("timeout_sec", "timeout_s", "timeout")):
+        values: list[float | None] = []
+        for key in ("timeout_sec", "timeout_s", "timeout"):
+            if key in payload:
+                values.append(_optional_float(payload.get(key), key))
+        if len(set(values)) > 1:
+            raise AgentApiError(
+                "timeout_sec, timeout_s and timeout differ",
+                code="bad_request",
+            )
+        based = values[0] if values else None
     if based is None:
         return DEFAULT_WAIT_SECONDS
     if based <= 0:
-        raise AgentApiError("timeout must be positive")
+        raise AgentApiError("timeout must be positive", code="bad_request")
     return min(float(based), MAX_WAIT_SECONDS)
+
+
+def _interruptible_wait_response(
+    record: AgentRecord,
+    outcome: AgentWaitOutcome,
+    status: AgentStatus,
+    result: AgentResult | None,
+    *,
+    wake_on_input: bool,
+) -> dict[str, object]:
+    pending = outcome is not AgentWaitOutcome.COMPLETED and status in _PENDING_STATUSES
+    response: dict[str, object] = {
+        "agent_id": record.agent_id,
+        "outcome": outcome.value,
+        "status": status.value,
+        "pending": pending,
+        "result": _result_payload(result),
+        "interruptible": True,
+        "wake_on_input": wake_on_input,
+    }
+    if outcome is AgentWaitOutcome.INTERRUPTED:
+        response["wake_source"] = "parent_session_inbox"
+    return response
 
 
 def _result_payload(result: AgentResult | None) -> dict[str, object] | None:
@@ -650,4 +1131,5 @@ __all__ = [
     "AgentStoppedError",
     "DEFAULT_WAIT_SECONDS",
     "MAX_WAIT_SECONDS",
+    "wait_metadata",
 ]

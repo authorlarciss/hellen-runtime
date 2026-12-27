@@ -165,6 +165,8 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "dyn_generator": dict(info.dyn_generator),
         "dyn_summary_generator": dict(info.dyn_summary_generator),
         "dyn_summary": dict(info.dyn_summary),
+        "agents_wait": dict(info.agents_wait),
+        "agents": dict(info.agents),
     }
 
 
