@@ -79,14 +79,20 @@ async def _create_session(tmp_path: Path, info: Any) -> str:
     return str(created["id"])
 
 
-async def _add_participant(info: Any, sid: str, participant_id: str) -> None:
+async def _add_participant(
+    info: Any,
+    sid: str,
+    participant_id: str,
+    *,
+    kind: str = "agent",
+) -> None:
     status, _ = _request(
         info.api_url + f"/api/v1/sessions/{sid}/participants",
         method="POST",
         token=info.token,
         payload={
             "participant_id": participant_id,
-            "kind": "agent",
+            "kind": kind,
             "display_name": participant_id.title(),
         },
     )
@@ -131,6 +137,8 @@ async def test_compaction_create_list_get_owner_validation_and_reopen(
         base = info.api_url + f"/api/v1/sessions/{sid}"
         await _add_participant(info, sid, "alice")
         await _add_participant(info, sid, "bob")
+        await _add_participant(info, sid, "carol")
+        await _add_participant(info, sid, "user", kind="user")
         # Empty line cannot be compacted.
         status, empty_error = _request(
             base + "/compactions",
@@ -275,6 +283,49 @@ async def test_compaction_create_list_get_owner_validation_and_reopen(
         )
         assert status == 404
         assert missing_id["code"] == "compaction_not_found"
+
+        # Write owner must be an existing active agent; shared remains ok.
+        status, user_owner = _request(
+            base + "/compactions",
+            method="POST",
+            token=info.token,
+            payload={"text": "user owner rejected", "owner": "participant:user"},
+        )
+        assert status == 400
+        assert user_owner["code"] == "participant_not_agent"
+        status, _ = _request(
+            base + "/participants/carol",
+            method="PATCH",
+            token=info.token,
+            payload={"status": "disabled"},
+        )
+        assert status == 200
+        status, disabled_owner = _request(
+            base + "/compactions",
+            method="POST",
+            token=info.token,
+            payload={"text": "disabled owner rejected", "owner": "participant:carol"},
+        )
+        assert status == 400
+        assert disabled_owner["code"] == "participant_disabled"
+        status, shared_owner = _request(
+            base + "/compactions",
+            method="POST",
+            token=info.token,
+            payload={
+                "prefix": 2,
+                "text": "explicit shared owner",
+                "owner": "shared",
+            },
+        )
+        assert status == 201
+        assert shared_owner["checkpoint"]["owner"] == "shared"
+        status, disabled_read = _request(
+            base + "/compactions?owner=participant:carol",
+            token=info.token,
+        )
+        assert status == 200
+        assert disabled_read["compactions"] == []
 
         # Validation failures.
         invalid_payloads: list[dict[str, Any]] = [

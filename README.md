@@ -181,8 +181,10 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   `sealed` (bool, default true); alias `turn_ids` for prefix list;
 - validation: unknown fields/text/status/owner format/prefix/sealed/
   supersedes/empty line/non-prefix range → 400; unknown session → 404
-  `session_not_found`; unknown owner participant → 404
-  `participant_not_found`; unknown/wrong-owner checkpoint on GET → 404
+  `session_not_found`; write owner `participant:<id>` must be existing
+  active agent (unknown 404; user 400 `participant_not_agent`; disabled 400
+  `participant_disabled`), shared always allowed; read list/get owner
+  filters remain existence-only; unknown/wrong-owner checkpoint on GET → 404
   `compaction_not_found`; `supersedes` must exist and belong to same owner;
 - response includes `snapshot` (`line_hash`, `tip`, `context_mode`,
   `frame_id`), `turn_ids`, `source_hash`, `status`, `sealed`, `owner`,
@@ -205,8 +207,11 @@ GET  /api/v1/sessions/{id}/summaries?owner=shared|participant:<id>
   `owner`, `status`, `supersedes`; invalid fields/status/range/overlap/
   supersedes/static session → 400; unknown session → 404; unknown owner
   participant → 404 `participant_not_found`;
-- owner defaults to `shared`; participant owner must exist in session;
-  `supersedes` must exist and belong to the same owner;
+- owner defaults to `shared`; for writes `participant:<id>` must be an
+  existing active agent (unknown → 404 `participant_not_found`; user →
+  400 `participant_not_agent`; disabled → 400 `participant_disabled`);
+  read list/get filters remain existence-only and allow disabled/user
+  owners; `supersedes` must exist and belong to the same owner;
 - `GET /summaries` returns all dyn summaries; `?owner=shared` or
   `?owner=participant:<id>` filters via harness `list_dyn` exact-owner
   semantics; payload includes owner, range/coverage, status, supersedes,

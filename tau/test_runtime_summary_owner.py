@@ -82,6 +82,8 @@ async def test_range_summary_roundtrip_owner_isolation_validation_and_reopen(
         base = info.api_url + f"/api/v1/sessions/{sid}"
         await _add_participant(info, sid, "alice")
         await _add_participant(info, sid, "bob")
+        await _add_participant(info, sid, "carol")
+        await _add_participant(info, sid, "user", kind="user")
         for text in ("one", "two"):
             status, sent = _request(
                 base + "/messages",
@@ -280,6 +282,61 @@ async def test_range_summary_roundtrip_owner_isolation_validation_and_reopen(
         )
         assert status == 404
         assert missing_session_write["code"] == "session_not_found"
+
+        # Write owner must be an existing active agent; shared remains allowed.
+        status, user_owner = _request(
+            base + "/summaries/range",
+            method="POST",
+            token=info.token,
+            payload={
+                "start_turn_id": start1,
+                "end_turn_id": end1,
+                "text": "user owner rejected",
+                "owner": "participant:user",
+            },
+        )
+        assert status == 400
+        assert user_owner["code"] == "participant_not_agent"
+        status, _ = _request(
+            base + "/participants/carol",
+            method="PATCH",
+            token=info.token,
+            payload={"status": "disabled"},
+        )
+        assert status == 200
+        status, disabled_owner = _request(
+            base + "/summaries/range",
+            method="POST",
+            token=info.token,
+            payload={
+                "start_turn_id": start1,
+                "end_turn_id": end1,
+                "text": "disabled owner rejected",
+                "owner": "participant:carol",
+            },
+        )
+        assert status == 400
+        assert disabled_owner["code"] == "participant_disabled"
+        status, shared_owner = _request(
+            base + "/summaries/range",
+            method="POST",
+            token=info.token,
+            payload={
+                "start_turn_id": start2,
+                "end_turn_id": end2,
+                "text": "explicit shared owner",
+                "owner": "shared",
+            },
+        )
+        assert status == 200
+        assert shared_owner["summary"]["owner"] == "shared"
+        # Read filter remains lenient for disabled participant owners.
+        status, disabled_read = _request(
+            base + "/summaries?owner=participant:carol",
+            token=info.token,
+        )
+        assert status == 200
+        assert disabled_read["summaries"] == []
 
         # Cross-owner supersedes rejected.
         status, cross_supersedes = _request(

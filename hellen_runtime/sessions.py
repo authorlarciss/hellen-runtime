@@ -309,6 +309,8 @@ class SessionServiceApi:
         self,
         session_id: str,
         raw_owner: object,
+        *,
+        require_active_agent: bool = False,
     ) -> DynOwner | None:
         if raw_owner is None:
             return None
@@ -333,6 +335,19 @@ class SessionServiceApi:
                     code="participant_not_found",
                     status=404,
                 )
+            if require_active_agent:
+                if participant.kind is not ParticipantKind.AGENT:
+                    raise SessionApiError(
+                        f"participant {participant_id!r} is not an agent",
+                        code="participant_not_agent",
+                        status=400,
+                    )
+                if not participant.is_active:
+                    raise SessionApiError(
+                        f"participant {participant_id!r} is disabled",
+                        code="participant_disabled",
+                        status=400,
+                    )
         return owner
 
     async def list_dyn_summaries(
@@ -400,7 +415,11 @@ class SessionServiceApi:
         start_turn_id = start_values[0]
         end_turn_id = end_values[0]
         text = _required_str(payload.get("text"), "text")
-        owner = await self._parse_summary_owner(session_id, payload.get("owner"))
+        owner = await self._parse_summary_owner(
+            session_id,
+            payload.get("owner"),
+            require_active_agent=True,
+        )
         raw_status = payload.get("status", DynStatus.ACTIVE.value)
         try:
             status = DynStatus(str(raw_status))
@@ -453,7 +472,11 @@ class SessionServiceApi:
         session_id: str,
         raw_owner: object,
     ) -> DynOwner:
-        owner = await self._parse_summary_owner(session_id, raw_owner)
+        owner = await self._parse_summary_owner(
+            session_id,
+            raw_owner,
+            require_active_agent=True,
+        )
         return owner if owner is not None else DynOwner.SHARED
 
     async def create_compaction(
