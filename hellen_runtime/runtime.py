@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
@@ -566,6 +567,10 @@ _MCP_SERVER_FIELDS = frozenset(
         "tlsVerify",
         "verify_tls",
         "verifyTls",
+        "proxy_url",
+        "proxy",
+        "http_proxy",
+        "https_proxy",
         "max_redirects",
     }
 )
@@ -736,6 +741,36 @@ def _normalize_mcp_tls(data: dict[str, object]) -> tuple[bool, bool]:
     if present_tls:
         data["tls_verify"] = tls_verify
     return has_ca, tls_verify
+
+
+def _normalize_mcp_proxy(data: dict[str, object]) -> str | None:
+    keys = ("proxy_url", "proxy", "http_proxy", "https_proxy")
+    values = [data[key] for key in keys if key in data and data[key] is not None]
+    if len(values) > 1:
+        raise McpConfigError("pass one of proxy_url/proxy/http_proxy/https_proxy, not multiple")
+    proxy = values[0] if values else None
+    if proxy is not None:
+        if not isinstance(proxy, str) or not proxy.strip():
+            raise McpConfigError("MCP proxy_url must be a non-empty URL or None")
+        if any(ch in proxy for ch in "\r\n\x00") or any(ch.isspace() for ch in proxy):
+            raise McpConfigError("MCP proxy_url must not contain whitespace/control characters")
+        try:
+            parsed = urlsplit(proxy)
+        except ValueError as error:
+            raise McpConfigError("invalid MCP proxy_url") from error
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise McpConfigError("MCP proxy_url must be absolute http(s) URL")
+        try:
+            port = parsed.port
+        except ValueError as error:
+            raise McpConfigError("invalid MCP proxy_url port") from error
+        if port is not None and not 1 <= port <= 65535:
+            raise McpConfigError("MCP proxy_url port must be between 1 and 65535")
+    for key in keys:
+        data.pop(key, None)
+    if proxy is not None:
+        data["proxy_url"] = proxy
+    return proxy if isinstance(proxy, str) else None
 
 
 def _parse_env_bool(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
@@ -988,6 +1023,7 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
     _validate_mcp_bearer_token(data)
     oauth_config = _validate_mcp_oauth(data)
     has_tls, tls_verify = _normalize_mcp_tls(data)
+    proxy_url = _normalize_mcp_proxy(data)
     if "max_redirects" in data:
         raw_redirects = data["max_redirects"]
         if (
@@ -1011,6 +1047,8 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
             raise McpConfigError("MCP oauth requires http(s) transport")
         if has_tls or tls_verify is False:
             raise McpConfigError("MCP TLS options require http(s) transport")
+        if proxy_url is not None:
+            raise McpConfigError("MCP proxy options require http(s) transport")
         if has_url or has_headers or has_token or "max_redirects" in data:
             raise McpConfigError("MCP HTTP fields are not allowed for stdio transport")
         if config.is_http:  # pragma: no cover - defensive
@@ -1079,6 +1117,7 @@ def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str
                     "ca_bundle": (str(config.ca_bundle) if config.ca_bundle is not None else None),
                     "tls_verify": config.tls_verify,
                     "tls_insecure": not config.tls_verify,
+                    "proxy_url": config.safe_proxy_url,
                 }
             )
         if config.oauth is not None:
@@ -1567,6 +1606,8 @@ class Runtime:
                 capabilities.append("mcp.tls")
             if any(config.oauth is not None for config in self._mcp_configs):
                 capabilities.append("mcp.oauth")
+            if any(config.proxy_url is not None for config in self._mcp_configs):
+                capabilities.append("mcp.proxy")
         if self._lsp_tool is not None:
             capabilities.append("lsp")
             capabilities.append("lsp.query")

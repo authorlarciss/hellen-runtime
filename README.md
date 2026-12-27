@@ -562,6 +562,34 @@ are not exposed. Invalid/missing CA bundle fails closed at TLS context creation
 during MCP/OAuth discovery; a local custom CA + HTTPS OAuth MCP server works
 with `ca_bundle`.
 
+## MCP proxy runtime config
+
+Runtime `mcp_servers` supports HTTP(S) proxy fields (aliases):
+
+```json
+{
+  "server_id": "remote",
+  "transport": "https",
+  "url": "https://mcp.example/mcp",
+  "allowed": true,
+  "proxy_url": "http://user:pass@proxy.example:8080/proxy?token=..."
+}
+```
+
+Aliases `proxy`, `http_proxy`, `https_proxy` are accepted; only one proxy field
+may be set (multiple aliases, even equal, are rejected). Proxy URL must be an
+absolute `http(s)` URL without whitespace/control chars, valid port 1..65535;
+stdio + proxy is rejected (`McpConfigError`). Runtime creates `McpServerConfig`
+with `proxy_url`; harness uses absolute-form HTTP requests through the proxy
+and HTTP CONNECT tunnels for HTTPS targets (including OAuth-authenticated MCP
+servers); proxy auth is sent only as `Proxy-Authorization`.
+
+Safe HTTP server metadata includes sanitized `proxy_url` (userinfo/query
+redacted); capabilities include `mcp.proxy`. Proxy credentials/query secrets
+never appear in metadata/ready/capabilities/config repr or validation error
+messages. `Runtime.stop()` closes MCP sessions through the proxy (HTTP DELETE
+/ tunneled DELETE).
+
 ## Web fetch (opt-in)
 
 `web.fetch` is disabled by default and wired to harness `WebFetchTool` +
