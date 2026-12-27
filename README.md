@@ -492,6 +492,48 @@ Runtime wires a private blob-backed spill sink for truncated tool results:
 - spill blob persists across reopen; full archive step and BlobStore ref stay
   readable.
 
+## MCP OAuth runtime config
+
+`mcp_servers` supports `oauth` / `oauth_config` for HTTP(S) servers (mutually
+exclusive with `bearer_token` and forbidden on stdio):
+
+```json
+{
+  "server_id": "remote",
+  "transport": "http",
+  "url": "https://mcp.example/mcp",
+  "allowed": true,
+  "oauth": {
+    "client_id": "...",
+    "client_secret": "...",
+    "token_url": "https://auth.example/token",
+    "scopes": ["read"],
+    "refresh_token": "...",
+    "access_token": "...",
+    "expiry": "2030-01-01T00:00:00Z",
+    "leeway": 30,
+    "token_headers": {"X-Token-Header": "..."},
+    "grant_type": "client_credentials"
+  }
+}
+```
+
+Aliases supported: `clientId`, `clientSecret`, `tokenUrl`, `token_endpoint`,
+`tokenEndpoint`, `scope`, `refreshToken`, `accessToken`, `expires_at`,
+`expiresAt`, `tokenHeaders`, `grantType`. Config validates URLs, secrets,
+headers, scopes, leeway, expiry and grant type; alias conflicts, unknown OAuth
+fields, bearer+OAuth and stdio+OAuth are rejected (`McpConfigError`).
+
+- Runtime creates `McpOAuthConfig`/`McpServerConfig`; harness `OAuthTokenProvider`
+  fetches/refreshes tokens, retries once on MCP 401, honors expiry/leeway and
+  fails closed on token errors without retry loops;
+- secrets (`client_secret`, refresh/access tokens, token header values, token
+  URL query) never appear in safe metadata, `info.mcp`, ready/capabilities or
+  config repr; metadata exposes only safe flags (`client_auth`, `refreshable`,
+  `cached_access`, `custom_headers`), scopes, grant type and sanitized URL;
+- capabilities include `mcp.oauth` when an OAuth server is configured;
+- `Runtime.stop()` closes OAuth MCP clients/sessions (HTTP DELETE).
+
 ## Web fetch (opt-in)
 
 `web.fetch` is disabled by default and wired to harness `WebFetchTool` +

@@ -40,6 +40,7 @@ from hellen_harness.psi.contracts.beta import (
     JobManager,
     LspQueryTool,
     LspServerConfig,
+    McpOAuthConfig,
     McpServerConfig,
     McpToolAdapter,
     ModelRegistry,
@@ -555,7 +556,36 @@ _MCP_SERVER_FIELDS = frozenset(
         "bearer",
         "auth_token",
         "token",
+        "oauth",
+        "oauth_config",
         "max_redirects",
+    }
+)
+
+_MCP_OAUTH_FIELDS = frozenset(
+    {
+        "client_id",
+        "clientId",
+        "client_secret",
+        "clientSecret",
+        "token_url",
+        "tokenUrl",
+        "token_endpoint",
+        "tokenEndpoint",
+        "scopes",
+        "scope",
+        "refresh_token",
+        "refreshToken",
+        "access_token",
+        "accessToken",
+        "expiry",
+        "expires_at",
+        "expiresAt",
+        "leeway",
+        "token_headers",
+        "tokenHeaders",
+        "grant_type",
+        "grantType",
     }
 )
 
@@ -592,6 +622,72 @@ def _validate_mcp_bearer_token(data: Mapping[str, object]) -> None:
         provided.append(raw)
     if len(set(provided)) > 1:
         raise McpConfigError("MCP bearer token fields conflict")
+
+
+def _validate_mcp_oauth(data: Mapping[str, object]) -> McpOAuthConfig | None:
+    has_oauth = "oauth" in data and data.get("oauth") is not None
+    has_oauth_config = "oauth_config" in data and data.get("oauth_config") is not None
+    if has_oauth and has_oauth_config and data.get("oauth") != data.get("oauth_config"):
+        raise McpConfigError("MCP oauth and oauth_config differ")
+    raw = data.get("oauth") if "oauth" in data else data.get("oauth_config")
+    if raw is None and "oauth_config" in data and "oauth" in data:
+        raw = data.get("oauth_config")
+    if raw is None:
+        return None
+    if isinstance(raw, McpOAuthConfig):
+        config = raw
+    elif isinstance(raw, Mapping):
+        unknown = set(raw) - _MCP_OAUTH_FIELDS
+        if unknown:
+            raise McpConfigError(f"unknown MCP OAuth fields: {sorted(unknown)}")
+        groups = (
+            (("client_id", "clientId"), "client_id"),
+            (("client_secret", "clientSecret"), "client_secret"),
+            (
+                ("token_url", "tokenUrl", "token_endpoint", "tokenEndpoint"),
+                "token_url",
+            ),
+            (("scopes", "scope"), "scopes"),
+            (("refresh_token", "refreshToken"), "refresh_token"),
+            (("access_token", "accessToken"), "access_token"),
+            (("expiry", "expires_at", "expiresAt"), "expiry"),
+            (("token_headers", "tokenHeaders"), "token_headers"),
+            (("grant_type", "grantType"), "grant_type"),
+        )
+        for keys, label in groups:
+            present = [key for key in keys if key in raw and raw[key] is not None]
+            if len(present) > 1:
+                first = raw[present[0]]
+                if any(raw[key] != first for key in present[1:]):
+                    raise McpConfigError(f"MCP OAuth {label} aliases conflict")
+        client_id_raw = raw.get("client_id", raw.get("clientId"))
+        if client_id_raw is not None and not isinstance(client_id_raw, str):
+            raise McpConfigError("MCP OAuth client_id must be a string")
+        token_url_raw = raw.get(
+            "token_url",
+            raw.get("tokenUrl", raw.get("token_endpoint", raw.get("tokenEndpoint"))),
+        )
+        if token_url_raw is not None and not isinstance(token_url_raw, str):
+            raise McpConfigError("MCP OAuth token_url must be a string")
+        token_headers_raw = raw.get("token_headers", raw.get("tokenHeaders"))
+        if token_headers_raw is not None:
+            if not isinstance(token_headers_raw, Mapping):
+                raise McpConfigError("MCP OAuth token_headers must be an object")
+            if any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in token_headers_raw.items()
+            ):
+                raise McpConfigError("MCP OAuth token_headers must map strings to strings")
+            _validate_mcp_headers(token_headers_raw)
+        try:
+            config = McpOAuthConfig.from_mapping(raw)
+        except (TypeError, ValueError) as error:
+            raise McpConfigError(f"invalid MCP OAuth config: {error}") from error
+    else:
+        raise McpConfigError("MCP oauth must be an object or McpOAuthConfig")
+    if any(data.get(key) is not None for key in ("bearer_token", "bearer", "auth_token", "token")):
+        raise McpConfigError("MCP oauth is mutually exclusive with bearer_token")
+    return config
 
 
 def _parse_env_bool(env: Mapping[str, str], name: str, *, default: bool = False) -> bool:
@@ -842,6 +938,7 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
     if "headers" in data:
         _validate_mcp_headers(data.get("headers"))
     _validate_mcp_bearer_token(data)
+    oauth_config = _validate_mcp_oauth(data)
     if "max_redirects" in data:
         raw_redirects = data["max_redirects"]
         if (
@@ -861,6 +958,8 @@ def _parse_mcp_server(item: object) -> McpServerConfig:
         data.get(key) is not None for key in ("bearer_token", "bearer", "auth_token", "token")
     )
     if config.is_stdio:
+        if oauth_config is not None:
+            raise McpConfigError("MCP oauth requires http(s) transport")
         if has_url or has_headers or has_token or "max_redirects" in data:
             raise McpConfigError("MCP HTTP fields are not allowed for stdio transport")
         if config.is_http:  # pragma: no cover - defensive
@@ -928,6 +1027,22 @@ def _mcp_metadata(configs: Sequence[McpServerConfig], enabled: bool) -> dict[str
                     "max_redirects": config.max_redirects,
                 }
             )
+        if config.oauth is not None:
+            oauth = config.oauth
+            entry["oauth"] = {
+                "enabled": True,
+                "client_id": oauth.client_id,
+                "token_url": oauth.safe_token_url,
+                "scopes": list(oauth.scopes),
+                "grant_type": oauth.grant_type
+                or ("refresh_token" if oauth.refresh_token else "client_credentials"),
+                "client_auth": oauth.client_secret is not None,
+                "refreshable": oauth.refresh_token is not None,
+                "cached_access": oauth.access_token is not None,
+                "custom_headers": bool(oauth.token_headers),
+                "expiry": oauth.expiry_timestamp,
+                "leeway": oauth.leeway,
+            }
         servers.append(entry)
     return {"enabled": enabled, "servers": servers}
 
@@ -1394,6 +1509,8 @@ class Runtime:
             capabilities.append("web.fetch")
         if self._mcp_adapters:
             capabilities.append("mcp")
+            if any(config.oauth is not None for config in self._mcp_configs):
+                capabilities.append("mcp.oauth")
         if self._lsp_tool is not None:
             capabilities.append("lsp")
             capabilities.append("lsp.query")
@@ -2066,6 +2183,7 @@ __all__ = [
     "LspQueryTool",
     "LspServerConfig",
     "McpConfigError",
+    "McpOAuthConfig",
     "McpServerConfig",
     "ModelDynSummaryGenerator",
     "Runtime",
