@@ -66,6 +66,7 @@ from hellen_runtime.tokens import SCOPE_APPROVAL_READ as SCOPE_APPROVAL_READ
 from hellen_runtime.tokens import SCOPE_APPROVAL_WRITE as SCOPE_APPROVAL_WRITE
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ as SCOPE_ARCHIVE_READ
 from hellen_runtime.tokens import SCOPE_ARCHIVE_WRITE as SCOPE_ARCHIVE_WRITE
+from hellen_runtime.tokens import SCOPE_BLOBS_ADMIN as SCOPE_BLOBS_ADMIN
 from hellen_runtime.tokens import SCOPE_BLOBS_READ as SCOPE_BLOBS_READ
 from hellen_runtime.tokens import SCOPE_BLOBS_WRITE as SCOPE_BLOBS_WRITE
 from hellen_runtime.tokens import SCOPE_EVENTS_READ as SCOPE_EVENTS_READ
@@ -142,6 +143,7 @@ __all__ = [
     "SCOPE_ARCHIVE_WRITE",
     "SCOPE_APPROVAL_READ",
     "SCOPE_APPROVAL_WRITE",
+    "SCOPE_BLOBS_ADMIN",
     "SCOPE_BLOBS_READ",
     "SCOPE_BLOBS_WRITE",
     "SCOPE_EVENTS_READ",

@@ -817,6 +817,7 @@ class RuntimeInfo:
     dyn_summary: dict[str, object] = field(default_factory=dict)
     agents_wait: dict[str, object] = field(default_factory=dict)
     agents: dict[str, object] = field(default_factory=dict)
+    blobs: dict[str, object] = field(default_factory=dict)
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
@@ -1181,6 +1182,8 @@ class Runtime:
             "dyn_summary.generator",
             "tools",
             "blobs",
+            "blobs.stats",
+            "blobs.gc",
             "archive",
             "archive.entities",
         ]
@@ -1501,6 +1504,15 @@ class Runtime:
             dyn_summary=dict(self._dyn_summary_metadata),
             agents_wait=wait_metadata(),
             agents={"wait": wait_metadata()},
+            blobs={
+                "enabled": True,
+                "max_blob_bytes": self._blob_max_bytes,
+                "stats": True,
+                "gc": True,
+                "gc_default_dry_run": True,
+                "gc_requires_scope": "blobs.write",
+                "gc_admin_scope": "blobs.admin",
+            },
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,

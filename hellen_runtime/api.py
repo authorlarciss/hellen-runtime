@@ -67,6 +67,7 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL_READ,
     SCOPE_APPROVAL_WRITE,
     SCOPE_ARCHIVE_READ,
+    SCOPE_BLOBS_ADMIN,
     SCOPE_BLOBS_READ,
     SCOPE_BLOBS_WRITE,
     SCOPE_EVENTS_READ,
@@ -474,6 +475,10 @@ class RuntimeApi:
                 "dyn_summary": dict(self._dyn_generator),
                 "agents_wait": wait_metadata(),
                 "agents": {"wait": wait_metadata()},
+                "blobs": _blob_metadata(
+                    enabled=self._blobs is not None,
+                    max_blob_bytes=self._blob_max_bytes,
+                ),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
                     "max_invocation_hops": self._max_invocation_hops,
@@ -492,6 +497,10 @@ class RuntimeApi:
                     "dyn_summary_generator": dict(self._dyn_generator),
                     "dyn_summary": dict(self._dyn_generator),
                     "agents_wait": wait_metadata(),
+                    "blobs": _blob_metadata(
+                        enabled=self._blobs is not None,
+                        max_blob_bytes=self._blob_max_bytes,
+                    ),
                 },
             }
 
@@ -587,6 +596,52 @@ class RuntimeApi:
         is_meta = len(parts) == 5 and parts[4] == "meta"
         if len(parts) not in {3, 4, 5} or parts[2] != "blobs":
             await self._write_json(writer, 404, {"code": "not_found"})
+            return
+        if len(parts) == 4 and parts[3] == "stats":
+            if method != "GET":
+                await self._write_json(writer, 405, {"code": "method_not_allowed"})
+                return
+            if not _has_blob_read(auth):
+                await self._write_json(
+                    writer,
+                    *self._forbidden_scope(auth, SCOPE_BLOBS_READ),
+                )
+                return
+            try:
+                result = await service.stats()
+            except BlobApiError as error:
+                await self._write_json(writer, error.http_status, error.to_problem())
+                return
+            await self._write_json(writer, 200, result)
+            return
+        if len(parts) == 4 and parts[3] == "gc":
+            if method != "POST":
+                await self._write_json(writer, 405, {"code": "method_not_allowed"})
+                return
+            if not _has_blob_gc_scope(auth):
+                await self._write_json(
+                    writer,
+                    *self._forbidden_scope(auth, SCOPE_BLOBS_WRITE),
+                )
+                return
+            try:
+                payload = _json_body(body) if body else {}
+                protected_hashes, dry_run = service.parse_gc_payload(payload)
+                result = await service.gc_with_hashes(
+                    protected_hashes,
+                    dry_run=dry_run,
+                )
+            except BlobApiError as error:
+                await self._write_json(writer, error.http_status, error.to_problem())
+                return
+            except (TypeError, ValueError) as error:
+                await self._write_json(
+                    writer,
+                    400,
+                    {"code": "bad_request", "message": str(error)},
+                )
+                return
+            await self._write_json(writer, 200, result)
             return
         if len(parts) == 3:
             if method != "POST":
@@ -1557,6 +1612,30 @@ class RuntimeApi:
         except LeaseError as error:
             return error.http_status, error.to_problem()
         return 200, {"released": released}
+
+
+def _blob_metadata(*, enabled: bool, max_blob_bytes: int) -> dict[str, object]:
+    return {
+        "enabled": enabled,
+        "max_blob_bytes": max_blob_bytes,
+        "stats": True,
+        "gc": True,
+        "gc_default_dry_run": True,
+        "gc_requires_scope": SCOPE_BLOBS_WRITE,
+        "gc_admin_scope": SCOPE_BLOBS_ADMIN,
+    }
+
+
+def _has_blob_admin(auth: ClientToken) -> bool:
+    return auth.has_scope(SCOPE_BLOBS_ADMIN) or auth.has_scope("admin") or auth.has_scope("*")
+
+
+def _has_blob_read(auth: ClientToken) -> bool:
+    return auth.has_scope(SCOPE_BLOBS_READ) or _has_blob_admin(auth)
+
+
+def _has_blob_gc_scope(auth: ClientToken) -> bool:
+    return auth.has_scope(SCOPE_BLOBS_WRITE) or _has_blob_admin(auth)
 
 
 def _json_body(body: bytes) -> dict[str, object]:

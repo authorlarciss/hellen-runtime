@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from hellen_storage.psi.contracts.alpha import (
     BlobRef,
@@ -16,6 +16,7 @@ from hellen_storage.psi.contracts.delta import BlobError, BlobIntegrityError, Bl
 
 MAX_BLOB_BYTES = 10 * 1024 * 1024
 BLOB_FIELDS = frozenset({"media_type", "data_base64"})
+BLOB_GC_FIELDS = frozenset({"protected_hashes", "dry_run"})
 
 
 class BlobApiError(Exception):
@@ -76,6 +77,97 @@ class BlobService:
             raise BlobApiError(str(error)) from error
         return _blob_payload(ref)
 
+    async def stats(self) -> dict[str, object]:
+        try:
+            stats = await self._store.stats()
+        except BlobIntegrityError as error:
+            raise BlobApiError(
+                str(error),
+                code="blob_integrity_error",
+                status=409,
+            ) from error
+        except (BlobError, ValueError) as error:
+            raise BlobApiError(str(error)) from error
+        return {
+            "count": stats.count,
+            "total_bytes": stats.total_bytes,
+            "limits": {
+                "max_blob_size": stats.max_blob_size,
+                "max_total_size": stats.max_total_size,
+                "max_blobs": stats.max_blobs,
+            },
+        }
+
+    def parse_gc_payload(self, payload: Mapping[str, object]) -> tuple[tuple[str, ...], bool]:
+        if not isinstance(payload, Mapping):
+            raise BlobApiError("blob gc body must be an object")
+        unknown = set(payload) - BLOB_GC_FIELDS
+        if unknown:
+            raise BlobApiError(f"unknown blob gc fields: {sorted(unknown)}")
+        raw_protected = payload.get("protected_hashes", ())
+        if raw_protected is None:
+            raw_protected = ()
+        if isinstance(raw_protected, str | bytes | bytearray) or not isinstance(
+            raw_protected,
+            Sequence,
+        ):
+            raise BlobApiError("protected_hashes must be a list of sha256 strings")
+        protected: list[str] = []
+        seen: set[str] = set()
+        for item in raw_protected:
+            if not isinstance(item, str):
+                raise BlobApiError("protected_hashes must be a list of sha256 strings")
+            try:
+                key = validate_sha256(item)
+            except ValueError as error:
+                raise BlobApiError(f"invalid protected hash: {error}") from error
+            if key not in seen:
+                protected.append(key)
+                seen.add(key)
+        raw_dry_run = payload.get("dry_run", True)
+        if not isinstance(raw_dry_run, bool):
+            raise BlobApiError("dry_run must be bool")
+        return tuple(protected), raw_dry_run
+
+    async def gc(self, payload: Mapping[str, object]) -> dict[str, object]:
+        protected_hashes, dry_run = self.parse_gc_payload(payload)
+        return await self.gc_with_hashes(protected_hashes, dry_run=dry_run)
+
+    async def gc_with_hashes(
+        self,
+        protected_hashes: Sequence[str],
+        *,
+        dry_run: bool = True,
+    ) -> dict[str, object]:
+        if not isinstance(dry_run, bool):
+            raise BlobApiError("dry_run must be bool")
+        validated: list[str] = []
+        for item in protected_hashes:
+            if not isinstance(item, str):
+                raise BlobApiError("protected_hashes must be a list of sha256 strings")
+            try:
+                validated.append(validate_sha256(item))
+            except ValueError as error:
+                raise BlobApiError(f"invalid protected hash: {error}") from error
+        try:
+            report = await self._store.gc(validated, dry_run=dry_run)
+        except BlobIntegrityError as error:
+            raise BlobApiError(
+                str(error),
+                code="blob_integrity_error",
+                status=409,
+            ) from error
+        except (BlobError, ValueError) as error:
+            raise BlobApiError(str(error)) from error
+        return {
+            "scanned": report.scanned,
+            "deleted": report.deleted,
+            "skipped": report.skipped,
+            "bytes_freed": report.bytes_freed,
+            "dry_run": report.dry_run,
+            "candidates": report.candidates,
+        }
+
     async def meta(self, sha256: str) -> dict[str, object]:
         key = _validate_sha(sha256)
         try:
@@ -117,4 +209,10 @@ def _blob_payload(ref: BlobRef) -> dict[str, object]:
     return {"sha256": ref.sha256, "media_type": ref.media_type, "size": ref.size}
 
 
-__all__ = ["BLOB_FIELDS", "BlobApiError", "BlobService", "MAX_BLOB_BYTES"]
+__all__ = [
+    "BLOB_FIELDS",
+    "BLOB_GC_FIELDS",
+    "BlobApiError",
+    "BlobService",
+    "MAX_BLOB_BYTES",
+]

@@ -445,6 +445,26 @@ MCP servers are also opt-in and configured through Runtime arg or env
   MCP adapters/browser tools via registry cleanup (HTTP DELETE session, stdio
   process termination).
 
+## Blob inventory and GC
+
+Blob store exposes safe inventory and garbage collection endpoints:
+
+- `GET /api/v1/blobs/stats` requires `blobs.read` and returns
+  `{"count": N, "total_bytes": N, "limits": {"max_blob_size", "max_total_size", "max_blobs"}}`;
+- `POST /api/v1/blobs/gc` requires `blobs.write` (or `blobs.admin`/`admin`)
+  and accepts optional `protected_hashes` (list of canonical lowercase sha256)
+  and `dry_run` (bool, **default true**);
+- dry-run returns candidate counts without deleting; real deletion only happens
+  with explicit `"dry_run": false`; protected hashes are always skipped;
+- invalid body/hash/dry_run and unknown fields return 400 `bad_request`;
+  dry_run non-bool is rejected;
+- capabilities include `blobs.stats`/`blobs.gc`; safe metadata `blobs`
+  (`enabled`, `max_blob_bytes`, `gc_default_dry_run`, `gc_requires_scope`,
+  `gc_admin_scope`) is exposed in `RuntimeInfo`, ready JSON and
+  `/api/v1/capabilities`/`config`;
+- FileBlobStore stats/GC persist across reopen; MemoryBlobStore works over the
+  same API surface.
+
 ## Agents wait (interruptible)
 
 `POST /api/v1/agents/{id}/wait` supports optional flags:
