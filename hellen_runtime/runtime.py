@@ -10,7 +10,7 @@ import os
 import secrets
 import threading
 import uuid
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -23,9 +23,12 @@ from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import (
+    DynSummaryGenerator,
     ImageBackend,
     IModelProvider,
     SessionId,
+    Step,
+    Turn,
     TurnId,
     UserInputStep,
 )
@@ -65,6 +68,13 @@ from hellen_runtime.blobs import MAX_BLOB_BYTES
 from hellen_runtime.description_config import (
     DescriptionConfig,
     fallback_description_registry,
+)
+from hellen_runtime.dyn_summary import (
+    DynSummaryConfig,
+    DynSummaryConfigError,
+    ModelDynSummaryGenerator,
+    RuntimeDynSummaryGenerator,
+    fallback_dyn_summary_registry,
 )
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
@@ -801,6 +811,9 @@ class RuntimeInfo:
     max_agent_depth: int | None = DEFAULT_MAX_AGENT_DEPTH
     max_invocation_hops: int = DEFAULT_MAX_INVOCATION_HOPS
     description_generator: dict[str, object] = field(default_factory=dict)
+    dyn_generator: dict[str, object] = field(default_factory=dict)
+    dyn_summary_generator: dict[str, object] = field(default_factory=dict)
+    dyn_summary: dict[str, object] = field(default_factory=dict)
     max_result_tokens: int | None = DEFAULT_MAX_RESULT_TOKENS
     shell_sandbox: str | None = None
     shell_root: str | None = None
@@ -876,6 +889,12 @@ class Runtime:
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
         description_generator: ToolDescriptionGenerator | None = None,
+        dyn_summary_model: str | None = None,
+        dyn_summary_max_chars: int | None = None,
+        dyn_summary_timeout: float | None = None,
+        dyn_generator: DynSummaryGenerator | Callable[..., Any] | None = None,
+        dyn_summary_generator: DynSummaryGenerator | Callable[..., Any] | None = None,
+        dyn_generator_timeout_s: float | None = None,
         tool_dispatcher: ToolDispatcher | ToolRegistry | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         client_tokens: Mapping[str, ClientToken] | None = None,
@@ -1079,6 +1098,35 @@ class Runtime:
         self._description_metadata = self._description_config.metadata(
             self._description_generator,
         )
+        if (
+            dyn_generator is not None
+            and dyn_summary_generator is not None
+            and dyn_generator is not dyn_summary_generator
+        ):
+            raise ValueError("pass dyn_generator or dyn_summary_generator, not both")
+        custom_dyn_generator = dyn_generator if dyn_generator is not None else dyn_summary_generator
+        self._dyn_summary_config = DynSummaryConfig.from_sources(
+            os.environ,
+            dyn_summary_model=dyn_summary_model,
+            dyn_summary_max_chars=dyn_summary_max_chars,
+            dyn_summary_timeout=dyn_summary_timeout,
+            dyn_summary_timeout_s=dyn_generator_timeout_s,
+        )
+        self._dyn_generator: DynSummaryGenerator | Callable[..., Any] | None = custom_dyn_generator
+        if self._dyn_generator is None and self._dyn_summary_config.enabled:
+            if self._model_registry is None:
+                self._model_registry = fallback_dyn_summary_registry(
+                    discover=self._responder is None,
+                )
+            self._dyn_generator = self._dyn_summary_config.make_generator(
+                self._model_registry,
+                provider=self._model_provider,
+                history_loader=self._load_dyn_history,
+                steps_loader=self._load_dyn_steps,
+            )
+        self._dyn_summary_metadata = self._dyn_summary_config.metadata(
+            self._dyn_generator,
+        )
         self._sse_heartbeat_s = sse_heartbeat_s
         self._chat_stream_timeout_s = chat_stream_timeout_s
         self._models: tuple[dict[str, object], ...] = ()
@@ -1123,6 +1171,7 @@ class Runtime:
             "model.settings",
             "profiles",
             "description.generator",
+            "dyn_summary.generator",
             "tools",
             "blobs",
             "archive",
@@ -1147,6 +1196,9 @@ class Runtime:
         if self._lsp_tool is not None:
             capabilities.append("lsp")
             capabilities.append("lsp.query")
+        if self._dyn_generator is not None:
+            capabilities.append("dyn_summary")
+            capabilities.append("dyn_generator")
         if self._tool_audit_sink is not None:
             capabilities.append("tool.audit")
         capabilities.append("sessions.inbox")
@@ -1224,6 +1276,8 @@ class Runtime:
             mcp_adapters=self._mcp_adapters,
             browser_tool=self._browser_tool,
             description_generator=self._description_generator,
+            dyn_generator=self._dyn_generator,
+            dyn_generator_timeout_s=self._dyn_summary_config.timeout_s,
             tool_dispatcher=self._tool_dispatcher,
             audit_sink=self._tool_audit_sink,
             participant_invoker=(
@@ -1252,6 +1306,22 @@ class Runtime:
         self._participant_invoker.attach(agent)
         await self._participant_invoker.start()
         return agent, leases, archive_engine, agent_store
+
+    async def _load_dyn_history(self, session_id: SessionId) -> tuple[Turn, ...]:
+        agent = self._agent
+        if agent is None:
+            return ()
+        return await agent.history(session_id)
+
+    async def _load_dyn_steps(
+        self,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> tuple[Step, ...]:
+        agent = self._agent
+        if agent is None:
+            return ()
+        return await agent.steps(session_id, turn_id=turn_id)
 
     async def _check_shell_sandbox_ready(self) -> None:
         backend = self._shell_sandbox_backend
@@ -1367,6 +1437,7 @@ class Runtime:
                 inbox_tracker=self._inbox_tracker,
                 participant_invoker=self._participant_invoker,
                 description_generator=self._description_metadata,
+                dyn_generator=self._dyn_summary_metadata,
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
@@ -1418,6 +1489,9 @@ class Runtime:
             max_agent_depth=self._max_agent_depth,
             max_invocation_hops=self._max_invocation_hops,
             description_generator=self._description_metadata,
+            dyn_generator=dict(self._dyn_summary_metadata),
+            dyn_summary_generator=dict(self._dyn_summary_metadata),
+            dyn_summary=dict(self._dyn_summary_metadata),
             max_result_tokens=self._max_result_tokens,
             shell_sandbox=self._shell_sandbox_name,
             shell_root=str(self._shell_root) if self._shell_root is not None else None,
@@ -1527,6 +1601,22 @@ class Runtime:
     @property
     def description_generator(self) -> ToolDescriptionGenerator | None:
         return self._description_generator
+
+    @property
+    def dyn_generator(
+        self,
+    ) -> DynSummaryGenerator | Callable[..., Any] | None:
+        return self._dyn_generator
+
+    @property
+    def dyn_summary_generator(
+        self,
+    ) -> DynSummaryGenerator | Callable[..., Any] | None:
+        return self._dyn_generator
+
+    @property
+    def dyn_summary_config(self) -> DynSummaryConfig:
+        return self._dyn_summary_config
 
     @property
     def max_result_tokens(self) -> int | None:
@@ -1711,13 +1801,17 @@ def _tools_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
 
 __all__ = [
     "BrowserConfigError",
+    "DynSummaryConfig",
+    "DynSummaryConfigError",
     "JsonlToolAuditSink",
     "LspConfigError",
     "LspQueryTool",
     "LspServerConfig",
     "McpConfigError",
     "McpServerConfig",
+    "ModelDynSummaryGenerator",
     "Runtime",
+    "RuntimeDynSummaryGenerator",
     "RuntimeInfo",
     "ShellConfigError",
 ]

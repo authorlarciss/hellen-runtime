@@ -554,5 +554,39 @@ uv run python -m hellen_runtime \
 безопасном ответе). Если сохранённая модель не найдена в model registry,
 Runtime завершается явной ошибкой конфигурации.
 
+## Auto DynSummary generator (opt-in)
+
+Автоматическая генерация dynamic summary отключена по умолчанию и
+включается моделью из текущего model provider/registry:
+
+```bash
+HELLEN_DYN_SUMMARY_MODEL=provider/model HELLEN_DYN_SUMMARY_MAX_CHARS=800 HELLEN_DYN_SUMMARY_TIMEOUT=30.0 uv run python -m hellen_runtime
+```
+
+или CLI-аргументами:
+
+```bash
+uv run python -m hellen_runtime   --dyn-summary-model provider/model   --dyn-summary-max-chars 800   --dyn-summary-timeout 30.0
+```
+
+- `HELLEN_DYN_SUMMARY_MODEL` / `dyn_summary_model` /
+  `--dyn-summary-model`: `provider/model`, provider id, ключ модели,
+  `on`/`current`/`default` (текущий provider), `off`/`none` (выкл);
+- `HELLEN_DYN_SUMMARY_MAX_CHARS` / `dyn_summary_max_chars` (default 800);
+- `HELLEN_DYN_SUMMARY_TIMEOUT` / `dyn_summary_timeout` /
+  `dyn_generator_timeout_s` (default 30.0); можно передать custom
+  `dyn_generator` callable/class;
+- Runtime создаёт `ModelDynSummaryGenerator`: raw turn/Steps prompt
+  (`agent.history`/`agent.steps`), вызов `IModelProvider.complete`/`respond`/
+  `stream`, usage из ответа, source `"model"`;
+- `dyn_generator` и `dyn_generator_timeout_s` передаются в `build_runtime`;
+  ошибки/таймауты generator'а не ломают turn и дают raw fallback; static и
+  interrupted/incomplete turn'ы пропускаются; partial/truncated summary не
+  применяется в context;
+- metadata `dyn_generator`/`dyn_summary_generator`/`dyn_summary`
+  (`enabled`, `model`, `max_chars`, `timeout`) доступна в `RuntimeInfo`, ready
+  JSON и `/api/v1/capabilities`; секреты модели не публикуются;
+- summary/usage/source сохраняются в ledger и переживают reopen.
+
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.

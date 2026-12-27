@@ -123,6 +123,7 @@ class RuntimeApi:
         inbox_tracker: InboxRunTracker | None = None,
         participant_invoker: ParticipantInvocationService | None = None,
         description_generator: dict[str, object] | None = None,
+        dyn_generator: Mapping[str, object] | None = None,
         blob_store: IBlobStore | None = None,
         blob_max_bytes: int = MAX_BLOB_BYTES,
         models: tuple[dict[str, object], ...] = (),
@@ -147,6 +148,7 @@ class RuntimeApi:
         self._lsp = dict(lsp or {})
         self._tool_audit = dict(tool_audit or {})
         self._description_generator = dict(description_generator or {})
+        self._dyn_generator = dict(dyn_generator or {})
         self._models = models
         self._tools = tools
         self._events = events or RuntimeEventBus()
@@ -461,6 +463,9 @@ class RuntimeApi:
                 "tool_audit_log": self._tool_audit.get("path"),
                 "tool_audit_enabled": bool(self._tool_audit.get("enabled", False)),
                 "description_generator": dict(self._description_generator),
+                "dyn_generator": dict(self._dyn_generator),
+                "dyn_summary_generator": dict(self._dyn_generator),
+                "dyn_summary": dict(self._dyn_generator),
                 "config": {
                     "max_agent_depth": self._max_agent_depth,
                     "max_invocation_hops": self._max_invocation_hops,
@@ -475,6 +480,9 @@ class RuntimeApi:
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),
+                    "dyn_generator": dict(self._dyn_generator),
+                    "dyn_summary_generator": dict(self._dyn_generator),
+                    "dyn_summary": dict(self._dyn_generator),
                 },
             }
 

@@ -61,6 +61,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--description-max-chars", type=int, default=None)
     parser.add_argument("--description-timeout", type=float, default=None)
     parser.add_argument(
+        "--dyn-summary-model",
+        default=None,
+        help="opt-in auto dyn summary model key or 'on'",
+    )
+    parser.add_argument("--dyn-summary-max-chars", type=int, default=None)
+    parser.add_argument("--dyn-summary-timeout", type=float, default=None)
+    parser.add_argument(
         "--max-result-tokens",
         type=_parse_max_result_tokens_cli,
         default=_CLI_UNSET,
@@ -155,6 +162,9 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "tool_audit_log": info.tool_audit_log,
         "tool_audit_enabled": info.tool_audit_enabled,
         "description_generator": dict(info.description_generator),
+        "dyn_generator": dict(info.dyn_generator),
+        "dyn_summary_generator": dict(info.dyn_summary_generator),
+        "dyn_summary": dict(info.dyn_summary),
     }
 
 
@@ -164,6 +174,9 @@ async def _run(namespace: argparse.Namespace) -> int:
         "description_model": namespace.description_model,
         "description_max_chars": namespace.description_max_chars,
         "description_timeout": namespace.description_timeout,
+        "dyn_summary_model": namespace.dyn_summary_model,
+        "dyn_summary_max_chars": namespace.dyn_summary_max_chars,
+        "dyn_summary_timeout": namespace.dyn_summary_timeout,
         "shell_root": namespace.shell_root,
         "tool_audit_max_bytes": namespace.tool_audit_max_bytes,
         "tool_audit_max_files": namespace.tool_audit_max_files,
