@@ -165,6 +165,31 @@ filtering: shared turns plus the selected participant's private turns (or
 shared only for `owner=shared`). Participant responses/session payloads also
 include `participants_by_id`/`by_id` maps.
 
+## Range/owner dynamic summaries
+
+Runtime exposes public harness `write_summary` / `summaries` (dyn archive) as:
+
+```text
+POST /api/v1/sessions/{id}/summaries/range
+GET  /api/v1/sessions/{id}/summaries?owner=shared|participant:<id>
+```
+
+- range write accepts `start_turn_id`, `end_turn_id`, `text`, optional
+  `owner`, `status`, `supersedes`; invalid fields/status/range/overlap/
+  supersedes/static session → 400; unknown session → 404; unknown owner
+  participant → 404 `participant_not_found`;
+- owner defaults to `shared`; participant owner must exist in session;
+  `supersedes` must exist and belong to the same owner;
+- `GET /summaries` returns all dyn summaries; `?owner=shared` or
+  `?owner=participant:<id>` filters via harness `list_dyn` exact-owner
+  semantics; payload includes owner, range/coverage, status, supersedes,
+  turn ids and created_at;
+- summaries are archive-persisted and survive Runtime reopen;
+- `POST /turns/{turn_id}/regenerate` now runs through harness ToolLoop when
+  configured (persisted tool steps, usage and tool loop metadata in
+  ChatResult/response) and keeps the legacy responder path when no tool loop
+  is present.
+
 ## Agent invocation (`agent.invoke`)
 
 Runtime wires the harness `agent.invoke` tool to a durable invocation queue and

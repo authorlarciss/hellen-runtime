@@ -1254,6 +1254,22 @@ class RuntimeApi:
                 if method == "POST":
                     return 200, await service.summarize_range(session_id, _json_body(body))
                 return 405, {"code": "method_not_allowed"}
+            if tail == ["summaries"]:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                owner_values = query.get("owner")
+                owner = owner_values[0] if owner_values else None
+                return 200, await service.list_dyn_summaries(
+                    session_id,
+                    owner=owner,
+                )
+            if tail == ["summaries", "range"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.write_range_summary(
+                    session_id,
+                    _json_body(body),
+                )
             if tail == ["steps"]:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}

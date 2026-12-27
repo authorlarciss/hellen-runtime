@@ -19,11 +19,15 @@ from hellen_harness.psi.contracts.alpha import (
     ContentBlock,
     ContextMode,
     DescriptionSource,
+    DynOwner,
+    DynStatus,
+    DynTurn,
     Participant,
     ParticipantKind,
     ParticipantStatus,
     Session,
     SessionId,
+    SessionNotFoundError,
     SessionProfile,
     Step,
     StreamEvent,
@@ -297,6 +301,149 @@ class SessionServiceApi:
             float(ratio),
         )
         return {"summary": _summary_payload(summary)}
+
+    async def _parse_summary_owner(
+        self,
+        session_id: str,
+        raw_owner: object,
+    ) -> DynOwner | None:
+        if raw_owner is None:
+            return None
+        if not isinstance(raw_owner, str) or not raw_owner.strip():
+            raise SessionApiError("owner must be shared or participant:<id>")
+        if raw_owner != raw_owner.strip():
+            raise SessionApiError("owner must be shared or participant:<id>")
+        try:
+            owner = DynOwner(raw_owner)
+        except ValueError as error:
+            raise SessionApiError("owner must be shared or participant:<id>") from error
+        participant_id = owner.participant_id
+        if participant_id is not None:
+            await self._ensure_session(session_id)
+            participant = await self._runtime.get_participant(
+                SessionId(session_id),
+                participant_id,
+            )
+            if participant is None:
+                raise SessionApiError(
+                    f"participant {participant_id!r} not found",
+                    code="participant_not_found",
+                    status=404,
+                )
+        return owner
+
+    async def list_dyn_summaries(
+        self,
+        session_id: str,
+        *,
+        owner: str | None = None,
+    ) -> dict[str, object]:
+        await self._ensure_session(session_id)
+        parsed_owner = await self._parse_summary_owner(session_id, owner)
+        try:
+            summaries = await self._runtime.summaries(
+                SessionId(session_id),
+                owner=parsed_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        payloads = [_dyn_summary_payload(summary) for summary in summaries]
+        result: dict[str, object] = {
+            "session_id": session_id,
+            "summaries": payloads,
+            "items": payloads,
+        }
+        if parsed_owner is not None:
+            result["owner"] = str(parsed_owner)
+        return result
+
+    async def write_range_summary(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        await self._ensure_session(session_id)
+        allowed = {
+            "start_turn_id",
+            "end_turn_id",
+            "start_turn",
+            "end_turn",
+            "owner",
+            "text",
+            "status",
+            "supersedes",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown summary fields: {sorted(unknown)}")
+        start_values: list[str] = []
+        end_values: list[str] = []
+        for key in ("start_turn_id", "start_turn"):
+            if key in payload:
+                start_values.append(_required_str(payload.get(key), key))
+        for key in ("end_turn_id", "end_turn"):
+            if key in payload:
+                end_values.append(_required_str(payload.get(key), key))
+        if not start_values or not end_values:
+            raise SessionApiError("start_turn_id and end_turn_id are required")
+        if len(set(start_values)) != 1:
+            raise SessionApiError("start_turn_id and start_turn differ")
+        if len(set(end_values)) != 1:
+            raise SessionApiError("end_turn_id and end_turn differ")
+        start_turn_id = start_values[0]
+        end_turn_id = end_values[0]
+        text = _required_str(payload.get("text"), "text")
+        owner = await self._parse_summary_owner(session_id, payload.get("owner"))
+        raw_status = payload.get("status", DynStatus.ACTIVE.value)
+        try:
+            status = DynStatus(str(raw_status))
+        except ValueError as error:
+            raise SessionApiError(
+                f"status must be one of {', '.join(item.value for item in DynStatus)}"
+            ) from error
+        raw_supersedes = payload.get("supersedes")
+        supersedes: str | None = None
+        if raw_supersedes is not None:
+            supersedes = _required_str(raw_supersedes, "supersedes")
+            existing = await self._runtime.summaries(SessionId(session_id))
+            target = next(
+                (item for item in existing if str(item.id) == supersedes),
+                None,
+            )
+            if target is None:
+                raise SessionApiError(f"summary {supersedes!r} not found")
+            resolved_owner = owner if owner is not None else DynOwner.SHARED
+            if target.owner != resolved_owner:
+                raise SessionApiError("summary cannot supersede a summary owned by another owner")
+        try:
+            summary = await self._runtime.write_summary(
+                SessionId(session_id),
+                start_turn_id=TurnId(start_turn_id),
+                end_turn_id=TurnId(end_turn_id),
+                text=text,
+                status=status,
+                supersedes=supersedes,
+                owner=owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ValueError as error:
+            raise SessionApiError(str(error), code="bad_request", status=400) from error
+        summary_payload = _dyn_summary_payload(summary)
+        return {
+            **summary_payload,
+            "session_id": session_id,
+            "summary": summary_payload,
+            "dyn_summary": summary_payload,
+        }
 
     async def steps(self, session_id: str, *, turn_id: str | None = None) -> dict[str, object]:
         steps = await self._runtime.steps(
@@ -1020,28 +1167,46 @@ class SessionServiceApi:
         payload: dict[str, object] | None = None,
     ) -> dict[str, object]:
         body = payload or {}
-        allowed = {"participant_id", "target_participant_id", "exchange_id"}
+        allowed = {
+            "participant_id",
+            "target_participant_id",
+            "exchange_id",
+            "approval_id",
+        }
         unknown = set(body) - allowed
         if unknown:
             raise SessionApiError(f"unknown regenerate fields: {sorted(unknown)}")
         participant_id = parse_message_participant_selection(body)
         exchange_id = parse_message_exchange_id(body)
+        approval_id = _optional_str(body.get("approval_id"), "approval_id")
         if exchange_id is not None and participant_id is None:
             raise SessionApiError("exchange_id requires participant_id")
         run_id = self._begin_inbox_run(session_id, participant_id)
         try:
-            result = await self._runtime.regenerate(
-                SessionId(session_id),
-                TurnId(turn_id),
-                actor=Actor.USER,
-                participant_id=participant_id,
-                exchange_id=exchange_id,
-            )
+            try:
+                result = await self._runtime.regenerate(
+                    SessionId(session_id),
+                    TurnId(turn_id),
+                    actor=Actor.USER,
+                    approval_id=approval_id,
+                    participant_id=participant_id,
+                    exchange_id=exchange_id,
+                )
+            except ApprovalRequiredError as error:
+                await self._emit(
+                    "approval.created",
+                    {"approval_id": error.approval_id, "session_id": session_id},
+                )
+                raise
             agent_steps = await self._runtime.steps(
                 SessionId(session_id),
                 turn_id=result.agent_turn.id,
             )
             response = _chat_result_payload(result, steps=agent_steps)
+            await self._ack_inbox_steps(session_id, run_id, agent_steps)
+        except BaseException:
+            self._release_inbox_run(session_id, run_id)
+            raise
         finally:
             self._end_inbox_run(session_id, run_id)
         await self._emit(
@@ -1570,6 +1735,29 @@ def _parse_user_input_payload(
     except (TypeError, ValueError) as error:
         raise SessionApiError(f"invalid user input: {error}") from error
     return step, exchange_id
+
+
+def _dyn_summary_payload(summary: DynTurn) -> dict[str, object]:
+    return {
+        "id": str(summary.id),
+        "dyn_id": str(summary.id),
+        "session_id": str(summary.session_id),
+        "static_turn_id": str(summary.static_turn_id),
+        "start_turn_id": str(summary.start_turn),
+        "end_turn_id": str(summary.end_turn),
+        "covers_from": summary.covers_from,
+        "covers_to": summary.covers_to,
+        "text": summary.text,
+        "author": summary.author.value,
+        "status": summary.status.value,
+        "owner": str(summary.owner),
+        "participant_id": summary.owner.participant_id,
+        "supersedes": str(summary.supersedes) if summary.supersedes is not None else None,
+        "dyn_parent": str(summary.dyn_parent) if summary.dyn_parent is not None else None,
+        "is_range": summary.is_range,
+        "applicable": summary.applicable,
+        "created_at": summary.created_at.isoformat(),
+    }
 
 
 def _summary_payload(summary: Summary) -> dict[str, object]:
