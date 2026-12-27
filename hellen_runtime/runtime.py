@@ -1070,6 +1070,10 @@ class Runtime:
             description_model=description_model,
             description_max_chars=description_max_chars,
             description_timeout=description_timeout,
+            dyn_summary_model=dyn_summary_model,
+            dyn_summary_max_chars=dyn_summary_max_chars,
+            dyn_summary_timeout=dyn_summary_timeout,
+            dyn_summary_timeout_s=dyn_generator_timeout_s,
         )
         self._model_provider: IModelProvider | None = model_provider
         if self._model_provider is None and self._model_config.configured:
@@ -1108,12 +1112,10 @@ class Runtime:
         ):
             raise ValueError("pass dyn_generator or dyn_summary_generator, not both")
         custom_dyn_generator = dyn_generator if dyn_generator is not None else dyn_summary_generator
-        self._dyn_summary_config = DynSummaryConfig.from_sources(
-            os.environ,
-            dyn_summary_model=dyn_summary_model,
-            dyn_summary_max_chars=dyn_summary_max_chars,
-            dyn_summary_timeout=dyn_summary_timeout,
-            dyn_summary_timeout_s=dyn_generator_timeout_s,
+        self._dyn_summary_config = DynSummaryConfig(
+            model=self._model_config.dyn_summary_model,
+            max_chars=self._model_config.dyn_summary_max_chars,
+            timeout_s=self._model_config.dyn_summary_timeout,
         )
         self._dyn_generator: DynSummaryGenerator | Callable[..., Any] | None = custom_dyn_generator
         if self._dyn_generator is None and self._dyn_summary_config.enabled:

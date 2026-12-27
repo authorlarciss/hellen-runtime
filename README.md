@@ -620,5 +620,21 @@ uv run python -m hellen_runtime   --dyn-summary-model provider/model   --dyn-sum
   JSON и `/api/v1/capabilities`; секреты модели не публикуются;
 - summary/usage/source сохраняются в ledger и переживают reopen.
 
+Настройки auto DynSummary generator также сохраняются в `model.json` и
+доступны через `GET/PUT /api/v1/model-settings` полями:
+
+- `dyn_summary_model` (`provider/model`, `on`/`current`; `null`/пустая строка —
+  выкл; default disabled);
+- `dyn_summary_max_chars` (positive int, default 800);
+- `dyn_summary_timeout` (positive finite number, default 30.0).
+
+Приоритет источников: явные аргументы Runtime/CLI → env
+`HELLEN_DYN_SUMMARY_*` → `model.json`. PUT поддерживает partial update и
+clear (`null`/`""` для модели с сохранением max/time); изменения применяются
+после restart (`restart_required`/`applied` в безопасном ответе). Если
+сохранённая модель не найдена в model registry, Runtime завершается явной
+ошибкой конфигурации; явный валидный Runtime arg может переопределить
+сохранённую модель. Секреты (`api_key`) не попадают в safe metadata/API.
+
 Также доступны функции `hellen_runtime.dsh_import.import_dsh`,
 `import_dsh_session` (async) и `import_dsh_sync`.

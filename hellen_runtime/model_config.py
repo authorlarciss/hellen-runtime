@@ -15,6 +15,11 @@ from hellen_runtime.description_config import (
     DEFAULT_DESCRIPTION_TIMEOUT,
     DescriptionConfig,
 )
+from hellen_runtime.dyn_summary import (
+    DEFAULT_DYN_SUMMARY_MAX_CHARS,
+    DEFAULT_DYN_SUMMARY_TIMEOUT_S,
+    DynSummaryConfig,
+)
 
 if TYPE_CHECKING:
     from hellen_runtime.model_settings import ModelSettings
@@ -40,6 +45,9 @@ class ModelConfig:
     description_model: str | None = None
     description_max_chars: int = DEFAULT_DESCRIPTION_MAX_CHARS
     description_timeout: float = DEFAULT_DESCRIPTION_TIMEOUT
+    dyn_summary_model: str | None = None
+    dyn_summary_max_chars: int = DEFAULT_DYN_SUMMARY_MAX_CHARS
+    dyn_summary_timeout: float = DEFAULT_DYN_SUMMARY_TIMEOUT_S
 
     @property
     def configured(self) -> bool:
@@ -64,6 +72,10 @@ class ModelConfig:
         description_model: str | None = None,
         description_max_chars: int | None = None,
         description_timeout: float | None = None,
+        dyn_summary_model: str | None = None,
+        dyn_summary_max_chars: int | None = None,
+        dyn_summary_timeout: float | None = None,
+        dyn_summary_timeout_s: float | None = None,
         settings: ModelSettings | None = None,
     ) -> ModelConfig:
         description = DescriptionConfig.from_sources(
@@ -71,6 +83,14 @@ class ModelConfig:
             description_model=description_model,
             description_max_chars=description_max_chars,
             description_timeout=description_timeout,
+            settings=settings,
+        )
+        dyn_summary = DynSummaryConfig.from_sources(
+            env,
+            dyn_summary_model=dyn_summary_model,
+            dyn_summary_max_chars=dyn_summary_max_chars,
+            dyn_summary_timeout=dyn_summary_timeout,
+            dyn_summary_timeout_s=dyn_summary_timeout_s,
             settings=settings,
         )
         raw_url = _pick(
@@ -92,6 +112,9 @@ class ModelConfig:
                 description_model=description.model,
                 description_max_chars=description.max_chars,
                 description_timeout=description.timeout,
+                dyn_summary_model=dyn_summary.model,
+                dyn_summary_max_chars=dyn_summary.max_chars,
+                dyn_summary_timeout=dyn_summary.timeout_s,
             )
         raw_key = _pick(
             api_key,
@@ -150,6 +173,9 @@ class ModelConfig:
             description_model=description.model,
             description_max_chars=description.max_chars,
             description_timeout=description.timeout,
+            dyn_summary_model=dyn_summary.model,
+            dyn_summary_max_chars=dyn_summary.max_chars,
+            dyn_summary_timeout=dyn_summary.timeout_s,
         )
 
     def make_provider(self, *, blob_store: IBlobStore | None = None) -> IModelProvider:

@@ -16,6 +16,10 @@ from hellen_runtime.description_config import (
     DEFAULT_DESCRIPTION_MAX_CHARS,
     DEFAULT_DESCRIPTION_TIMEOUT,
 )
+from hellen_runtime.dyn_summary import (
+    DEFAULT_DYN_SUMMARY_MAX_CHARS,
+    DEFAULT_DYN_SUMMARY_TIMEOUT_S,
+)
 from hellen_runtime.model_config import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_OUTPUT,
@@ -39,6 +43,9 @@ SETTINGS_FIELDS = frozenset(
         "description_model",
         "description_max_chars",
         "description_timeout",
+        "dyn_summary_model",
+        "dyn_summary_max_chars",
+        "dyn_summary_timeout",
     }
 )
 
@@ -71,6 +78,9 @@ class ModelSettings:
     description_model: str | None = None
     description_max_chars: int = DEFAULT_DESCRIPTION_MAX_CHARS
     description_timeout: float = DEFAULT_DESCRIPTION_TIMEOUT
+    dyn_summary_model: str | None = None
+    dyn_summary_max_chars: int = DEFAULT_DYN_SUMMARY_MAX_CHARS
+    dyn_summary_timeout: float = DEFAULT_DYN_SUMMARY_TIMEOUT_S
 
     @property
     def configured(self) -> bool:
@@ -79,6 +89,10 @@ class ModelSettings:
     @property
     def description_configured(self) -> bool:
         return bool(self.description_model)
+
+    @property
+    def dyn_summary_configured(self) -> bool:
+        return bool(self.dyn_summary_model)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -93,6 +107,9 @@ class ModelSettings:
             "description_model": self.description_model,
             "description_max_chars": self.description_max_chars,
             "description_timeout": self.description_timeout,
+            "dyn_summary_model": self.dyn_summary_model,
+            "dyn_summary_max_chars": self.dyn_summary_max_chars,
+            "dyn_summary_timeout": self.dyn_summary_timeout,
         }
 
     @classmethod
@@ -115,8 +132,18 @@ class ModelSettings:
                     isinstance(raw_description_model, str) and not raw_description_model.strip()
                 )
             )
-            if not (("url" in payload and "model" in payload) or has_description):
-                raise ModelSettingsError("url and model are required, or description_model")
+            raw_dyn_model = payload.get("dyn_summary_model")
+            has_dyn_summary = (
+                "dyn_summary_model" in payload
+                and raw_dyn_model is not None
+                and not (isinstance(raw_dyn_model, str) and not raw_dyn_model.strip())
+            )
+            if not (
+                ("url" in payload and "model" in payload) or has_description or has_dyn_summary
+            ):
+                raise ModelSettingsError(
+                    "url and model are required, or description_model or dyn_summary_model"
+                )
         raw_url = payload.get("url", base.url if base is not None else None)
         raw_model = payload.get("model", base.model if base is not None else None)
         url = _optional_url(raw_url)
@@ -170,6 +197,27 @@ class ModelSettings:
             raw_description_timeout,
             "description_timeout",
         )
+        raw_dyn_model = payload.get(
+            "dyn_summary_model",
+            base.dyn_summary_model if base is not None else None,
+        )
+        dyn_summary_model = _optional_text(raw_dyn_model, "dyn_summary_model")
+        raw_dyn_chars = payload.get(
+            "dyn_summary_max_chars",
+            base.dyn_summary_max_chars if base is not None else DEFAULT_DYN_SUMMARY_MAX_CHARS,
+        )
+        dyn_summary_max_chars = _positive_int(
+            raw_dyn_chars,
+            "dyn_summary_max_chars",
+        )
+        raw_dyn_timeout = payload.get(
+            "dyn_summary_timeout",
+            base.dyn_summary_timeout if base is not None else DEFAULT_DYN_SUMMARY_TIMEOUT_S,
+        )
+        dyn_summary_timeout = _positive_finite(
+            raw_dyn_timeout,
+            "dyn_summary_timeout",
+        )
         return cls(
             url=url,
             model=model,
@@ -182,6 +230,9 @@ class ModelSettings:
             description_model=description_model,
             description_max_chars=description_max_chars,
             description_timeout=description_timeout,
+            dyn_summary_model=dyn_summary_model,
+            dyn_summary_max_chars=dyn_summary_max_chars,
+            dyn_summary_timeout=dyn_summary_timeout,
         )
 
 
@@ -286,6 +337,10 @@ def _safe_payload(
         "description_max_chars": display.description_max_chars,
         "description_timeout": display.description_timeout,
         "description_configured": bool(display.description_model),
+        "dyn_summary_model": display.dyn_summary_model,
+        "dyn_summary_max_chars": display.dyn_summary_max_chars,
+        "dyn_summary_timeout": display.dyn_summary_timeout,
+        "dyn_summary_configured": bool(display.dyn_summary_model),
         "saved": saved,
         "applied": not restart_required,
         "restart_required": restart_required,
@@ -305,6 +360,9 @@ def _same_settings(left: ModelSettings, right: ModelConfig) -> bool:
         and left.description_model == right.description_model
         and left.description_max_chars == right.description_max_chars
         and left.description_timeout == right.description_timeout
+        and left.dyn_summary_model == right.dyn_summary_model
+        and left.dyn_summary_max_chars == right.dyn_summary_max_chars
+        and left.dyn_summary_timeout == right.dyn_summary_timeout
     )
 
 

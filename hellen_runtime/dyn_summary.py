@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hellen_alphabet.psi.contracts.alpha import Actor, Kind, Provenance
 from hellen_axis.psi.contracts.alpha import Entity, EntityId
@@ -33,6 +33,10 @@ from hellen_harness.psi.contracts.alpha import (
     TurnStatus,
     UserInputStep,
 )
+
+if TYPE_CHECKING:
+    from hellen_runtime.model_settings import ModelSettings
+
 from hellen_harness.psi.contracts.beta import (
     DynSummaryGeneratorError,
     DynSummaryTimeoutError,
@@ -147,37 +151,53 @@ class DynSummaryConfig:
         dyn_summary_max_chars: int | None = None,
         dyn_summary_timeout: float | None = None,
         dyn_summary_timeout_s: float | None = None,
+        settings: ModelSettings | None = None,
     ) -> DynSummaryConfig:
         timeout_values = [
             value for value in (dyn_summary_timeout, dyn_summary_timeout_s) if value is not None
         ]
         if len(timeout_values) == 2 and timeout_values[0] != timeout_values[1]:
             raise DynSummaryConfigError("dyn summary timeout and timeout_s differ")
-        raw_model: object = (
-            dyn_summary_model
-            if dyn_summary_model is not None
-            else env.get("HELLEN_DYN_SUMMARY_MODEL")
-        )
+        raw_model: object
+        if dyn_summary_model is not None:
+            raw_model = dyn_summary_model
+        else:
+            env_model = _env_value(env, "HELLEN_DYN_SUMMARY_MODEL")
+            if env_model is not None:
+                raw_model = env_model
+            elif settings is not None:
+                raw_model = settings.dyn_summary_model
+            else:
+                raw_model = None
         model = _parse_model(raw_model)
-        raw_chars: object = (
-            dyn_summary_max_chars
-            if dyn_summary_max_chars is not None
-            else _env_value(env, "HELLEN_DYN_SUMMARY_MAX_CHARS")
-        )
+        raw_chars: object
+        if dyn_summary_max_chars is not None:
+            raw_chars = dyn_summary_max_chars
+        else:
+            env_chars = _env_value(env, "HELLEN_DYN_SUMMARY_MAX_CHARS")
+            if env_chars is not None:
+                raw_chars = env_chars
+            elif settings is not None:
+                raw_chars = settings.dyn_summary_max_chars
+            else:
+                raw_chars = None
         max_chars = _parse_positive_int(
             raw_chars,
             "dyn summary max_chars",
             DEFAULT_DYN_SUMMARY_MAX_CHARS,
         )
-        explicit_timeout = timeout_values[0] if timeout_values else None
-        raw_timeout: object = (
-            explicit_timeout
-            if explicit_timeout is not None
-            else (
-                _env_value(env, "HELLEN_DYN_SUMMARY_TIMEOUT")
-                or _env_value(env, "HELLEN_DYN_SUMMARY_TIMEOUT_S")
+        if timeout_values:
+            raw_timeout: object = timeout_values[0]
+        else:
+            env_timeout = _env_value(env, "HELLEN_DYN_SUMMARY_TIMEOUT") or _env_value(
+                env, "HELLEN_DYN_SUMMARY_TIMEOUT_S"
             )
-        )
+            if env_timeout is not None:
+                raw_timeout = env_timeout
+            elif settings is not None:
+                raw_timeout = settings.dyn_summary_timeout
+            else:
+                raw_timeout = None
         timeout_s = _parse_positive_finite(
             raw_timeout,
             "dyn summary timeout",
