@@ -16,6 +16,9 @@ from hellen_harness.psi.contracts.alpha import (
     BlobRefBlock,
     Budget,
     ChatResult,
+    CompactionCheckpoint,
+    CompactionId,
+    CompactionStatus,
     ContentBlock,
     ContextMode,
     DescriptionSource,
@@ -443,6 +446,184 @@ class SessionServiceApi:
             "session_id": session_id,
             "summary": summary_payload,
             "dyn_summary": summary_payload,
+        }
+
+    async def _resolve_compaction_owner(
+        self,
+        session_id: str,
+        raw_owner: object,
+    ) -> DynOwner:
+        owner = await self._parse_summary_owner(session_id, raw_owner)
+        return owner if owner is not None else DynOwner.SHARED
+
+    async def create_compaction(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        await self._ensure_session(session_id)
+        allowed = {
+            "prefix",
+            "turn_ids",
+            "owner",
+            "status",
+            "text",
+            "supersedes",
+            "sealed",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown compaction fields: {sorted(unknown)}")
+        text = _required_str(payload.get("text"), "text")
+        owner = await self._resolve_compaction_owner(session_id, payload.get("owner"))
+        raw_status = payload.get("status", CompactionStatus.ACTIVE.value)
+        try:
+            status = CompactionStatus(str(raw_status))
+        except ValueError as error:
+            raise SessionApiError(
+                f"status must be one of {', '.join(item.value for item in CompactionStatus)}"
+            ) from error
+        raw_sealed = payload.get("sealed", True)
+        if not isinstance(raw_sealed, bool):
+            raise SessionApiError("sealed must be a boolean")
+        raw_prefix = payload.get("prefix", payload.get("turn_ids"))
+        if (
+            "prefix" in payload
+            and "turn_ids" in payload
+            and payload.get("prefix") != payload.get("turn_ids")
+        ):
+            raise SessionApiError("prefix and turn_ids differ")
+        turn_ids: tuple[TurnId, ...] | None = None
+        if raw_prefix is not None:
+            if isinstance(raw_prefix, bool):
+                raise SessionApiError("prefix must be a turn id list or positive integer")
+            if isinstance(raw_prefix, int):
+                if raw_prefix < 1:
+                    raise SessionApiError("prefix count must be a positive integer")
+                line_turns = await self._runtime.line(SessionId(session_id))
+                owner_line = tuple(
+                    turn
+                    for turn in line_turns
+                    if getattr(turn.owner, "is_shared", False) or turn.owner == owner
+                )
+                if raw_prefix > len(owner_line):
+                    raise SessionApiError("compaction prefix exceeds owner-visible line")
+                turn_ids = tuple(turn.id for turn in owner_line[:raw_prefix])
+            elif isinstance(raw_prefix, list | tuple):
+                if not raw_prefix:
+                    raise SessionApiError("prefix must be non-empty")
+                parsed_ids: list[TurnId] = []
+                for item in raw_prefix:
+                    if not isinstance(item, str) or not item.strip():
+                        raise SessionApiError("prefix turn ids must be non-empty strings")
+                    parsed_ids.append(TurnId(item))
+                if len(set(parsed_ids)) != len(parsed_ids):
+                    raise SessionApiError("prefix turn ids must be unique")
+                turn_ids = tuple(parsed_ids)
+            else:
+                raise SessionApiError("prefix must be a turn id list or positive integer")
+        raw_supersedes = payload.get("supersedes")
+        supersedes: str | None = None
+        if raw_supersedes is not None:
+            supersedes = _required_str(raw_supersedes, "supersedes")
+            existing = await self._runtime.compaction_checkpoints(SessionId(session_id))
+            target = next(
+                (item for item in existing if str(item.id) == supersedes),
+                None,
+            )
+            if target is None:
+                raise SessionApiError(f"compaction checkpoint {supersedes!r} not found")
+            if target.owner != owner:
+                raise SessionApiError(
+                    "compaction checkpoint cannot supersede a checkpoint owned by another owner"
+                )
+        try:
+            checkpoint = await self._runtime.create_compaction_checkpoint(
+                SessionId(session_id),
+                text,
+                turn_ids=turn_ids,
+                owner=owner,
+                status=status,
+                supersedes=supersedes,
+                sealed=raw_sealed,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ValueError as error:
+            raise SessionApiError(str(error), code="bad_request", status=400) from error
+        result_payload = _compaction_payload(checkpoint)
+        return {
+            **result_payload,
+            "checkpoint": result_payload,
+            "compaction": result_payload,
+        }
+
+    async def list_compactions(
+        self,
+        session_id: str,
+        *,
+        owner: str | None = None,
+    ) -> dict[str, object]:
+        await self._ensure_session(session_id)
+        parsed_owner = await self._parse_summary_owner(session_id, owner)
+        try:
+            checkpoints = await self._runtime.compaction_checkpoints(
+                SessionId(session_id),
+                owner=parsed_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        payloads = [_compaction_payload(item) for item in checkpoints]
+        result: dict[str, object] = {
+            "session_id": session_id,
+            "compactions": payloads,
+            "checkpoints": payloads,
+            "items": payloads,
+        }
+        if parsed_owner is not None:
+            result["owner"] = str(parsed_owner)
+        return result
+
+    async def get_compaction(
+        self,
+        session_id: str,
+        checkpoint_id: str,
+        *,
+        owner: str | None = None,
+    ) -> dict[str, object]:
+        await self._ensure_session(session_id)
+        parsed_owner = await self._parse_summary_owner(session_id, owner)
+        try:
+            checkpoint = await self._runtime.get_compaction_checkpoint(
+                SessionId(session_id),
+                CompactionId(checkpoint_id),
+                owner=parsed_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        if checkpoint is None:
+            raise SessionApiError(
+                f"compaction checkpoint {checkpoint_id!r} not found",
+                code="compaction_not_found",
+                status=404,
+            )
+        result_payload = _compaction_payload(checkpoint)
+        return {
+            **result_payload,
+            "checkpoint": result_payload,
+            "compaction": result_payload,
         }
 
     async def steps(self, session_id: str, *, turn_id: str | None = None) -> dict[str, object]:
@@ -1735,6 +1916,36 @@ def _parse_user_input_payload(
     except (TypeError, ValueError) as error:
         raise SessionApiError(f"invalid user input: {error}") from error
     return step, exchange_id
+
+
+def _compaction_payload(checkpoint: CompactionCheckpoint) -> dict[str, object]:
+    snapshot_payload: dict[str, object] = {
+        "line_hash": checkpoint.snapshot.line_hash,
+        "context_mode": checkpoint.snapshot.context_mode.value,
+        "tip": (str(checkpoint.snapshot.tip) if checkpoint.snapshot.tip is not None else None),
+        "frame_id": checkpoint.snapshot.frame_id,
+    }
+    return {
+        "id": str(checkpoint.id),
+        "checkpoint_id": str(checkpoint.id),
+        "session_id": str(checkpoint.session_id),
+        "owner": str(checkpoint.owner),
+        "participant_id": checkpoint.owner.participant_id,
+        "status": checkpoint.status.value,
+        "sealed": checkpoint.sealed,
+        "is_sealed": checkpoint.is_sealed,
+        "read_only": checkpoint.read_only,
+        "turn_ids": [str(turn_id) for turn_id in checkpoint.turn_ids],
+        "snapshot": snapshot_payload,
+        "source_hash": checkpoint.source_hash,
+        "text": checkpoint.text,
+        "tip": str(checkpoint.tip) if checkpoint.tip is not None else None,
+        "context_mode": (
+            checkpoint.context_mode.value if checkpoint.context_mode is not None else None
+        ),
+        "supersedes": (str(checkpoint.supersedes) if checkpoint.supersedes is not None else None),
+        "created_at": checkpoint.created_at.isoformat(),
+    }
 
 
 def _dyn_summary_payload(summary: DynTurn) -> dict[str, object]:

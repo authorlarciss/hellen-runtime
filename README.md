@@ -165,6 +165,33 @@ filtering: shared turns plus the selected participant's private turns (or
 shared only for `owner=shared`). Participant responses/session payloads also
 include `participants_by_id`/`by_id` maps.
 
+## Compaction checkpoints
+
+Runtime exposes public harness compaction checkpoints:
+
+```text
+POST /api/v1/sessions/{id}/compactions
+GET  /api/v1/sessions/{id}/compactions[?owner=shared|participant:<id>]
+GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
+```
+
+- POST accepts `text`, optional `prefix` (owner-visible turn-id prefix list
+  or positive turn count; omitted = full owner-visible line), `owner`,
+  `status` (`active|sealed|superseded|stale|unknown`), `supersedes`,
+  `sealed` (bool, default true); alias `turn_ids` for prefix list;
+- validation: unknown fields/text/status/owner format/prefix/sealed/
+  supersedes/empty line/non-prefix range → 400; unknown session → 404
+  `session_not_found`; unknown owner participant → 404
+  `participant_not_found`; unknown/wrong-owner checkpoint on GET → 404
+  `compaction_not_found`; `supersedes` must exist and belong to same owner;
+- response includes `snapshot` (`line_hash`, `tip`, `context_mode`,
+  `frame_id`), `turn_ids`, `source_hash`, `status`, `sealed`, `owner`,
+  `supersedes`, `created_at` (plus top-level/`checkpoint`/`compaction`
+  aliases); list returns `compactions`/`checkpoints`/`items`;
+- capabilities include `sessions.compactions`; checkpoints persist in archive
+  across reopen and are consumed by harness context (non-sealed/non-active/
+  stale checkpoints fall back to raw history).
+
 ## Range/owner dynamic summaries
 
 Runtime exposes public harness `write_summary` / `summaries` (dyn archive) as:

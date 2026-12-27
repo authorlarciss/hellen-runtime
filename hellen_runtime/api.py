@@ -1270,6 +1270,30 @@ class RuntimeApi:
                     session_id,
                     _json_body(body),
                 )
+            if tail == ["compactions"]:
+                if method == "GET":
+                    owner_values = query.get("owner")
+                    owner = owner_values[0] if owner_values else None
+                    return 200, await service.list_compactions(
+                        session_id,
+                        owner=owner,
+                    )
+                if method == "POST":
+                    return 201, await service.create_compaction(
+                        session_id,
+                        _json_body(body),
+                    )
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) == 2 and tail[0] == "compactions":
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                owner_values = query.get("owner")
+                owner = owner_values[0] if owner_values else None
+                return 200, await service.get_compaction(
+                    session_id,
+                    tail[1],
+                    owner=owner,
+                )
             if tail == ["steps"]:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
