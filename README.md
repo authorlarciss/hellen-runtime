@@ -282,6 +282,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   DELETE returns card with `status=deleted`; restore returns `status=active`;
 - missing cards -> 404 `archive_not_found`; invalid payload/filters/CAS types
   -> 400 `bad_request`; reserved catalog mutations -> 409;
+- read-only archive-scoped entities endpoint:
+  `GET /api/v1/archives/{archive_id}/entities?kind=&include_deleted=&limit=&offset=&q=`
+  (scope `archive.read`); it builds a scoped `ArchiveEngine` over the shared
+  catalog storage/registry for the requested archive id (not `session_engine`),
+  returns compact safe payload `id/kind/archive_id/rev/deleted/updated_at/
+  facets` plus `entities/items/ids/count/total/limit/offset`; supports
+  canonical or local `kind` filter, `include_deleted`, case-insensitive `q`,
+  and stable id pagination (default limit 50); same raw entity id in different
+  archives is distinguished by `archive_id`; missing/empty archive -> 404
+  `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
+  404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
+  leak); capability `archives.entities`;
 - safe metadata `archives`/`archive_catalog` (enabled, catalog id, card kind,
   scopes, filters/sort fields/operations; no card data/secrets) is exposed in
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability

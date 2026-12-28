@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
 from hellen_agora.delta.public.axis_storage import StorageAdapter
-from hellen_agora.psi.contracts.alpha import CommandContext
+from hellen_agora.psi.contracts.alpha import ArchiveValidationError, CommandContext
 from hellen_agora.psi.contracts.beta import (
     ARCHIVE_CARD_KIND,
     DEFAULT_ARCHIVE_ID,
@@ -1435,9 +1435,11 @@ def _resolve_archive_id(value: object, *, env: Mapping[str, str]) -> str:
         else:
             raise ValueError("archive_id must be a string")
     except (TypeError, ValueError) as error:
-        raise ValueError(f"archive_id is invalid: {error}") from error
+        raise ArchiveValidationError(f"archive_id is invalid: {error}") from error
     if is_reserved_archive_id(resolved):
-        raise ValueError(f"archive_id {str(resolved)!r} is reserved for the system catalog archive")
+        raise ArchiveValidationError(
+            f"archive_id {str(resolved)!r} is reserved for the system catalog archive"
+        )
     return str(resolved)
 
 
@@ -1913,6 +1915,7 @@ class Runtime:
             "archive",
             "archive.entities",
             "archives.catalog",
+            "archives.entities",
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.extend(

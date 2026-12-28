@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from hellen_agora.psi.contracts.beta import (
@@ -14,7 +15,11 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveCatalogConflictError,
     ArchiveCatalogError,
     ArchiveCatalogNotFoundError,
+    ArchiveEngine,
+    ArchiveId,
+    is_reserved_archive_id,
 )
+from hellen_storage.psi.contracts.iota import facet_to_data
 
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE
@@ -124,6 +129,7 @@ def archive_catalog_metadata(
             "delete",
             "restore",
             "stats",
+            "entities",
         ],
     }
 
@@ -268,6 +274,150 @@ class ArchiveCatalogService:
             **payload,
             "card": dict(payload),
             "archive": dict(payload),
+        }
+
+    @staticmethod
+    def _entity_updated_at(entity: Any) -> str:
+        for axis, values in entity.facets.items():
+            if axis.endswith("updated_at"):
+                for value in values:
+                    if hasattr(value, "value") and isinstance(value.value, (int, float)):
+                        return (
+                            datetime.fromtimestamp(value.value / 1000, tz=UTC)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+        return str(entity.provenance.at.isoformat())
+
+    @classmethod
+    def _entity_payload(cls, entity: Any) -> dict[str, object]:
+        facets = {
+            axis: [facet_to_data(value) for value in values]
+            for axis, values in sorted(entity.facets.items())
+        }
+        return {
+            "id": str(entity.id),
+            "kind": str(entity.kind),
+            "archive_id": entity.archive_id,
+            "rev": entity.rev,
+            "deleted": entity.deleted_at is not None,
+            "updated_at": cls._entity_updated_at(entity),
+            "facets": facets,
+        }
+
+    @staticmethod
+    def _entity_matches_query(entity: Any, query: str) -> bool:
+        needle = query.casefold()
+        if needle in str(entity.id).casefold() or needle in str(entity.kind).casefold():
+            return True
+        for values in entity.facets.values():
+            for value in values:
+                raw = getattr(value, "value", getattr(value, "target", None))
+                if raw is not None and needle in str(raw).casefold():
+                    return True
+        return False
+
+    async def list_archive_entities(
+        self,
+        archive_id: str,
+        query: Mapping[str, list[str]],
+    ) -> dict[str, object]:
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        kind = _query_single(query, "kind")
+        if kind is not None and not kind.strip():
+            kind = None
+        include_deleted_raw = _query_single(query, "include_deleted")
+        include_deleted = (
+            _parse_bool_text(include_deleted_raw, "include_deleted")
+            if include_deleted_raw is not None
+            else False
+        )
+        q_raw = _query_single(query, "q")
+        q = q_raw if q_raw is not None and q_raw.strip() else None
+        limit_raw = _query_single(query, "limit")
+        limit = 50
+        if limit_raw is not None:
+            try:
+                limit = int(limit_raw)
+            except ValueError as error:
+                raise ArchiveCatalogApiError("limit must be a non-negative integer") from error
+            limit = _parse_nonnegative_int(limit, "limit")
+        offset_raw = _query_single(query, "offset")
+        offset = 0
+        if offset_raw is not None:
+            try:
+                offset = int(offset_raw)
+            except ValueError as error:
+                raise ArchiveCatalogApiError("offset must be a non-negative integer") from error
+            offset = _parse_nonnegative_int(offset, "offset")
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            all_entities = await scoped.list(include_deleted=True)
+            if not all_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        kinds: set[str] | None = None
+        if kind is not None:
+            normalized_kind = kind.strip()
+            if "." in normalized_kind:
+                kinds = {normalized_kind}
+            else:
+                kinds = {
+                    manifest.canonical_kind(local)
+                    for manifest in scoped.types
+                    for local in manifest.object_kinds
+                    if local == normalized_kind
+                } or {normalized_kind}
+        filtered = [
+            entity
+            for entity in all_entities
+            if (include_deleted or entity.deleted_at is None)
+            and (kinds is None or str(entity.kind) in kinds)
+            and (q is None or self._entity_matches_query(entity, q))
+        ]
+        filtered.sort(key=lambda entity: (str(entity.id), str(entity.kind)))
+        total = len(filtered)
+        page = filtered[offset : offset + limit]
+        payloads = [self._entity_payload(entity) for entity in page]
+        return {
+            "archive_id": scope,
+            "entities": payloads,
+            "items": payloads,
+            "ids": [str(item["id"]) for item in payloads],
+            "count": len(payloads),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "include_deleted": include_deleted,
         }
 
     async def _rev_for(self, archive_id: str) -> int:

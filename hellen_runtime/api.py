@@ -1780,6 +1780,13 @@ class RuntimeApi:
                         payload,
                         expected_rev_query=expected_rev_query,
                     )
+                if action == "entities":
+                    if method != "GET":
+                        return 405, {"code": "method_not_allowed"}
+                    return 200, await service.list_archive_entities(
+                        archive_id,
+                        query,
+                    )
                 return 404, {"code": "not_found"}
             return 404, {"code": "not_found"}
         except ArchiveCatalogApiError as error:
