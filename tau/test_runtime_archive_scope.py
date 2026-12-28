@@ -33,7 +33,7 @@ from hellen_runtime.main import ready_payload
 from hellen_runtime.runtime import Runtime
 
 NOW = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
-SESSION_KIND = "hellen.agent.session"
+SESSION_KIND = "hellen.session.session"
 
 
 def _clear_env(monkeypatch: Any) -> None:

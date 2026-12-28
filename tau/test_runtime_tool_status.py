@@ -378,21 +378,21 @@ async def test_legacy_step_without_status_axes_reads_defaults_in_runtime(
     await store.append_turn(agent_turn)
     legacy = Entity(
         id=EntityId("step_legacy"),
-        kind=Kind("hellen.agent.step"),
+        kind=Kind("hellen.session.step"),
         provenance=Provenance(actor=Actor.AGENT, source="test", at=NOW),
         capabilities=frozenset({Capability.EDITABLE}),
         facets={
-            "hellen.agent.step_session": (ReferenceValue(target=EntityId(str(session.id))),),
-            "hellen.agent.step_turn": (ReferenceValue(target=EntityId(str(agent_turn.id))),),
-            "hellen.agent.step_index": (MeasurableValue(value=1.0),),
-            "hellen.agent.step_iteration": (MeasurableValue(value=1.0),),
-            "hellen.agent.step_kind": (CategoricalValue(value="tool_call"),),
-            "hellen.agent.step_call_id": (TextValue(value="call-legacy"),),
-            "hellen.agent.step_tool": (TextValue(value="echo"),),
-            "hellen.agent.step_input": (TextValue(value="{}"),),
-            "hellen.agent.step_ok": (CategoricalValue(value="true"),),
-            "hellen.agent.step_output": (TextValue(value='"ok"'),),
-            "hellen.agent.step_created_at": (DateValue(value=int(NOW.timestamp() * 1000)),),
+            "hellen.session.step_session": (ReferenceValue(target=EntityId(str(session.id))),),
+            "hellen.session.step_turn": (ReferenceValue(target=EntityId(str(agent_turn.id))),),
+            "hellen.session.step_index": (MeasurableValue(value=1.0),),
+            "hellen.session.step_iteration": (MeasurableValue(value=1.0),),
+            "hellen.session.step_kind": (CategoricalValue(value="tool_call"),),
+            "hellen.session.step_call_id": (TextValue(value="call-legacy"),),
+            "hellen.session.step_tool": (TextValue(value="echo"),),
+            "hellen.session.step_input": (TextValue(value="{}"),),
+            "hellen.session.step_ok": (CategoricalValue(value="true"),),
+            "hellen.session.step_output": (TextValue(value='"ok"'),),
+            "hellen.session.step_created_at": (DateValue(value=int(NOW.timestamp() * 1000)),),
         },
     )
     errors = await engine.append(legacy, _AGENT_CONTEXT)

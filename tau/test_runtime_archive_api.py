@@ -78,7 +78,7 @@ async def test_archive_entities_and_etag_via_runtime(tmp_path: Path) -> None:
         entity = entities[0]
         assert isinstance(entity, dict)
         assert entity["id"] == ids[0]
-        assert entity["kind"] == "hellen.agent.session"
+        assert entity["kind"] == "hellen.session.session"
         address = entity["address"]
         assert isinstance(address, str)
         assert address.startswith("hellen://axis/entity/")
