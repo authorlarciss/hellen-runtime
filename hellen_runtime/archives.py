@@ -8,6 +8,7 @@ from typing import Any
 from hellen_agora.psi.contracts.beta import (
     ARCHIVE_CARD_KIND,
     CATALOG_ARCHIVE_ID,
+    DEFAULT_ARCHIVE_ID,
     ArchiveCard,
     ArchiveCatalog,
     ArchiveCatalogConflictError,
@@ -107,6 +108,7 @@ def archive_catalog_metadata() -> dict[str, object]:
         "enabled": True,
         "catalog_archive_id": str(CATALOG_ARCHIVE_ID),
         "reserved_archive_id": str(CATALOG_ARCHIVE_ID),
+        "session_archive_id": str(DEFAULT_ARCHIVE_ID),
         "archive_card_kind": str(ARCHIVE_CARD_KIND),
         "read_scope": SCOPE_ARCHIVE_READ,
         "write_scope": SCOPE_ARCHIVE_WRITE,

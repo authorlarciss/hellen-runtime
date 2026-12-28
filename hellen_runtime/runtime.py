@@ -11,7 +11,7 @@ import secrets
 import threading
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar
@@ -20,7 +20,12 @@ from urllib.parse import urlsplit
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
 from hellen_agora.delta.public.axis_storage import StorageAdapter
-from hellen_agora.psi.contracts.beta import ArchiveCatalog
+from hellen_agora.psi.contracts.beta import (
+    ARCHIVE_CARD_KIND,
+    DEFAULT_ARCHIVE_ID,
+    ArchiveCatalog,
+)
+from hellen_axis.psi.contracts.alpha import Entity
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
@@ -62,7 +67,7 @@ from hellen_harness.psi.contracts.beta import (
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.delta.public.blob_store import FileBlobStore
-from hellen_storage.psi.contracts.alpha import IBlobStore
+from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine
 from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
@@ -1318,6 +1323,65 @@ def _desktop_metadata(backend: DesktopBackend | None) -> dict[str, object]:
     }
 
 
+async def _migrate_catalog_non_card_entities(
+    storage: IStorageEngine,
+    *,
+    session_engine: ArchiveEngine,
+    catalog_engine: ArchiveEngine,
+) -> tuple[int, int]:
+    """Idempotent safe move of non-archive-card entities from catalog to legacy.
+
+    Runtime regression versions created sessions/agent-store entities under
+    the reserved ``hellen.catalog`` archive scope. Copy them to the session
+    archive scope in one atomic batch (preserving references), then remove the
+    source copies. Existing legacy entities are never overwritten; on content
+    conflict the legacy entity wins and the catalog copy is left untouched.
+    Returns ``(migrated, skipped)``.
+    """
+    catalog_scope = catalog_engine.archive_id
+    session_scope = session_engine.archive_id
+    if catalog_scope == session_scope:
+        return 0, 0
+    catalog_entities = await storage.list_entities(
+        include_deleted=True,
+        archive_id=catalog_scope,
+    )
+    non_cards = [
+        entity for entity in catalog_entities if str(entity.kind) != str(ARCHIVE_CARD_KIND)
+    ]
+    if not non_cards:
+        return 0, 0
+    legacy_entities = await storage.list_entities(
+        include_deleted=True,
+        archive_id=session_scope,
+    )
+    legacy_by_id = {str(entity.id): entity for entity in legacy_entities}
+    to_write: list[Entity] = []
+    source_ids: list[Entity] = []
+    skipped = 0
+    for entity in non_cards:
+        candidate = replace(entity, archive_id=session_scope, rev=0)
+        existing = legacy_by_id.get(str(entity.id))
+        if existing is None:
+            to_write.append(candidate)
+            source_ids.append(entity)
+            continue
+        existing_norm = replace(existing, archive_id=session_scope, rev=0)
+        if existing_norm == candidate:
+            source_ids.append(entity)
+        else:
+            skipped += 1
+    migrated = 0
+    if to_write:
+        errors = await storage.bulk_upsert(to_write)
+        if errors:
+            return 0, skipped + len(to_write)
+        migrated = len(to_write)
+    for entity in source_ids:
+        await storage.delete(entity.id, archive_id=catalog_scope)
+    return migrated, skipped
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeInfo:
     """Что shell должен знать о запущенном sidecar."""
@@ -1843,6 +1907,8 @@ class Runtime:
         self._leases: SessionLeaseManager | None = None
         self._api: RuntimeApi | None = None
         self._archive_engine: ArchiveEngine | None = None
+        self._session_engine: ArchiveEngine | None = None
+        self._catalog_engine: ArchiveEngine | None = None
         self._archive_catalog: ArchiveCatalog | None = None
         self._archives_metadata: dict[str, object] = archive_catalog_metadata()
         self.info: RuntimeInfo | None = None
@@ -1869,10 +1935,26 @@ class Runtime:
         lease_backend = RuntimeLeaseBackend(leases, worker)
         session_storage = StorageResolver().make_json_storage(ledger_root)
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
-        archive_engine_base = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
+        axis_storage = StorageAdapter(session_storage)
+        archive_engine_base = ArchiveEngine(archive_registry, axis_storage)
         archive_catalog = ArchiveCatalog(archive_engine_base)
-        archive_engine = archive_catalog.engine
+        catalog_engine = archive_catalog.engine
+        session_engine = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=DEFAULT_ARCHIVE_ID,
+        )
+        await session_engine.sync_manifests()
+        await _migrate_catalog_non_card_entities(
+            session_storage,
+            session_engine=session_engine,
+            catalog_engine=catalog_engine,
+        )
         self._archive_catalog = archive_catalog
+        self._session_engine = session_engine
+        self._catalog_engine = catalog_engine
+        archive_engine = session_engine
         runtime_blob_store = self._blob_store if self._runtime_blob_store_available() else None
         active_spill_sink = (
             self._spill_sink
@@ -2128,6 +2210,8 @@ class Runtime:
             self._leases = None
             self._api = None
             self._archive_engine = None
+            self._session_engine = None
+            self._catalog_engine = None
             self._archive_catalog = None
             raise
         api_url = f"http://{self.host}:{api_port}"
@@ -2384,6 +2468,18 @@ class Runtime:
         return self._archive_catalog
 
     @property
+    def archive_engine(self) -> ArchiveEngine | None:
+        return self._session_engine
+
+    @property
+    def session_engine(self) -> ArchiveEngine | None:
+        return self._session_engine
+
+    @property
+    def catalog_engine(self) -> ArchiveEngine | None:
+        return self._catalog_engine
+
+    @property
     def web_fetch_tool(self) -> WebFetchTool | None:
         return self._web_fetch_tool
 
@@ -2503,6 +2599,8 @@ class Runtime:
         self._participant_invoker.detach()
         self._leases = None
         self._archive_engine = None
+        self._session_engine = None
+        self._catalog_engine = None
         self._archive_catalog = None
         self._agent = None
 

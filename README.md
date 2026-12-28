@@ -286,6 +286,19 @@ PUT    /api/v1/archives/{archive_id}/stats
   scopes, filters/sort fields/operations; no card data/secrets) is exposed in
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability
   `archives.catalog`;
+- archive scopes are isolated on one shared storage/registry: `session_engine`
+  uses `legacy` (`DEFAULT_ARCHIVE_ID`) for AgentRuntime/AgentStore/sessions and
+  `/api/v1/entities` (`ArchiveApi`), while `catalog_engine` uses the reserved
+  `hellen.catalog` scope for `/api/v1/archives`/cards; legacy sessions remain
+  visible, new sessions land in `legacy`, catalog cards never appear in
+  `/api/v1/entities`; both engines share the same manifests/schema (session
+  and catalog axes coexist);
+- safe idempotent one-time migration on bootstrap moves non-`archive_card`
+  entities found in `hellen.catalog` (bug-era regression data) to `legacy` in
+  one atomic `bulk_upsert` batch before deleting the source copies; existing
+  legacy entities are never overwritten (content conflict keeps legacy and
+  leaves the catalog copy untouched for manual inspection), cards stay in
+  `hellen.catalog`; migration is a no-op after successful move;
 - cards persist in runtime archive storage across Runtime reopen;
 - successful mutations publish events through the existing runtime event bus:
   `archive.card.created`, `archive.card.updated`, `archive.card.deleted`,
