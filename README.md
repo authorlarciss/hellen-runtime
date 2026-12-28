@@ -225,9 +225,15 @@ POST  /api/v1/notes/{note_id}/revise
   visibility:
   - no `owner` (legacy): shared notes only;
   - `owner=shared`: shared notes;
-  - `owner=participant:<id>`: shared + that participant's private notes;
+  - `owner=participant:<id>`: must reference an existing active agent
+    participant (unknown 404 `participant_not_found`, non-agent 400
+    `participant_not_agent`, disabled 400 `participant_disabled`), returns
+    shared + that participant's private notes;
   - foreign private notes are hidden; direct `GET /notes/{id}` for a foreign
     or invisible note returns 404 `note_not_found`;
+  - the same active-agent owner validation applies to create/revise/update
+    owner bodies and query parameters; `owner=shared` and omitted/legacy owner
+    stay unchanged;
 - `PATCH /notes/{id}` updates `text` in place (owner-scoped, same id/owner);
   `POST /notes/{id}/revise` appends a superseding note (`supersedes=<old id>`,
   optional `new_id`/`id`/`note_id`, `author`, `owner`); foreign/invisible

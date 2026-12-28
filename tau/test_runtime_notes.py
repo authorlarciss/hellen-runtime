@@ -60,6 +60,37 @@ async def _create_session(tmp_path: Path, info: Any) -> str:
     return str(created["id"])
 
 
+async def _add_participant(
+    info: Any,
+    sid: str,
+    participant_id: str,
+    *,
+    kind: str = "agent",
+) -> None:
+    status, _ = _request(
+        info.api_url + f"/api/v1/sessions/{sid}/participants",
+        method="POST",
+        token=info.token,
+        payload={
+            "participant_id": participant_id,
+            "kind": kind,
+            "display_name": participant_id.title(),
+        },
+    )
+    assert status == 201
+
+
+async def _disable_participant(info: Any, sid: str, participant_id: str) -> None:
+    status, patched = _request(
+        info.api_url + f"/api/v1/sessions/{sid}/participants/{participant_id}",
+        method="PATCH",
+        token=info.token,
+        payload={"status": "disabled"},
+    )
+    assert status == 200
+    assert patched["status"] == "disabled"
+
+
 async def _subscribe(runtime: Runtime) -> Subscription:
     async def subscribe() -> Subscription:
         return await runtime._events.subscribe()
@@ -124,6 +155,11 @@ async def test_notes_create_list_get_owner_visibility_and_capabilities(
         assert status == 200
         assert "sessions.notes" in caps["capabilities"]
         sid = await _create_session(tmp_path, info)
+        await _add_participant(info, sid, "alice")
+        await _add_participant(info, sid, "bob")
+        await _add_participant(info, sid, "human", kind="user")
+        await _add_participant(info, sid, "dormant")
+        await _disable_participant(info, sid, "dormant")
         base = info.api_url + f"/api/v1/sessions/{sid}/notes"
 
         status, created_shared = _request(
@@ -223,6 +259,43 @@ async def test_notes_create_list_get_owner_visibility_and_capabilities(
         assert status == 404
         assert missing["code"] == "note_not_found"
 
+        # Owner participant validation matches summaries/compactions:
+        # unknown 404, non-agent 400, disabled 400 for create/list/get.
+        for owner_value, expected_status, expected_code in (
+            ("participant:nobody", 404, "participant_not_found"),
+            ("participant:human", 400, "participant_not_agent"),
+            ("participant:dormant", 400, "participant_disabled"),
+        ):
+            status, problem = _request(
+                base,
+                method="POST",
+                token=info.token,
+                payload={"text": "bad owner note", "owner": owner_value},
+            )
+            assert status == expected_status, owner_value
+            assert problem["code"] == expected_code
+            status, problem = _request(
+                base + f"?owner={owner_value}",
+                token=info.token,
+            )
+            assert status == expected_status, owner_value
+            assert problem["code"] == expected_code
+            status, problem = _request(
+                notes_api + f"/{shared_id}?owner={owner_value}",
+                token=info.token,
+            )
+            assert status == expected_status, owner_value
+            assert problem["code"] == expected_code
+        status, unchanged = _request(base, token=info.token)
+        assert status == 200
+        assert [item["id"] for item in unchanged["notes"]] == [shared_id]
+        status, shared_still = _request(
+            notes_api + f"/{shared_id}?owner=shared",
+            token=info.token,
+        )
+        assert status == 200
+        assert shared_still["id"] == shared_id
+
         # Legacy defaults: omitted author/owner -> user/shared, visible to legacy.
         status, legacy_created = _request(
             base,
@@ -264,6 +337,11 @@ async def test_notes_patch_revise_events_active_only_validation_and_reopen(
     revised_id = ""
     try:
         sid = await _create_session(tmp_path, info)
+        await _add_participant(info, sid, "alice")
+        await _add_participant(info, sid, "bob")
+        await _add_participant(info, sid, "human", kind="user")
+        await _add_participant(info, sid, "dormant")
+        await _disable_participant(info, sid, "dormant")
         base = info.api_url + f"/api/v1/sessions/{sid}/notes"
         notes_api = info.api_url + "/api/v1/notes"
         subscription = await _subscribe(runtime)
@@ -516,6 +594,45 @@ async def test_notes_patch_revise_events_active_only_validation_and_reopen(
             )
             assert status == 200
             assert old_get["supersedes"] is None
+
+            # Owner validation on PATCH/revise queries and bodies.
+            for owner_value, expected_status, expected_code in (
+                ("participant:nobody", 404, "participant_not_found"),
+                ("participant:human", 400, "participant_not_agent"),
+                ("participant:dormant", 400, "participant_disabled"),
+            ):
+                status, problem = _request(
+                    notes_api + f"/{revised_id}?owner={owner_value}",
+                    method="PATCH",
+                    token=info.token,
+                    payload={"text": "bad owner patch"},
+                )
+                assert status == expected_status, owner_value
+                assert problem["code"] == expected_code
+                status, problem = _request(
+                    notes_api + f"/{revised_id}/revise",
+                    method="POST",
+                    token=info.token,
+                    payload={"text": "bad owner revise", "owner": owner_value},
+                )
+                assert status == expected_status, owner_value
+                assert problem["code"] == expected_code
+                status, problem = _request(
+                    notes_api + f"/{revised_id}/revise?owner={owner_value}",
+                    method="POST",
+                    token=info.token,
+                    payload={"text": "bad owner revise"},
+                )
+                assert status == expected_status, owner_value
+                assert problem["code"] == expected_code
+                status, problem = _request(
+                    base + f"/{revised_id}?owner={owner_value}",
+                    method="PATCH",
+                    token=info.token,
+                    payload={"text": "bad owner session patch"},
+                )
+                assert status == expected_status, owner_value
+                assert problem["code"] == expected_code
 
             # Foreign revise hidden; shared revise with foreign owner conflicts.
             status, foreign_revise = _request(

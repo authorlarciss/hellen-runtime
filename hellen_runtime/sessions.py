@@ -671,7 +671,8 @@ class SessionServiceApi:
             return note.owner.is_shared
         return note.owner.is_shared or note.owner == owner
 
-    async def _parse_note_owner(self, raw_owner: object) -> DynOwner | None:
+    @staticmethod
+    def _parse_note_owner_syntax(raw_owner: object) -> DynOwner | None:
         if raw_owner is None:
             return None
         if (
@@ -684,6 +685,20 @@ class SessionServiceApi:
             return DynOwner(raw_owner)
         except ValueError as error:
             raise SessionApiError("owner must be shared or participant:<id>") from error
+
+    async def _parse_note_owner(
+        self,
+        session_id: str,
+        raw_owner: object,
+    ) -> DynOwner | None:
+        parsed = self._parse_note_owner_syntax(raw_owner)
+        if parsed is None or parsed.is_shared:
+            return parsed
+        return await self._parse_summary_owner(
+            session_id,
+            raw_owner,
+            require_active_agent=True,
+        )
 
     @staticmethod
     def _parse_note_author(value: object) -> NoteAuthor:
@@ -713,12 +728,11 @@ class SessionServiceApi:
             "updated_at": updated_at.isoformat(),
         }
 
-    async def _find_note(
+    async def _fetch_note(
         self,
         note_id: str,
         *,
         session_id: str | None = None,
-        owner: DynOwner | None = None,
     ) -> Note | None:
         if not isinstance(note_id, str) or not note_id.strip():
             raise SessionApiError("note_id must be a non-empty string")
@@ -743,12 +757,23 @@ class SessionServiceApi:
                 )
             except SessionNotFoundError:
                 continue
-            if note is None:
-                continue
-            if not self._note_visible(note, owner):
-                return None
-            return note
+            if note is not None:
+                return note
         return None
+
+    async def _find_note(
+        self,
+        note_id: str,
+        *,
+        session_id: str | None = None,
+        owner: DynOwner | None = None,
+    ) -> Note | None:
+        note = await self._fetch_note(note_id, session_id=session_id)
+        if note is None:
+            return None
+        if not self._note_visible(note, owner):
+            return None
+        return note
 
     async def list_notes(
         self,
@@ -757,9 +782,17 @@ class SessionServiceApi:
         owner: str | None = None,
         active_only: bool = True,
     ) -> dict[str, object]:
-        parsed_owner = await self._parse_note_owner(owner)
+        self._parse_note_owner_syntax(owner)
         try:
             await self._ensure_session(session_id)
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        parsed_owner = await self._parse_note_owner(session_id, owner)
+        try:
             notes = await self._runtime.notes(
                 SessionId(session_id),
                 owner=None,
@@ -793,13 +826,17 @@ class SessionServiceApi:
         owner: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, object]:
-        parsed_owner = await self._parse_note_owner(owner)
-        note = await self._find_note(
-            note_id,
-            session_id=session_id,
-            owner=parsed_owner,
-        )
+        self._parse_note_owner_syntax(owner)
+        note = await self._fetch_note(note_id, session_id=session_id)
         if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        owner_session = session_id if session_id is not None else str(note.session_id)
+        parsed_owner = await self._parse_note_owner(owner_session, owner)
+        if not self._note_visible(note, parsed_owner):
             raise SessionApiError(
                 f"note {note_id!r} not found",
                 code="note_not_found",
@@ -820,8 +857,6 @@ class SessionServiceApi:
         text = _required_str(payload.get("text"), "text")
         raw_author = payload.get("author", "user")
         author = self._parse_note_author(raw_author)
-        parsed_owner = await self._parse_note_owner(payload.get("owner"))
-        resolved_owner = parsed_owner if parsed_owner is not None else DynOwner.SHARED
         raw_supersedes = payload.get("supersedes")
         supersedes = (
             _required_str(raw_supersedes, "supersedes") if raw_supersedes is not None else None
@@ -835,6 +870,8 @@ class SessionServiceApi:
                 code="session_not_found",
                 status=404,
             ) from error
+        parsed_owner = await self._parse_note_owner(session_id, payload.get("owner"))
+        resolved_owner = parsed_owner if parsed_owner is not None else DynOwner.SHARED
         if supersedes is not None:
             target = await self._find_note(
                 supersedes,
@@ -890,13 +927,17 @@ class SessionServiceApi:
             raise SessionApiError(f"unknown note fields: {sorted(unknown)}")
         text = _required_str(payload.get("text"), "text")
         raw_owner = self._merge_note_owner(payload.get("owner"), owner_query)
-        parsed_owner = await self._parse_note_owner(raw_owner)
-        note = await self._find_note(
-            note_id,
-            session_id=session_id,
-            owner=parsed_owner,
-        )
+        self._parse_note_owner_syntax(raw_owner)
+        note = await self._fetch_note(note_id, session_id=session_id)
         if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        owner_session = session_id if session_id is not None else str(note.session_id)
+        parsed_owner = await self._parse_note_owner(owner_session, raw_owner)
+        if not self._note_visible(note, parsed_owner):
             raise SessionApiError(
                 f"note {note_id!r} not found",
                 code="note_not_found",
@@ -945,14 +986,18 @@ class SessionServiceApi:
         raw_author = payload.get("author")
         author = self._parse_note_author(raw_author) if raw_author is not None else None
         raw_owner = self._merge_note_owner(payload.get("owner"), owner_query)
-        parsed_owner = await self._parse_note_owner(raw_owner)
+        self._parse_note_owner_syntax(raw_owner)
         new_id = self._parse_note_id_alias(payload, ("new_id", "id", "note_id"))
-        note = await self._find_note(
-            note_id,
-            session_id=session_id,
-            owner=parsed_owner,
-        )
+        note = await self._fetch_note(note_id, session_id=session_id)
         if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        owner_session = session_id if session_id is not None else str(note.session_id)
+        parsed_owner = await self._parse_note_owner(owner_session, raw_owner)
+        if not self._note_visible(note, parsed_owner):
             raise SessionApiError(
                 f"note {note_id!r} not found",
                 code="note_not_found",
