@@ -245,6 +245,8 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "lsp": dict(info.lsp),
         "lsp_enabled": bool(info.lsp.get("enabled", False)),
         "lsp_server": info.lsp_server,
+        "archives": dict(info.archives),
+        "archive_catalog": dict(info.archive_catalog),
         "tool_audit": dict(info.tool_audit),
         "audit": dict(info.audit),
         "tool_audit_log": info.tool_audit_log,

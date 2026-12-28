@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.gamma.public.archive_api import ArchiveApi
+from hellen_agora.psi.contracts.beta import ArchiveCatalog
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -43,6 +44,11 @@ from hellen_runtime.agents import (
     wait_metadata,
 )
 from hellen_runtime.approvals import ApprovalApiError, ApprovalService
+from hellen_runtime.archives import (
+    ArchiveCatalogApiError,
+    ArchiveCatalogService,
+    archive_catalog_metadata,
+)
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
 from hellen_runtime.inbox import InboxInputSource, InboxRunTracker, InboxStore
@@ -75,6 +81,7 @@ from hellen_runtime.tokens import (
     SCOPE_APPROVAL_READ,
     SCOPE_APPROVAL_WRITE,
     SCOPE_ARCHIVE_READ,
+    SCOPE_ARCHIVE_WRITE,
     SCOPE_BLOBS_ADMIN,
     SCOPE_BLOBS_READ,
     SCOPE_BLOBS_WRITE,
@@ -113,6 +120,8 @@ class RuntimeApi:
         agent_runtime: AgentRuntime | None = None,
         agent_store: AgentStore | None = None,
         archive_engine: ArchiveEngine | None = None,
+        archive_catalog: ArchiveCatalog | None = None,
+        archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
         model_config: ModelConfig | None = None,
@@ -230,6 +239,17 @@ class RuntimeApi:
             (blob_max_bytes * 4 // 3) + 8192,
         )
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
+        self._archive_catalog = archive_catalog
+        self._archives_service = (
+            ArchiveCatalogService(archive_catalog) if archive_catalog is not None else None
+        )
+        self._archives = dict(
+            archives
+            if archives is not None
+            else archive_catalog_metadata()
+            if archive_catalog is not None
+            else {}
+        )
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -515,6 +535,8 @@ class RuntimeApi:
                 "lsp": dict(self._lsp),
                 "lsp_enabled": bool(self._lsp.get("enabled", False)),
                 "lsp_server": lsp_server_payload,
+                "archives": dict(self._archives),
+                "archive_catalog": dict(self._archives),
                 "mcp_servers": mcp_servers,
                 "tool_audit": dict(self._tool_audit),
                 "audit": dict(self._tool_audit),
@@ -557,6 +579,8 @@ class RuntimeApi:
                     "spill": dict(self._spill),
                     "mcp": dict(self._mcp),
                     "lsp": dict(self._lsp),
+                    "archives": dict(self._archives),
+                    "archive_catalog": dict(self._archives),
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),
@@ -607,6 +631,9 @@ class RuntimeApi:
 
         if path == "/api/v1/notes" or path.startswith("/api/v1/notes/"):
             return await self._route_notes(method, path, query, body, auth)
+
+        if path == "/api/v1/archives" or path.startswith("/api/v1/archives/"):
+            return await self._route_archives(method, path, query, body, auth)
 
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
             return await self._route_sessions(method, path, query, body, auth)
@@ -1679,6 +1706,82 @@ class RuntimeApi:
             return 404, {"code": "role_not_found", "message": str(error)}
         except KeyError as error:
             return 404, {"code": "not_found", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
+    async def _route_archives(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        required_scope = SCOPE_ARCHIVE_READ if method == "GET" else SCOPE_ARCHIVE_WRITE
+        scope_error = self._require_scope(principal, required_scope)
+        if scope_error is not None:
+            return scope_error
+        service = self._archives_service
+        if service is None:
+            return 503, {
+                "code": "archives_unavailable",
+                "message": "archive catalog is not configured",
+            }
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[:3] != ["api", "v1", "archives"]:
+            return 404, {"code": "not_found"}
+        expected_values = query.get("expected_rev")
+        expected_rev_query = expected_values[0] if expected_values else None
+        try:
+            if len(parts) == 3:
+                if method == "GET":
+                    return 200, await service.list_archives(query)
+                if method == "POST":
+                    return 201, await service.create_archive(_json_body(body))
+                return 405, {"code": "method_not_allowed"}
+            archive_id = parts[3]
+            if len(parts) == 4:
+                if method == "GET":
+                    return 200, await service.get_archive(archive_id)
+                if method in {"PATCH", "PUT"}:
+                    payload = _json_body(body) if body else {}
+                    return 200, await service.update_archive(
+                        archive_id,
+                        payload,
+                        expected_rev_query=expected_rev_query,
+                    )
+                if method == "DELETE":
+                    payload = _json_body(body) if body else {}
+                    return 200, await service.delete_archive(
+                        archive_id,
+                        payload,
+                        expected_rev_query=expected_rev_query,
+                    )
+                return 405, {"code": "method_not_allowed"}
+            if len(parts) == 5:
+                action = parts[4]
+                if action == "restore":
+                    if method != "POST":
+                        return 405, {"code": "method_not_allowed"}
+                    payload = _json_body(body) if body else {}
+                    return 200, await service.restore_archive(
+                        archive_id,
+                        payload,
+                        expected_rev_query=expected_rev_query,
+                    )
+                if action == "stats":
+                    if method not in {"PATCH", "PUT"}:
+                        return 405, {"code": "method_not_allowed"}
+                    payload = _json_body(body) if body else {}
+                    return 200, await service.update_stats(
+                        archive_id,
+                        payload,
+                        expected_rev_query=expected_rev_query,
+                    )
+                return 404, {"code": "not_found"}
+            return 404, {"code": "not_found"}
+        except ArchiveCatalogApiError as error:
+            return error.http_status, error.to_problem()
         except (TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
 

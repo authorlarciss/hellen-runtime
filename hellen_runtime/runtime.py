@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
 from hellen_agora.delta.public.axis_storage import StorageAdapter
+from hellen_agora.psi.contracts.beta import ArchiveCatalog
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
@@ -68,6 +69,7 @@ from hellen_ui.gamma.public.server import serve as serve_ui
 
 from hellen_runtime.agents import wait_metadata
 from hellen_runtime.api import API_VERSION, RuntimeApi
+from hellen_runtime.archives import archive_catalog_metadata
 from hellen_runtime.audit_log import (
     DEFAULT_MAX_AUDIT_BYTES,
     DEFAULT_MAX_AUDIT_FILES,
@@ -1368,6 +1370,8 @@ class RuntimeInfo:
     lsp: dict[str, object] = field(default_factory=dict)
     lsp_enabled: bool = False
     lsp_server: dict[str, object] | None = None
+    archives: dict[str, object] = field(default_factory=dict)
+    archive_catalog: dict[str, object] = field(default_factory=dict)
     tool_audit: dict[str, object] = field(default_factory=dict)
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
@@ -1783,6 +1787,7 @@ class Runtime:
             "blobs.gc",
             "archive",
             "archive.entities",
+            "archives.catalog",
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.extend(
@@ -1838,6 +1843,8 @@ class Runtime:
         self._leases: SessionLeaseManager | None = None
         self._api: RuntimeApi | None = None
         self._archive_engine: ArchiveEngine | None = None
+        self._archive_catalog: ArchiveCatalog | None = None
+        self._archives_metadata: dict[str, object] = archive_catalog_metadata()
         self.info: RuntimeInfo | None = None
 
     def _runtime_blob_store_available(self) -> bool:
@@ -1862,7 +1869,10 @@ class Runtime:
         lease_backend = RuntimeLeaseBackend(leases, worker)
         session_storage = StorageResolver().make_json_storage(ledger_root)
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
-        archive_engine = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
+        archive_engine_base = ArchiveEngine(archive_registry, StorageAdapter(session_storage))
+        archive_catalog = ArchiveCatalog(archive_engine_base)
+        archive_engine = archive_catalog.engine
+        self._archive_catalog = archive_catalog
         runtime_blob_store = self._blob_store if self._runtime_blob_store_available() else None
         active_spill_sink = (
             self._spill_sink
@@ -2105,6 +2115,8 @@ class Runtime:
                 blob_store=self._blob_store,
                 blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
+                archive_catalog=self._archive_catalog,
+                archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
                 chat_stream_timeout_s=self._chat_stream_timeout_s,
@@ -2116,6 +2128,7 @@ class Runtime:
             self._leases = None
             self._api = None
             self._archive_engine = None
+            self._archive_catalog = None
             raise
         api_url = f"http://{self.host}:{api_port}"
 
@@ -2212,6 +2225,8 @@ class Runtime:
             lsp=dict(self._lsp_metadata),
             lsp_enabled=bool(self._lsp_metadata.get("enabled", False)),
             lsp_server=lsp_server_meta,
+            archives=dict(self._archives_metadata),
+            archive_catalog=dict(self._archives_metadata),
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(
@@ -2365,6 +2380,10 @@ class Runtime:
         return self._desktop_backend
 
     @property
+    def archive_catalog(self) -> ArchiveCatalog | None:
+        return self._archive_catalog
+
+    @property
     def web_fetch_tool(self) -> WebFetchTool | None:
         return self._web_fetch_tool
 
@@ -2484,6 +2503,7 @@ class Runtime:
         self._participant_invoker.detach()
         self._leases = None
         self._archive_engine = None
+        self._archive_catalog = None
         self._agent = None
 
 

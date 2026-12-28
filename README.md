@@ -245,6 +245,49 @@ POST  /api/v1/notes/{note_id}/revise
   survive reopen with owner isolation, legacy notes (missing owner/author
   axes) read as `shared`/`user` defaults.
 
+## Archive catalog (`/api/v1/archives`)
+
+Runtime bootstraps Agora `ArchiveCatalog` over the runtime archive storage
+(same ledger storage) with the reserved catalog archive `hellen.catalog`
+(`hellen.archive.archive_card` kind; non-recursive).
+
+```text
+GET    /api/v1/archives?owner=&status=&favorite=&type=&title=&sort_by=&order=&limit=&offset=&include_deleted=
+POST   /api/v1/archives
+GET    /api/v1/archives/{archive_id}
+PATCH  /api/v1/archives/{archive_id}          (CAS expected_rev required)
+PUT    /api/v1/archives/{archive_id}          (PATCH alias)
+DELETE /api/v1/archives/{archive_id}          (status=deleted)
+POST   /api/v1/archives/{archive_id}/restore
+PATCH  /api/v1/archives/{archive_id}/stats    (object_count/storage_bytes)
+PUT    /api/v1/archives/{archive_id}/stats
+```
+
+- scopes: `archive.read` for GET, `archive.write` for POST/PATCH/PUT/DELETE;
+  sessions scopes are rejected (`403 forbidden`);
+- list filters `owner`, `status` (`active|archived|deleted`, repeated/comma
+  list allowed), `favorite`, `type`/`type_id`/`primary_type_id`, `title`
+  (case-insensitive substring), sort aliases `sort_by`/`sort` + `order=asc|desc`
+  (also `descending`), pagination `limit`/`offset`; deleted cards are excluded
+  by default, `status=deleted` or `include_deleted=true` includes them;
+  response has `archives`/`items`/`cards`, `count`, `total`, `limit`, `offset`;
+- create accepts ArchiveCard fields (`archive_id`/`id`, `title`,
+  `primary_type_id`/`type_id`/`type`, description/tags/favorite/owner/status/
+  icon/color/timestamps/stats); returns 201 with safe card payload plus `rev`
+  and `card`/`archive` aliases; duplicate id -> 409 `archive_exists`;
+  reserved `hellen.catalog` id -> 409 `archive_conflict`;
+- GET returns card + `rev`; PATCH requires non-negative `expected_rev` (body or
+  `?expected_rev=`) and updates mutable fields only; stale rev -> 409
+  `archive_conflict`; stats updates via `/stats` or stats-only PATCH card;
+  DELETE returns card with `status=deleted`; restore returns `status=active`;
+- missing cards -> 404 `archive_not_found`; invalid payload/filters/CAS types
+  -> 400 `bad_request`; reserved catalog mutations -> 409;
+- safe metadata `archives`/`archive_catalog` (enabled, catalog id, card kind,
+  scopes, filters/sort fields/operations; no card data/secrets) is exposed in
+  `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability
+  `archives.catalog`;
+- cards persist in runtime archive storage across Runtime reopen.
+
 ## Range/owner dynamic summaries
 
 Runtime exposes public harness `write_summary` / `summaries` (dyn archive) as:

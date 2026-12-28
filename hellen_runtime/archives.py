@@ -1,0 +1,551 @@
+"""Runtime HTTP service over Agora ArchiveCatalog cards."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from hellen_agora.psi.contracts.beta import (
+    ARCHIVE_CARD_KIND,
+    CATALOG_ARCHIVE_ID,
+    ArchiveCard,
+    ArchiveCatalog,
+    ArchiveCatalogConflictError,
+    ArchiveCatalogError,
+    ArchiveCatalogNotFoundError,
+)
+
+from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE
+
+_CREATE_FIELDS = frozenset(
+    {
+        "archive_id",
+        "id",
+        "title",
+        "description",
+        "primary_type_id",
+        "type_id",
+        "type",
+        "type_version",
+        "config_rev",
+        "owner",
+        "tags",
+        "favorite",
+        "icon",
+        "color",
+        "status",
+        "created_at",
+        "updated_at",
+        "last_opened_at",
+        "object_count",
+        "storage_bytes",
+    }
+)
+_MUTABLE_FIELDS = frozenset(
+    {
+        "title",
+        "description",
+        "primary_type_id",
+        "type_id",
+        "type",
+        "type_version",
+        "config_rev",
+        "owner",
+        "tags",
+        "favorite",
+        "icon",
+        "color",
+        "status",
+        "updated_at",
+        "last_opened_at",
+    }
+)
+_SORT_FIELDS = (
+    "archive_id",
+    "title",
+    "owner",
+    "status",
+    "favorite",
+    "type",
+    "type_version",
+    "config_rev",
+    "updated_at",
+    "created_at",
+    "last_opened_at",
+    "object_count",
+    "storage_bytes",
+)
+_FILTERS = ("owner", "status", "favorite", "type", "title")
+
+
+class ArchiveCatalogApiError(Exception):
+    code = "bad_request"
+    http_status = 400
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status: int | None = None,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if status is not None:
+            self.http_status = status
+        self.extra = extra or {}
+
+    def to_problem(self) -> dict[str, object]:
+        return {"code": self.code, "message": str(self), **self.extra}
+
+
+def archive_catalog_metadata() -> dict[str, object]:
+    return {
+        "enabled": True,
+        "catalog_archive_id": str(CATALOG_ARCHIVE_ID),
+        "reserved_archive_id": str(CATALOG_ARCHIVE_ID),
+        "archive_card_kind": str(ARCHIVE_CARD_KIND),
+        "read_scope": SCOPE_ARCHIVE_READ,
+        "write_scope": SCOPE_ARCHIVE_WRITE,
+        "filters": list(_FILTERS),
+        "sort_fields": list(_SORT_FIELDS),
+        "operations": [
+            "list",
+            "create",
+            "get",
+            "update",
+            "delete",
+            "restore",
+            "stats",
+        ],
+    }
+
+
+def _map_catalog_error(error: Exception) -> ArchiveCatalogApiError:
+    message = str(error)
+    if isinstance(error, ArchiveCatalogNotFoundError):
+        return ArchiveCatalogApiError(
+            message,
+            code="archive_not_found",
+            status=404,
+        )
+    if isinstance(error, ArchiveCatalogConflictError):
+        code = "archive_exists" if "already exists" in message else "archive_conflict"
+        return ArchiveCatalogApiError(message, code=code, status=409)
+    if isinstance(error, ArchiveCatalogError):
+        return ArchiveCatalogApiError(message, code="archive_conflict", status=409)
+    return ArchiveCatalogApiError(message)
+
+
+def _parse_expected_rev(value: object, *, required: bool = False) -> int | None:
+    if value is None:
+        if required:
+            raise ArchiveCatalogApiError("expected_rev is required")
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ArchiveCatalogApiError("expected_rev must be a non-negative integer")
+    return value
+
+
+def _parse_nonnegative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ArchiveCatalogApiError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _parse_bool_text(raw: object, name: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        raise ArchiveCatalogApiError(f"{name} must be boolean")
+    text = raw.strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ArchiveCatalogApiError(f"{name} must be boolean")
+
+
+def _query_single(query: Mapping[str, list[str]], key: str) -> str | None:
+    values = query.get(key)
+    if not values:
+        return None
+    if len(values) > 1 and any(value != values[0] for value in values[1:]):
+        raise ArchiveCatalogApiError(f"{key} query parameter conflicts")
+    return values[0]
+
+
+def _merge_alias(
+    payload: Mapping[str, object],
+    keys: tuple[str, ...],
+    name: str,
+) -> object | None:
+    values: list[object] = []
+    for key in keys:
+        if key not in payload or payload[key] is None:
+            continue
+        values.append(payload[key])
+    if len(values) > 1 and any(value != values[0] for value in values[1:]):
+        raise ArchiveCatalogApiError(f"{'/'.join(keys)} aliases disagree")
+    return values[0] if values else None
+
+
+def _merge_expected_rev(
+    payload: Mapping[str, object],
+    query_value: str | None,
+) -> object | None:
+    body_value = payload.get("expected_rev")
+    if query_value is None:
+        return body_value
+    try:
+        query_rev = int(query_value)
+    except ValueError as error:
+        raise ArchiveCatalogApiError("expected_rev must be a non-negative integer") from error
+    if body_value is not None and body_value != query_rev:
+        raise ArchiveCatalogApiError("expected_rev query and body disagree")
+    return body_value if body_value is not None else query_rev
+
+
+class ArchiveCatalogService:
+    """JSON-facing wrapper around Agora ArchiveCatalog."""
+
+    def __init__(self, catalog: ArchiveCatalog) -> None:
+        self._catalog = catalog
+
+    @property
+    def catalog(self) -> ArchiveCatalog:
+        return self._catalog
+
+    @staticmethod
+    def _card_payload(card: ArchiveCard, rev: int) -> dict[str, object]:
+        payload = dict(card.to_dict())
+        payload["type_id"] = card.primary_type_id
+        payload["rev"] = rev
+        return payload
+
+    @classmethod
+    def _card_response(cls, card: ArchiveCard, rev: int) -> dict[str, object]:
+        payload = cls._card_payload(card, rev)
+        return {
+            **payload,
+            "card": dict(payload),
+            "archive": dict(payload),
+        }
+
+    async def _rev_for(self, archive_id: str) -> int:
+        entry = await self._catalog.get_with_rev(archive_id)
+        return entry[1] if entry is not None else 0
+
+    async def list_archives(self, query: Mapping[str, list[str]]) -> dict[str, object]:
+        owner = _query_single(query, "owner")
+        status_values = query.get("status")
+        status: object | None = None
+        if status_values:
+            status_items: list[str] = []
+            for raw in status_values:
+                for item in raw.split(","):
+                    text = item.strip()
+                    if not text:
+                        raise ArchiveCatalogApiError("status filter must not be empty")
+                    status_items.append(text)
+            status = status_items[0] if len(status_items) == 1 else tuple(status_items)
+        favorite_raw = _query_single(query, "favorite")
+        favorite = _parse_bool_text(favorite_raw, "favorite") if favorite_raw is not None else None
+        include_deleted_raw = _query_single(query, "include_deleted")
+        include_deleted = (
+            _parse_bool_text(include_deleted_raw, "include_deleted")
+            if include_deleted_raw is not None
+            else False
+        )
+        type_values: list[str] = []
+        for key in ("type", "type_id", "primary_type_id"):
+            value = _query_single(query, key)
+            if value is not None and value not in type_values:
+                type_values.append(value)
+        if len(type_values) > 1:
+            raise ArchiveCatalogApiError("type filter aliases conflict")
+        type_filter = type_values[0] if type_values else None
+        title = _query_single(query, "title")
+        sort_by = _query_single(query, "sort_by")
+        sort_alias = _query_single(query, "sort")
+        if sort_by is not None and sort_alias is not None and sort_by != sort_alias:
+            raise ArchiveCatalogApiError("sort_by and sort disagree")
+        resolved_sort = sort_by if sort_by is not None else sort_alias
+        order_raw = _query_single(query, "order")
+        order: str | None = None
+        if order_raw is not None:
+            order = order_raw.strip().lower()
+            if order not in {"asc", "desc"}:
+                raise ArchiveCatalogApiError("order must be asc or desc")
+        descending_raw = _query_single(query, "descending")
+        descending = (
+            _parse_bool_text(descending_raw, "descending") if descending_raw is not None else None
+        )
+        limit_raw = _query_single(query, "limit")
+        limit: int | None = None
+        if limit_raw is not None:
+            try:
+                limit = int(limit_raw)
+            except ValueError as error:
+                raise ArchiveCatalogApiError("limit must be a non-negative integer") from error
+            limit = _parse_nonnegative_int(limit, "limit")
+        offset_raw = _query_single(query, "offset")
+        offset = 0
+        if offset_raw is not None:
+            try:
+                offset = int(offset_raw)
+            except ValueError as error:
+                raise ArchiveCatalogApiError("offset must be a non-negative integer") from error
+            offset = _parse_nonnegative_int(offset, "offset")
+        try:
+            all_cards = await self._catalog.list(
+                owner=owner,
+                status=status,  # type: ignore[arg-type]
+                favorite=favorite,
+                type_id=type_filter,
+                title=title,
+                include_deleted=include_deleted,
+                sort_by=resolved_sort,
+                order=order,
+                descending=descending,
+            )
+        except ArchiveCatalogApiError:
+            raise
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, (ArchiveCatalogError,)):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        total = len(all_cards)
+        page = all_cards[offset:] if limit is None else all_cards[offset : offset + limit]
+        payloads: list[dict[str, object]] = []
+        for card in page:
+            entry = await self._catalog.get_with_rev(card.archive_id)
+            rev = entry[1] if entry is not None else 0
+            payloads.append(self._card_payload(card, rev))
+        return {
+            "archives": payloads,
+            "items": payloads,
+            "cards": payloads,
+            "count": len(payloads),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    async def create_archive(self, payload: Mapping[str, object]) -> dict[str, object]:
+        unknown = set(payload) - _CREATE_FIELDS
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive fields: {sorted(unknown)}")
+        archive_id = _merge_alias(payload, ("archive_id", "id"), "archive_id")
+        if not isinstance(archive_id, str) or not archive_id.strip():
+            raise ArchiveCatalogApiError("archive_id must be a non-empty string")
+        title = payload.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ArchiveCatalogApiError("title must be a non-empty string")
+        primary_type = _merge_alias(
+            payload,
+            ("primary_type_id", "type_id", "type"),
+            "primary_type_id",
+        )
+        if not isinstance(primary_type, str) or not primary_type.strip():
+            raise ArchiveCatalogApiError("primary_type_id must be a non-empty string")
+        fields: dict[str, Any] = {
+            "archive_id": archive_id,
+            "title": title,
+            "primary_type_id": primary_type,
+        }
+        for key in (
+            "description",
+            "type_version",
+            "config_rev",
+            "owner",
+            "tags",
+            "favorite",
+            "icon",
+            "color",
+            "status",
+            "created_at",
+            "updated_at",
+            "last_opened_at",
+            "object_count",
+            "storage_bytes",
+        ):
+            if key in payload:
+                fields[key] = payload[key]
+        try:
+            card = await self._catalog.create(**fields)
+            rev = await self._rev_for(str(card.archive_id))
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        return self._card_response(card, rev)
+
+    async def get_archive(self, archive_id: str) -> dict[str, object]:
+        try:
+            entry = await self._catalog.get_with_rev(archive_id)
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        if entry is None:
+            raise ArchiveCatalogApiError(
+                f"archive {archive_id!r} not found",
+                code="archive_not_found",
+                status=404,
+            )
+        card, rev = entry
+        return self._card_response(card, rev)
+
+    @staticmethod
+    def _normalize_update_fields(payload: Mapping[str, object]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if "primary_type_id" in payload or "type_id" in payload or "type" in payload:
+            fields["primary_type_id"] = _merge_alias(
+                payload,
+                ("primary_type_id", "type_id", "type"),
+                "primary_type_id",
+            )
+        for key in _MUTABLE_FIELDS:
+            if key in {"primary_type_id", "type_id", "type"}:
+                continue
+            if key in payload:
+                fields[key] = payload[key]
+        return fields
+
+    async def update_archive(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object],
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        if ("object_count" in payload or "storage_bytes" in payload) and set(payload) <= {
+            "expected_rev",
+            "object_count",
+            "storage_bytes",
+        }:
+            return await self.update_stats(
+                archive_id,
+                payload,
+                expected_rev_query=expected_rev_query,
+            )
+        unknown = set(payload) - _MUTABLE_FIELDS - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(payload, expected_rev_query),
+            required=True,
+        )
+        fields = self._normalize_update_fields(payload)
+        if not fields:
+            raise ArchiveCatalogApiError("no archive fields to update")
+        try:
+            card = await self._catalog.update(
+                archive_id,
+                expected_rev=expected_rev,
+                **fields,
+            )
+            rev = await self._rev_for(str(card.archive_id))
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        return self._card_response(card, rev)
+
+    async def delete_archive(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        unknown = set(body) - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        try:
+            card = await self._catalog.delete(archive_id, expected_rev=expected_rev)
+            rev = await self._rev_for(str(card.archive_id))
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        return self._card_response(card, rev)
+
+    async def restore_archive(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        unknown = set(body) - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        try:
+            card = await self._catalog.restore(archive_id, expected_rev=expected_rev)
+            rev = await self._rev_for(str(card.archive_id))
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        return self._card_response(card, rev)
+
+    async def update_stats(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object],
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        allowed = {"object_count", "storage_bytes", "expected_rev"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive stats fields: {sorted(unknown)}")
+        if "object_count" not in payload and "storage_bytes" not in payload:
+            raise ArchiveCatalogApiError("object_count or storage_bytes is required")
+        object_count: int | None = None
+        storage_bytes: int | None = None
+        if "object_count" in payload:
+            object_count = _parse_nonnegative_int(
+                payload["object_count"],
+                "object_count",
+            )
+        if "storage_bytes" in payload:
+            storage_bytes = _parse_nonnegative_int(
+                payload["storage_bytes"],
+                "storage_bytes",
+            )
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(payload, expected_rev_query),
+        )
+        try:
+            card = await self._catalog.update_stats(
+                archive_id,
+                object_count=object_count,
+                storage_bytes=storage_bytes,
+                expected_rev=expected_rev,
+            )
+            rev = await self._rev_for(str(card.archive_id))
+        except (ArchiveCatalogError, TypeError, ValueError) as error:
+            if isinstance(error, ArchiveCatalogError):
+                raise _map_catalog_error(error) from error
+            raise ArchiveCatalogApiError(str(error)) from error
+        return self._card_response(card, rev)
+
+
+__all__ = [
+    "ArchiveCatalogApiError",
+    "ArchiveCatalogService",
+    "archive_catalog_metadata",
+]
