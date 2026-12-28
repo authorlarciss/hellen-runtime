@@ -1828,6 +1828,8 @@ class Runtime:
         capabilities.append("sessions.participants")
         capabilities.append("sessions.participant_invoke")
         capabilities.append("sessions.compactions")
+        capabilities.append("sessions.notes")
+        capabilities.append("notes")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []

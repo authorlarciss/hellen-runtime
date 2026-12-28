@@ -605,6 +605,9 @@ class RuntimeApi:
         if path == "/api/v1/agents" or path.startswith("/api/v1/agents/"):
             return await self._route_agents(method, path, query, body, auth)
 
+        if path == "/api/v1/notes" or path.startswith("/api/v1/notes/"):
+            return await self._route_notes(method, path, query, body, auth)
+
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
             return await self._route_sessions(method, path, query, body, auth)
 
@@ -1451,6 +1454,56 @@ class RuntimeApi:
                     tail[1],
                     owner=owner,
                 )
+            if tail == ["notes"]:
+                if method == "GET":
+                    owner_values = query.get("owner")
+                    owner = owner_values[0] if owner_values else None
+                    active_values = query.get("active_only")
+                    active_only = _parse_query_bool(
+                        active_values[0] if active_values else None,
+                        "active_only",
+                        default=True,
+                    )
+                    return 200, await service.list_notes(
+                        session_id,
+                        owner=owner,
+                        active_only=active_only,
+                    )
+                if method == "POST":
+                    return 201, await service.create_note(
+                        session_id,
+                        _json_body(body),
+                    )
+                return 405, {"code": "method_not_allowed"}
+            if len(tail) >= 2 and tail[0] == "notes":
+                note_id = tail[1]
+                owner_values = query.get("owner")
+                owner = owner_values[0] if owner_values else None
+                if len(tail) == 2:
+                    if method == "GET":
+                        return 200, await service.get_note(
+                            note_id,
+                            owner=owner,
+                            session_id=session_id,
+                        )
+                    if method == "PATCH":
+                        return 200, await service.update_note(
+                            note_id,
+                            _json_body(body),
+                            owner_query=owner,
+                            session_id=session_id,
+                        )
+                    return 405, {"code": "method_not_allowed"}
+                if len(tail) == 3 and tail[2] == "revise":
+                    if method != "POST":
+                        return 405, {"code": "method_not_allowed"}
+                    return 201, await service.revise_note(
+                        note_id,
+                        _json_body(body),
+                        owner_query=owner,
+                        session_id=session_id,
+                    )
+                return 404, {"code": "not_found"}
             if tail == ["steps"]:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
@@ -1629,6 +1682,59 @@ class RuntimeApi:
         except (TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
 
+    async def _route_notes(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        required_scope = SCOPE_SESSIONS_READ if method == "GET" else SCOPE_SESSIONS_WRITE
+        scope_error = self._require_scope(principal, required_scope)
+        if scope_error is not None:
+            return scope_error
+        service = self._sessions
+        if service is None:
+            return 503, {
+                "code": "sessions_unavailable",
+                "message": "agent runtime is not configured",
+            }
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 4 or parts[0] != "api" or parts[1] != "v1" or parts[2] != "notes":
+            return 404, {"code": "not_found"}
+        note_id = parts[3]
+        owner_values = query.get("owner")
+        owner = owner_values[0] if owner_values else None
+        try:
+            if len(parts) == 4:
+                if method == "GET":
+                    return 200, await service.get_note(note_id, owner=owner)
+                if method == "PATCH":
+                    return 200, await service.update_note(
+                        note_id,
+                        _json_body(body),
+                        owner_query=owner,
+                    )
+                return 405, {"code": "method_not_allowed"}
+            if len(parts) == 5 and parts[4] == "revise":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 201, await service.revise_note(
+                    note_id,
+                    _json_body(body),
+                    owner_query=owner,
+                )
+            return 404, {"code": "not_found"}
+        except SessionApiError as error:
+            return error.http_status, error.to_problem()
+        except SessionNotFoundError as error:
+            return 404, {"code": "session_not_found", "message": str(error)}
+        except KeyError as error:
+            return 404, {"code": "note_not_found", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
     async def _route_shell_jobs(
         self,
         method: str,
@@ -1768,6 +1874,17 @@ def _has_blob_read(auth: ClientToken) -> bool:
 
 def _has_blob_gc_scope(auth: ClientToken) -> bool:
     return auth.has_scope(SCOPE_BLOBS_WRITE) or _has_blob_admin(auth)
+
+
+def _parse_query_bool(raw: str | None, name: str, *, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise SessionApiError(f"{name} must be boolean")
 
 
 def _json_body(body: bytes) -> dict[str, object]:

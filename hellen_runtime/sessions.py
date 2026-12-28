@@ -25,6 +25,9 @@ from hellen_harness.psi.contracts.alpha import (
     DynOwner,
     DynStatus,
     DynTurn,
+    Note,
+    NoteAuthor,
+    NoteId,
     Participant,
     ParticipantKind,
     ParticipantStatus,
@@ -661,6 +664,374 @@ class SessionServiceApi:
             "checkpoint": result_payload,
             "compaction": result_payload,
         }
+
+    @staticmethod
+    def _note_visible(note: Note, owner: DynOwner | None) -> bool:
+        if owner is None:
+            return note.owner.is_shared
+        return note.owner.is_shared or note.owner == owner
+
+    async def _parse_note_owner(self, raw_owner: object) -> DynOwner | None:
+        if raw_owner is None:
+            return None
+        if (
+            not isinstance(raw_owner, str)
+            or not raw_owner.strip()
+            or raw_owner != raw_owner.strip()
+        ):
+            raise SessionApiError("owner must be shared or participant:<id>")
+        try:
+            return DynOwner(raw_owner)
+        except ValueError as error:
+            raise SessionApiError("owner must be shared or participant:<id>") from error
+
+    @staticmethod
+    def _parse_note_author(value: object) -> NoteAuthor:
+        if isinstance(value, NoteAuthor):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            raise SessionApiError("author must be user or agent")
+        try:
+            return NoteAuthor(value.strip().lower())
+        except ValueError as error:
+            raise SessionApiError("author must be user or agent") from error
+
+    @staticmethod
+    def _note_payload(note: Note) -> dict[str, object]:
+        updated_at = note.updated_at or note.created_at
+        return {
+            "id": str(note.id),
+            "note_id": str(note.id),
+            "session_id": str(note.session_id),
+            "text": note.text,
+            "author": note.author.value,
+            "owner": str(note.owner),
+            "participant_id": note.owner.participant_id,
+            "visibility": note.owner.visibility,
+            "supersedes": str(note.supersedes) if note.supersedes is not None else None,
+            "created_at": note.created_at.isoformat(),
+            "updated_at": updated_at.isoformat(),
+        }
+
+    async def _find_note(
+        self,
+        note_id: str,
+        *,
+        session_id: str | None = None,
+        owner: DynOwner | None = None,
+    ) -> Note | None:
+        if not isinstance(note_id, str) or not note_id.strip():
+            raise SessionApiError("note_id must be a non-empty string")
+        if session_id is not None:
+            try:
+                await self._ensure_session(session_id)
+            except SessionNotFoundError as error:
+                raise SessionApiError(
+                    str(error),
+                    code="session_not_found",
+                    status=404,
+                ) from error
+            session_ids = [session_id]
+        else:
+            sessions = await self._runtime.list_sessions()
+            session_ids = [str(item.id) for item in sessions]
+        for sid in session_ids:
+            try:
+                note = await self._runtime.get_note(
+                    SessionId(sid),
+                    NoteId(note_id),
+                )
+            except SessionNotFoundError:
+                continue
+            if note is None:
+                continue
+            if not self._note_visible(note, owner):
+                return None
+            return note
+        return None
+
+    async def list_notes(
+        self,
+        session_id: str,
+        *,
+        owner: str | None = None,
+        active_only: bool = True,
+    ) -> dict[str, object]:
+        parsed_owner = await self._parse_note_owner(owner)
+        try:
+            await self._ensure_session(session_id)
+            notes = await self._runtime.notes(
+                SessionId(session_id),
+                owner=None,
+                active_only=active_only,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ValueError as error:
+            raise SessionApiError(str(error)) from error
+        visible = [note for note in notes if self._note_visible(note, parsed_owner)]
+        payloads = [self._note_payload(note) for note in visible]
+        result: dict[str, object] = {
+            "session_id": session_id,
+            "notes": payloads,
+            "items": payloads,
+            "count": len(payloads),
+            "active_only": active_only,
+        }
+        if parsed_owner is not None:
+            result["owner"] = str(parsed_owner)
+        return result
+
+    async def get_note(
+        self,
+        note_id: str,
+        *,
+        owner: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        parsed_owner = await self._parse_note_owner(owner)
+        note = await self._find_note(
+            note_id,
+            session_id=session_id,
+            owner=parsed_owner,
+        )
+        if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        payload = self._note_payload(note)
+        return {**payload, "note": payload, "item": payload}
+
+    async def create_note(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        allowed = {"text", "author", "owner", "supersedes", "id", "note_id"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown note fields: {sorted(unknown)}")
+        text = _required_str(payload.get("text"), "text")
+        raw_author = payload.get("author", "user")
+        author = self._parse_note_author(raw_author)
+        parsed_owner = await self._parse_note_owner(payload.get("owner"))
+        resolved_owner = parsed_owner if parsed_owner is not None else DynOwner.SHARED
+        raw_supersedes = payload.get("supersedes")
+        supersedes = (
+            _required_str(raw_supersedes, "supersedes") if raw_supersedes is not None else None
+        )
+        note_id = self._parse_note_id_alias(payload, ("id", "note_id"))
+        try:
+            await self._ensure_session(session_id)
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        if supersedes is not None:
+            target = await self._find_note(
+                supersedes,
+                session_id=session_id,
+                owner=parsed_owner,
+            )
+            if target is None:
+                raise SessionApiError(
+                    f"note supersedes target {supersedes!r} not found",
+                    code="note_not_found",
+                    status=404,
+                )
+            if target.owner != resolved_owner:
+                raise SessionApiError(
+                    "note cannot supersede a note owned by another owner",
+                    code="note_conflict",
+                    status=409,
+                )
+        try:
+            note = await self._runtime.create_note(
+                SessionId(session_id),
+                text,
+                note_id=NoteId(note_id) if note_id is not None else None,
+                author=author,
+                supersedes=NoteId(supersedes) if supersedes is not None else None,
+                owner=resolved_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ArchiveSessionStoreError as error:
+            raise self._note_archive_error(error) from error
+        except ValueError as error:
+            raise SessionApiError(str(error)) from error
+        note_payload = self._note_payload(note)
+        await self._emit("session.note.created", dict(note_payload))
+        return {**note_payload, "note": note_payload, "item": note_payload}
+
+    async def update_note(
+        self,
+        note_id: str,
+        payload: Mapping[str, object],
+        *,
+        owner_query: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        allowed = {"text", "owner"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown note fields: {sorted(unknown)}")
+        text = _required_str(payload.get("text"), "text")
+        raw_owner = self._merge_note_owner(payload.get("owner"), owner_query)
+        parsed_owner = await self._parse_note_owner(raw_owner)
+        note = await self._find_note(
+            note_id,
+            session_id=session_id,
+            owner=parsed_owner,
+        )
+        if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        if parsed_owner is not None and note.owner != parsed_owner:
+            raise SessionApiError(
+                "note belongs to another owner",
+                code="note_conflict",
+                status=409,
+            )
+        try:
+            updated = await self._runtime.update_note(
+                SessionId(str(note.session_id)),
+                NoteId(str(note.id)),
+                text,
+                owner=parsed_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ArchiveSessionStoreError as error:
+            raise self._note_archive_error(error) from error
+        except ValueError as error:
+            raise SessionApiError(str(error)) from error
+        note_payload = self._note_payload(updated)
+        await self._emit("session.note.updated", dict(note_payload))
+        return {**note_payload, "note": note_payload, "item": note_payload}
+
+    async def revise_note(
+        self,
+        note_id: str,
+        payload: Mapping[str, object],
+        *,
+        owner_query: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        allowed = {"text", "author", "owner", "new_id", "id", "note_id"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown note fields: {sorted(unknown)}")
+        text = _required_str(payload.get("text"), "text")
+        raw_author = payload.get("author")
+        author = self._parse_note_author(raw_author) if raw_author is not None else None
+        raw_owner = self._merge_note_owner(payload.get("owner"), owner_query)
+        parsed_owner = await self._parse_note_owner(raw_owner)
+        new_id = self._parse_note_id_alias(payload, ("new_id", "id", "note_id"))
+        note = await self._find_note(
+            note_id,
+            session_id=session_id,
+            owner=parsed_owner,
+        )
+        if note is None:
+            raise SessionApiError(
+                f"note {note_id!r} not found",
+                code="note_not_found",
+                status=404,
+            )
+        if parsed_owner is not None and note.owner != parsed_owner:
+            raise SessionApiError(
+                "note belongs to another owner",
+                code="note_conflict",
+                status=409,
+            )
+        try:
+            revised = await self._runtime.revise_note(
+                SessionId(str(note.session_id)),
+                NoteId(str(note.id)),
+                text,
+                new_id=NoteId(new_id) if new_id is not None else None,
+                author=author,
+                owner=parsed_owner,
+            )
+        except SessionNotFoundError as error:
+            raise SessionApiError(
+                str(error),
+                code="session_not_found",
+                status=404,
+            ) from error
+        except ArchiveSessionStoreError as error:
+            raise self._note_archive_error(error) from error
+        except KeyError as error:
+            raise SessionApiError(
+                str(error),
+                code="note_not_found",
+                status=404,
+            ) from error
+        except ValueError as error:
+            if "belongs to another owner" in str(error):
+                raise SessionApiError(
+                    str(error),
+                    code="note_conflict",
+                    status=409,
+                ) from error
+            raise SessionApiError(str(error)) from error
+        note_payload = self._note_payload(revised)
+        await self._emit("session.note.revised", dict(note_payload))
+        return {**note_payload, "note": note_payload, "item": note_payload}
+
+    @staticmethod
+    def _merge_note_owner(body_owner: object, query_owner: str | None) -> object:
+        if body_owner is not None and query_owner is not None and body_owner != query_owner:
+            raise SessionApiError("owner query and body disagree")
+        return body_owner if body_owner is not None else query_owner
+
+    @staticmethod
+    def _parse_note_id_alias(
+        payload: Mapping[str, object],
+        keys: tuple[str, ...],
+    ) -> str | None:
+        values: list[str] = []
+        for key in keys:
+            if key not in payload or payload[key] is None:
+                continue
+            raw = payload[key]
+            if not isinstance(raw, str) or not raw.strip():
+                raise SessionApiError(f"{key} must be a non-empty string")
+            values.append(raw.strip())
+        if len(values) > 1 and any(value != values[0] for value in values[1:]):
+            raise SessionApiError(f"{'/'.join(keys)} aliases disagree")
+        return values[0] if values else None
+
+    @staticmethod
+    def _note_archive_error(error: ArchiveSessionStoreError) -> SessionApiError:
+        message = str(error)
+        if "already exists" in message:
+            return SessionApiError(message, code="note_exists", status=409)
+        if "another owner" in message:
+            return SessionApiError(message, code="note_conflict", status=409)
+        if "not found" in message:
+            return SessionApiError(message, code="note_not_found", status=404)
+        return SessionApiError(message, code="note_conflict", status=409)
 
     async def steps(self, session_id: str, *, turn_id: str | None = None) -> dict[str, object]:
         steps = await self._runtime.steps(

@@ -202,6 +202,43 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   `sealed`, `turn_ids`, `tip`, `source_hash` (no compaction text); SSE clients
   receive it on `/api/v1/events`; failed POST emits no event.
 
+## Private memory notes
+
+Runtime exposes harness private memory notes over HTTP:
+
+```text
+GET   /api/v1/sessions/{id}/notes?owner=&active_only=
+POST  /api/v1/sessions/{id}/notes
+GET   /api/v1/notes/{note_id}?owner=
+PATCH /api/v1/notes/{note_id}
+POST  /api/v1/notes/{note_id}/revise
+```
+
+- `POST /sessions/{id}/notes` accepts `text` (required), optional `author`
+  (`user` default / `agent`), `owner` (`shared` default or
+  `participant:<id>`), `supersedes`, and optional `id`/`note_id`; returns
+  201 with safe note payload (`id`/`note_id`/`session_id`/`text`/`author`/
+  `owner`/`participant_id`/`visibility`/`supersedes`/`created_at`/
+  `updated_at`) plus top-level/`note`/`item` aliases;
+- `GET /sessions/{id}/notes` defaults `active_only=true` (superseded notes
+  hidden; `active_only=false|0` returns full history) and supports owner
+  visibility:
+  - no `owner` (legacy): shared notes only;
+  - `owner=shared`: shared notes;
+  - `owner=participant:<id>`: shared + that participant's private notes;
+  - foreign private notes are hidden; direct `GET /notes/{id}` for a foreign
+    or invisible note returns 404 `note_not_found`;
+- `PATCH /notes/{id}` updates `text` in place (owner-scoped, same id/owner);
+  `POST /notes/{id}/revise` appends a superseding note (`supersedes=<old id>`,
+  optional `new_id`/`id`/`note_id`, `author`, `owner`); foreign/invisible
+  notes are hidden as 404, cross-owner visibility conflicts return 409
+  `note_conflict`, duplicate note ids 409 `note_exists`, invalid payloads 400;
+- successful writes publish runtime events `session.note.created`,
+  `session.note.updated`, `session.note.revised` with the safe note payload;
+- capabilities include `sessions.notes`/`notes`; notes persist in archive and
+  survive reopen with owner isolation, legacy notes (missing owner/author
+  axes) read as `shared`/`user` defaults.
+
 ## Range/owner dynamic summaries
 
 Runtime exposes public harness `write_summary` / `summaries` (dyn archive) as:
