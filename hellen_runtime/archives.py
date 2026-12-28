@@ -15,6 +15,7 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveCatalogNotFoundError,
 )
 
+from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE
 
 _CREATE_FIELDS = frozenset(
@@ -211,12 +212,43 @@ def _merge_expected_rev(
 class ArchiveCatalogService:
     """JSON-facing wrapper around Agora ArchiveCatalog."""
 
-    def __init__(self, catalog: ArchiveCatalog) -> None:
+    def __init__(
+        self,
+        catalog: ArchiveCatalog,
+        event_bus: RuntimeEventBus | None = None,
+    ) -> None:
         self._catalog = catalog
+        self._events = event_bus
 
     @property
     def catalog(self) -> ArchiveCatalog:
         return self._catalog
+
+    @staticmethod
+    def _event_payload(card: ArchiveCard, rev: int) -> dict[str, object]:
+        return {
+            "archive_id": str(card.archive_id),
+            "title": card.title,
+            "type_id": card.primary_type_id,
+            "status": str(card.status),
+            "owner": card.owner,
+            "favorite": card.favorite,
+            "rev": rev,
+            "object_count": card.object_count,
+            "storage_bytes": card.storage_bytes,
+        }
+
+    async def _emit_card_event(
+        self,
+        event_type: str,
+        card: ArchiveCard,
+        rev: int,
+    ) -> None:
+        if self._events is not None:
+            await self._events.publish(
+                event_type,
+                self._event_payload(card, rev),
+            )
 
     @staticmethod
     def _card_payload(card: ArchiveCard, rev: int) -> dict[str, object]:
@@ -381,6 +413,7 @@ class ArchiveCatalogService:
             if isinstance(error, ArchiveCatalogError):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event("archive.card.created", card, rev)
         return self._card_response(card, rev)
 
     async def get_archive(self, archive_id: str) -> dict[str, object]:
@@ -453,6 +486,7 @@ class ArchiveCatalogService:
             if isinstance(error, ArchiveCatalogError):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event("archive.card.updated", card, rev)
         return self._card_response(card, rev)
 
     async def delete_archive(
@@ -476,6 +510,7 @@ class ArchiveCatalogService:
             if isinstance(error, ArchiveCatalogError):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event("archive.card.deleted", card, rev)
         return self._card_response(card, rev)
 
     async def restore_archive(
@@ -499,6 +534,7 @@ class ArchiveCatalogService:
             if isinstance(error, ArchiveCatalogError):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event("archive.card.restored", card, rev)
         return self._card_response(card, rev)
 
     async def update_stats(
@@ -541,6 +577,11 @@ class ArchiveCatalogService:
             if isinstance(error, ArchiveCatalogError):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event(
+            "archive.card.stats_updated",
+            card,
+            rev,
+        )
         return self._card_response(card, rev)
 
 

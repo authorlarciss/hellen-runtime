@@ -241,7 +241,9 @@ class RuntimeApi:
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._archive_catalog = archive_catalog
         self._archives_service = (
-            ArchiveCatalogService(archive_catalog) if archive_catalog is not None else None
+            ArchiveCatalogService(archive_catalog, self._events)
+            if archive_catalog is not None
+            else None
         )
         self._archives = dict(
             archives

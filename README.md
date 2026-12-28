@@ -286,7 +286,13 @@ PUT    /api/v1/archives/{archive_id}/stats
   scopes, filters/sort fields/operations; no card data/secrets) is exposed in
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability
   `archives.catalog`;
-- cards persist in runtime archive storage across Runtime reopen.
+- cards persist in runtime archive storage across Runtime reopen;
+- successful mutations publish events through the existing runtime event bus:
+  `archive.card.created`, `archive.card.updated`, `archive.card.deleted`,
+  `archive.card.restored`, `archive.card.stats_updated`; safe payload contains
+  only `archive_id/title/type_id/status/owner/favorite/rev/object_count/
+  storage_bytes` (no description/tags/icon/facets/secrets); failed 4xx
+  operations publish no event, and reopen does not replay old events.
 
 ## Range/owner dynamic summaries
 
