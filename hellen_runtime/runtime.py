@@ -20,12 +20,15 @@ from urllib.parse import urlsplit
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.beta.public.archive_registry import ArchiveTypeRegistry
 from hellen_agora.delta.public.axis_storage import StorageAdapter
+from hellen_agora.psi.contracts.alpha import CommandContext
 from hellen_agora.psi.contracts.beta import (
     ARCHIVE_CARD_KIND,
     DEFAULT_ARCHIVE_ID,
     ArchiveCatalog,
+    ArchiveId,
+    is_reserved_archive_id,
 )
-from hellen_axis.psi.contracts.alpha import Entity
+from hellen_axis.psi.contracts.alpha import DomainError, Entity
 from hellen_harness.alpha.public.archive_type import manifest
 from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
@@ -1323,6 +1326,42 @@ def _desktop_metadata(backend: DesktopBackend | None) -> dict[str, object]:
     }
 
 
+class _SessionArchiveEngine(ArchiveEngine):
+    """ArchiveEngine for configured session scope.
+
+    Harness session/agent entities are constructed with the default archive id;
+    normalize them to the configured session scope before validation/storage.
+    """
+
+    def _normalize_entity(self, entity: Entity) -> Entity:
+        if entity.archive_id != self.archive_id:
+            return replace(entity, archive_id=self.archive_id)
+        return entity
+
+    def _check_entity_archive(self, entity: Entity) -> Entity:
+        return super()._check_entity_archive(self._normalize_entity(entity))
+
+    async def put(
+        self,
+        entity: Entity,
+        context: CommandContext,
+        *,
+        expected_rev: int | None = None,
+    ) -> list[DomainError]:
+        return await super().put(
+            self._normalize_entity(entity),
+            context,
+            expected_rev=expected_rev,
+        )
+
+    async def append(
+        self,
+        entity: Entity,
+        context: CommandContext,
+    ) -> list[DomainError]:
+        return await super().append(self._normalize_entity(entity), context)
+
+
 async def _migrate_catalog_non_card_entities(
     storage: IStorageEngine,
     *,
@@ -1380,6 +1419,26 @@ async def _migrate_catalog_non_card_entities(
     for entity in source_ids:
         await storage.delete(entity.id, archive_id=catalog_scope)
     return migrated, skipped
+
+
+def _resolve_archive_id(value: object, *, env: Mapping[str, str]) -> str:
+    if value is not _UNSET and value is not None:
+        raw: object = value
+    else:
+        env_raw = env.get("HELLEN_ARCHIVE_ID")
+        raw = DEFAULT_ARCHIVE_ID if env_raw is None or not env_raw.strip() else env_raw
+    try:
+        if isinstance(raw, ArchiveId):
+            resolved = raw
+        elif isinstance(raw, str):
+            resolved = ArchiveId.parse(raw)
+        else:
+            raise ValueError("archive_id must be a string")
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"archive_id is invalid: {error}") from error
+    if is_reserved_archive_id(resolved):
+        raise ValueError(f"archive_id {str(resolved)!r} is reserved for the system catalog archive")
+    return str(resolved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1450,6 +1509,7 @@ class Runtime:
         data_dir: Path,
         host: str = "127.0.0.1",
         *,
+        archive_id: str | ArchiveId | None | _Unset = _UNSET,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1521,6 +1581,7 @@ class Runtime:
     ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
+        self._archive_id = _resolve_archive_id(archive_id, env=os.environ)
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
@@ -1910,7 +1971,7 @@ class Runtime:
         self._session_engine: ArchiveEngine | None = None
         self._catalog_engine: ArchiveEngine | None = None
         self._archive_catalog: ArchiveCatalog | None = None
-        self._archives_metadata: dict[str, object] = archive_catalog_metadata()
+        self._archives_metadata: dict[str, object] = archive_catalog_metadata(self._archive_id)
         self.info: RuntimeInfo | None = None
 
     def _runtime_blob_store_available(self) -> bool:
@@ -1939,11 +2000,11 @@ class Runtime:
         archive_engine_base = ArchiveEngine(archive_registry, axis_storage)
         archive_catalog = ArchiveCatalog(archive_engine_base)
         catalog_engine = archive_catalog.engine
-        session_engine = ArchiveEngine(
+        session_engine = _SessionArchiveEngine(
             catalog_engine.registry,
             catalog_engine.storage,
             clock=catalog_engine.clock,
-            archive_id=DEFAULT_ARCHIVE_ID,
+            archive_id=self._archive_id,
         )
         await session_engine.sync_manifests()
         await _migrate_catalog_non_card_entities(
@@ -2466,6 +2527,10 @@ class Runtime:
     @property
     def archive_catalog(self) -> ArchiveCatalog | None:
         return self._archive_catalog
+
+    @property
+    def archive_id(self) -> str:
+        return self._archive_id
 
     @property
     def archive_engine(self) -> ArchiveEngine | None:

@@ -287,12 +287,20 @@ PUT    /api/v1/archives/{archive_id}/stats
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability
   `archives.catalog`;
 - archive scopes are isolated on one shared storage/registry: `session_engine`
-  uses `legacy` (`DEFAULT_ARCHIVE_ID`) for AgentRuntime/AgentStore/sessions and
-  `/api/v1/entities` (`ArchiveApi`), while `catalog_engine` uses the reserved
-  `hellen.catalog` scope for `/api/v1/archives`/cards; legacy sessions remain
-  visible, new sessions land in `legacy`, catalog cards never appear in
+  uses configured session archive (`archive_id`, default `legacy`) for
+  AgentRuntime/AgentStore/sessions and `/api/v1/entities` (`ArchiveApi`), while
+  `catalog_engine` always uses reserved `hellen.catalog` for
+  `/api/v1/archives`/cards; legacy sessions remain visible by default, new
+  sessions land in configured session archive, catalog cards never appear in
   `/api/v1/entities`; both engines share the same manifests/schema (session
   and catalog axes coexist);
+- session archive configuration: `HELLEN_ARCHIVE_ID` / `--archive-id` /
+  `Runtime(archive_id=...)` (default `legacy`; explicit Runtime/CLI arg > env >
+  default); ids validated through Agora `ArchiveId`, reserved `hellen.catalog`
+  rejected (`ArchiveValidationError`); `archives.session_archive_id` in safe
+  metadata/ready/capabilities/config reflects the effective configured id;
+  existing scope data is isolated per id (legacy default remains backward
+  compatible), cards stay in `hellen.catalog`;
 - safe idempotent one-time migration on bootstrap moves non-`archive_card`
   entities found in `hellen.catalog` (bug-era regression data) to `legacy` in
   one atomic `bulk_upsert` batch before deleting the source copies; existing

@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from hellen_agora.psi.contracts.beta import ArchiveId, is_reserved_archive_id
+
 from hellen_runtime.dsh_import import DSHImportError, import_dsh
 from hellen_runtime.runtime import Runtime, RuntimeInfo
 
@@ -23,6 +25,18 @@ def _default_data_dir() -> Path:
 
 
 _CLI_UNSET = object()
+
+
+def _parse_archive_id_cli(raw: str) -> str:
+    try:
+        parsed = ArchiveId.parse(raw)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError("archive_id must be a valid archive id") from error
+    if is_reserved_archive_id(parsed):
+        raise argparse.ArgumentTypeError(
+            f"archive_id {str(parsed)!r} is reserved for the system catalog archive"
+        )
+    return str(parsed)
 
 
 def _parse_shell_mode_cli(raw: str) -> str:
@@ -70,6 +84,14 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hellen-runtime")
     parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--archive-id",
+        dest="archive_id",
+        type=_parse_archive_id_cli,
+        default=_CLI_UNSET,
+        metavar="ID",
+        help="runtime session archive id (default legacy; not hellen.catalog)",
+    )
     parser.add_argument(
         "--description-model",
         default=None,
@@ -279,6 +301,9 @@ async def _run(namespace: argparse.Namespace) -> int:
     max_tokens = getattr(namespace, "max_result_tokens", _CLI_UNSET)
     if max_tokens is None or isinstance(max_tokens, int):
         runtime_kwargs["max_result_tokens"] = max_tokens
+    archive_id = getattr(namespace, "archive_id", _CLI_UNSET)
+    if archive_id is not _CLI_UNSET:
+        runtime_kwargs["archive_id"] = archive_id
     shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if shell_sandbox is None or isinstance(shell_sandbox, str):
         runtime_kwargs["shell_sandbox"] = shell_sandbox

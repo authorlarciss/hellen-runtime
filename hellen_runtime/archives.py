@@ -103,12 +103,14 @@ class ArchiveCatalogApiError(Exception):
         return {"code": self.code, "message": str(self), **self.extra}
 
 
-def archive_catalog_metadata() -> dict[str, object]:
+def archive_catalog_metadata(
+    session_archive_id: str = str(DEFAULT_ARCHIVE_ID),
+) -> dict[str, object]:
     return {
         "enabled": True,
         "catalog_archive_id": str(CATALOG_ARCHIVE_ID),
         "reserved_archive_id": str(CATALOG_ARCHIVE_ID),
-        "session_archive_id": str(DEFAULT_ARCHIVE_ID),
+        "session_archive_id": session_archive_id,
         "archive_card_kind": str(ARCHIVE_CARD_KIND),
         "read_scope": SCOPE_ARCHIVE_READ,
         "write_scope": SCOPE_ARCHIVE_WRITE,
