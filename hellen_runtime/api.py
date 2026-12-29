@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import asdict
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.gamma.public.archive_api import ArchiveApi
-from hellen_agora.psi.contracts.beta import ArchiveCatalog, ArchiveId
+from hellen_agora.psi.contracts.beta import (
+    ArchiveCatalog,
+    ArchiveId,
+    ArtifactGarbageCollector,
+    ArtifactGCError,
+)
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -104,6 +110,7 @@ from hellen_runtime.workspace import MAX_WORKSPACE_FILE_BYTES
 
 API_VERSION = "1"
 API_HEADER = "X-Hellen-Api"
+_UNSET = object()
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_ARCHIVE_IMPORT_BYTES = 16 * 1024 * 1024
 
@@ -272,6 +279,7 @@ class RuntimeApi:
             if isinstance(vector_index_metadata, dict)
             else dict(vector_index_metadata or {})
         )
+        self._archive_storage = archive_storage
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -638,6 +646,109 @@ class RuntimeApi:
                         max_blob_bytes=self._blob_max_bytes,
                     ),
                 },
+            }
+
+        if path in {"/api/v1/artifacts/gc", "/api/v1/archive/artifacts/gc"}:
+            if method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_SETTINGS_WRITE)
+            if scope_error is not None:
+                return scope_error
+            storage = self._archive_storage
+            if storage is None:
+                return 503, {
+                    "code": "archives_unavailable",
+                    "message": "archive storage is not configured",
+                }
+            try:
+                payload = _json_body(body) if body else {}
+                if not isinstance(payload, Mapping):
+                    raise ValueError("request body must be a JSON object")
+                unknown = set(payload) - {"dry_run", "min_age"}
+                if unknown:
+                    raise ValueError(f"unknown artifact gc fields: {sorted(unknown)}")
+
+                query_values: dict[str, str] = {}
+                for key in ("dry_run", "min_age"):
+                    values = query.get(key)
+                    if values:
+                        if len(set(values)) > 1:
+                            raise ValueError(f"conflicting {key} query parameters")
+                        query_values[key] = values[0]
+
+                def parse_bool_text(value: str) -> bool:
+                    text = value.strip().lower()
+                    if text in {"1", "true", "yes", "on"}:
+                        return True
+                    if text in {"0", "false", "no", "off"}:
+                        return False
+                    raise ValueError("dry_run must be a boolean")
+
+                dry_run: bool = True
+                if "dry_run" in payload:
+                    raw_dry = payload["dry_run"]
+                    if not isinstance(raw_dry, bool):
+                        raise ValueError("dry_run must be a boolean")
+                    dry_run = raw_dry
+                if "dry_run" in query_values:
+                    parsed_query_dry = parse_bool_text(query_values["dry_run"])
+                    if "dry_run" in payload and parsed_query_dry != dry_run:
+                        raise ValueError("conflicting dry_run values")
+                    dry_run = parsed_query_dry
+
+                def parse_min_age(value: object) -> float:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise ValueError("min_age must be a non-negative finite number")
+                    numeric = float(value)
+                    if not math.isfinite(numeric) or numeric < 0:
+                        raise ValueError("min_age must be a non-negative finite number")
+                    return numeric
+
+                parsed_age_body: float | None = None
+                if "min_age" in payload:
+                    parsed_age_body = parse_min_age(payload["min_age"])
+                parsed_age_query: float | None = None
+                if "min_age" in query_values:
+                    try:
+                        parsed_age_query = parse_min_age(float(query_values["min_age"]))
+                    except ValueError as error:
+                        raise ValueError("min_age must be a non-negative finite number") from error
+                if (
+                    parsed_age_body is not None
+                    and parsed_age_query is not None
+                    and parsed_age_body != parsed_age_query
+                ):
+                    raise ValueError("conflicting min_age values")
+                min_age = parsed_age_body if parsed_age_body is not None else parsed_age_query
+            except (TypeError, ValueError) as error:
+                return 400, {"code": "bad_request", "message": str(error)}
+            try:
+                collector = ArtifactGarbageCollector(storage, min_age=min_age)
+                report = await collector.collect(dry_run=dry_run)
+            except ArtifactGCError as error:
+                return 503, {
+                    "code": "artifact_gc_unavailable",
+                    "message": str(error),
+                }
+            except Exception as error:
+                return 503, {
+                    "code": "artifact_gc_unavailable",
+                    "message": f"artifact gc failed: {type(error).__name__}",
+                }
+            return 200, {
+                "dry_run": bool(report.dry_run),
+                "scanned": int(report.scanned),
+                "referenced": int(report.referenced),
+                "unreferenced": int(report.unreferenced),
+                "deleted": int(report.deleted),
+                "kept": int(report.kept),
+                "failed": int(report.failed),
+                "entities_scanned": int(report.entities_scanned),
+                "missing": int(report.missing_references),
+                "missing_references": int(report.missing_references),
+                "age_unavailable": bool(report.age_unavailable),
+                "deleted_hashes": list(report.deleted_hashes),
+                "kept_hashes": list(report.kept_hashes),
             }
 
         if path == "/api/v1/vector-index/rebuild":

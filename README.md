@@ -473,6 +473,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   response compact safe payload `id/kind/archive_id/rev/deleted/facets/
   updated_at` plus `entity` alias (no provenance); restore rev bumps,
   tombstone remains isolated per archive and persists across reopen;
+- artifact GC:
+  `POST /api/v1/artifacts/gc` (alias `/api/v1/archive/artifacts/gc`; scope
+  `settings.write`; non-POST 405); body/query `dry_run` default `true` (explicit
+  `false` required for deletion), optional `min_age` seconds (non-negative
+  finite; conservative — `age_unavailable=true`, no deletion); uses
+  `ArtifactGarbageCollector` over raw runtime storage across all archives
+  including tombstones (only unreferenced artifacts deleted); response safe
+  report counts `dry_run/scanned/referenced/unreferenced/deleted/kept/failed/
+  entities_scanned/missing/missing_references/age_unavailable` + `deleted_hashes/
+  kept_hashes` (no artifact bytes, no failed error internals); invalid
+  payload/query/min_age 400; storage unavailable 503 `archives_unavailable`;
+  reopen works on persisted storage;
 - live vector index rebuild:
   `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
   archive.write/read/sessions → 403; non-POST 405); rebuilds the configured
