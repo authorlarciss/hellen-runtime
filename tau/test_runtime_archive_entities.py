@@ -168,6 +168,8 @@ async def test_archive_entities_legacy_filters_pagination_q_deleted_and_safe_pay
             "deleted",
             "updated_at",
             "facets",
+            "object_ref",
+            "ref",
         }
         assert entity["archive_id"] == "legacy"
         assert entity["deleted"] is False

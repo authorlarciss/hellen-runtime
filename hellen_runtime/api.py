@@ -48,6 +48,7 @@ from hellen_runtime.archives import (
     ArchiveCatalogApiError,
     ArchiveCatalogService,
     archive_catalog_metadata,
+    canonical_entity_ref,
 )
 from hellen_runtime.blobs import MAX_BLOB_BYTES, BlobApiError, BlobService
 from hellen_runtime.events import RuntimeEvent, RuntimeEventBus
@@ -243,6 +244,7 @@ class RuntimeApi:
             MAX_REQUEST_BYTES,
             (blob_max_bytes * 4 // 3) + 8192,
         )
+        self._archive_engine = archive_engine
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._archive_catalog = archive_catalog
         self._archives_service = (
@@ -873,6 +875,15 @@ class RuntimeApi:
             target += "?" + urlencode(query, doseq=True)
         response = await archive.handle(method, target)
         body: dict[str, object] = dict(response.body)
+        if response.status < 400:
+            archive_scope = (
+                self._archive_engine.archive_id if self._archive_engine is not None else None
+            )
+            try:
+                self._attach_canonical_entity_refs(body, archive_scope)
+            except ArchiveCatalogApiError as error:
+                await self._write_json(writer, error.http_status, error.to_problem())
+                return
         if response.status >= 400:
             nested = body.get("error")
             if isinstance(nested, dict):
@@ -886,6 +897,42 @@ class RuntimeApi:
                 await self._write_json(writer, 304, {}, headers=extra_headers)
                 return
         await self._write_json(writer, response.status, body, headers=extra_headers)
+
+    @staticmethod
+    def _attach_canonical_card_ref(
+        card: dict[str, object],
+        archive_id: str,
+    ) -> None:
+        entity_id = card.get("id")
+        kind = card.get("kind")
+        if not isinstance(entity_id, str) or not isinstance(kind, str):
+            raise ArchiveCatalogApiError(
+                "invalid archive entity card for canonical reference",
+                code="bad_request",
+                status=400,
+            )
+        canonical = canonical_entity_ref(
+            archive_id=archive_id,
+            kind=kind,
+            entity_id=entity_id,
+        )
+        card["object_ref"] = canonical
+        card["ref"] = canonical
+
+    def _attach_canonical_entity_refs(
+        self,
+        payload: dict[str, object],
+        archive_id: str | None,
+    ) -> None:
+        if archive_id is None:
+            return
+        entities = payload.get("entities")
+        if isinstance(entities, list):
+            for item in entities:
+                if isinstance(item, dict):
+                    self._attach_canonical_card_ref(item, archive_id)
+        if isinstance(payload.get("id"), str) and isinstance(payload.get("kind"), str):
+            self._attach_canonical_card_ref(payload, archive_id)
 
     async def _serve_chat_stream(
         self,

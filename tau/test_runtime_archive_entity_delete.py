@@ -414,6 +414,8 @@ async def test_entity_delete_basic_scope_validation_reopen_and_archive_isolation
             "deleted",
             "updated_at",
             "facets",
+            "object_ref",
+            "ref",
             "entity",
             "status",
         }
@@ -426,6 +428,8 @@ async def test_entity_delete_basic_scope_validation_reopen_and_archive_isolation
             "deleted",
             "updated_at",
             "facets",
+            "object_ref",
+            "ref",
         }
         assert entity["id"] == "del-cas"
         assert entity["archive_id"] == "legacy"

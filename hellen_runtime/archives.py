@@ -12,6 +12,7 @@ from hellen_agora.psi.contracts.alpha import (
     ArchiveActor,
     ArchiveScope,
     CommandContext,
+    ObjectRef,
 )
 from hellen_agora.psi.contracts.beta import (
     ARCHIVE_CARD_KIND,
@@ -235,6 +236,28 @@ def _merge_expected_rev(
     return body_value if body_value is not None else query_rev
 
 
+def canonical_entity_ref(
+    *,
+    archive_id: object,
+    kind: object,
+    entity_id: object,
+) -> str:
+    """Build validated canonical ObjectRef URI for a safe entity payload."""
+    try:
+        ref = ObjectRef(
+            archive_id=archive_id,  # type: ignore[arg-type]
+            kind=kind,  # type: ignore[arg-type]
+            object_id=str(entity_id),
+        )
+    except (TypeError, ValueError) as error:
+        raise ArchiveCatalogApiError(
+            f"invalid canonical entity reference: {error}",
+            code="bad_request",
+            status=400,
+        ) from error
+    return ref.to_uri()
+
+
 class ArchiveCatalogService:
     """JSON-facing wrapper around Agora ArchiveCatalog."""
 
@@ -310,6 +333,11 @@ class ArchiveCatalogService:
 
     @classmethod
     def _entity_payload(cls, entity: Any) -> dict[str, object]:
+        canonical_ref = canonical_entity_ref(
+            archive_id=entity.archive_id,
+            kind=entity.kind,
+            entity_id=entity.id,
+        )
         facets = {
             axis: [facet_to_data(value) for value in values]
             for axis, values in sorted(entity.facets.items())
@@ -322,6 +350,8 @@ class ArchiveCatalogService:
             "deleted": entity.deleted_at is not None,
             "updated_at": cls._entity_updated_at(entity),
             "facets": facets,
+            "object_ref": canonical_ref,
+            "ref": canonical_ref,
         }
 
     @staticmethod

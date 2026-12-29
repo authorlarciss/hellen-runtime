@@ -326,6 +326,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   DELETE returns card with `status=deleted`; restore returns `status=active`;
 - missing cards -> 404 `archive_not_found`; invalid payload/filters/CAS types
   -> 400 `bad_request`; reserved catalog mutations -> 409;
+- canonical object refs: every safe archive entity payload (`/archives/{id}/
+  entities`, restore response, delete response, including nested `entity`
+  alias) also carries `object_ref` and `ref` canonical URIs
+  (`hellen://archive/<archive_id>/<kind>/<object_id>`) built via Agora
+  `ObjectRef(archive_id, kind, object_id).to_uri()`; `archive_id`/`kind`/`id`
+  are validated through ObjectRef (invalid → 400), percent-encoded path
+  components round-trip via `ObjectRef.from_uri`, cross-archive same raw ids
+  produce distinct URIs, existing fields (`id/kind/archive_id/rev/deleted/
+  updated_at/facets`) are preserved and no internal fields (provenance/
+  owners/derived_by/artifacts/origin) are exposed; read-only `/api/v1/entities`
+  list/detail also include `object_ref`/`ref` while preserving existing card
+  fields;
 - read-only archive-scoped entities endpoint:
   `GET /api/v1/archives/{archive_id}/entities?kind=&include_deleted=&limit=&offset=&q=`
   (scope `archive.read`); it builds a scoped `ArchiveEngine` over the shared

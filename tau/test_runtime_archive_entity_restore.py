@@ -246,6 +246,8 @@ async def test_entity_restore_tombstone_safe_payload_validation_permissions_and_
             "deleted",
             "updated_at",
             "facets",
+            "object_ref",
+            "ref",
             "entity",
         }
         entity = restored["entity"]
@@ -257,6 +259,8 @@ async def test_entity_restore_tombstone_safe_payload_validation_permissions_and_
             "deleted",
             "updated_at",
             "facets",
+            "object_ref",
+            "ref",
         }
         assert entity["id"] == "t-restore"
         assert entity["archive_id"] == "arc-a"
