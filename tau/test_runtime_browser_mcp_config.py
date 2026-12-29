@@ -283,6 +283,9 @@ async def test_browser_default_deny_and_unavailable_fail_closed_at_call(
     unavailable_runtime = Runtime(
         tmp_path / "unavailable",
         browser_allowed_domains=("example.com",),
+        # DNS for example.com may resolve to benchmark/private space in CI;
+        # this branch tests unavailable backend, not SSRF classification.
+        browser_allow_private=True,
     )
     unavailable_info = await unavailable_runtime.start()
     try:
