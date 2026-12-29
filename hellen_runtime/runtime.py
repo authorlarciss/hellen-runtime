@@ -2511,6 +2511,7 @@ class Runtime:
         *,
         owner: str = "runtime",
         ttl_seconds: float | None = None,
+        participant_id: str | None = None,
     ) -> SessionLease:
         async def call() -> SessionLease:
             assert self._leases is not None
@@ -2519,6 +2520,7 @@ class Runtime:
                 owner_id,
                 owner=owner,
                 ttl_seconds=ttl_seconds,
+                participant_id=participant_id,
             )
 
         return await self._call_on_loop(call())
@@ -2529,6 +2531,7 @@ class Runtime:
         lease_id: str,
         *,
         ttl_seconds: float | None = None,
+        participant_id: str | None = None,
     ) -> SessionLease:
         async def call() -> SessionLease:
             assert self._leases is not None
@@ -2536,6 +2539,7 @@ class Runtime:
                 session_id,
                 lease_id,
                 ttl_seconds=ttl_seconds,
+                participant_id=participant_id,
             )
 
         return await self._call_on_loop(call())
@@ -2546,6 +2550,7 @@ class Runtime:
         lease_id: str,
         *,
         require_active: bool = True,
+        participant_id: str | None = None,
     ) -> bool:
         async def call() -> bool:
             assert self._leases is not None
@@ -2553,14 +2558,20 @@ class Runtime:
                 session_id,
                 lease_id,
                 require_active=require_active,
+                participant_id=participant_id,
             )
 
         return await self._call_on_loop(call())
 
-    async def session_lease(self, session_id: str) -> SessionLease | None:
+    async def session_lease(
+        self,
+        session_id: str,
+        *,
+        participant_id: str | None = None,
+    ) -> SessionLease | None:
         async def call() -> SessionLease | None:
             assert self._leases is not None
-            return await self._leases.status(session_id)
+            return await self._leases.status(session_id, participant_id)
 
         return await self._call_on_loop(call())
 

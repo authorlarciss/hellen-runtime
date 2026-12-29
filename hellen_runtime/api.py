@@ -448,6 +448,10 @@ class RuntimeApi:
                     parsed.path.startswith("/api/v1/archives/")
                     and parsed.path.endswith("/entities")
                 )
+                or (
+                    parsed.path.startswith("/api/v1/sessions/")
+                    and (parsed.path.endswith("/lease") or parsed.path.endswith("/lease/heartbeat"))
+                )
             ),
         )
         return method, parsed.path, query, headers, body
@@ -1744,7 +1748,8 @@ class RuntimeApi:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
                 session = await service.get(session_id)
-                lease = await self._leases.status(session_id)
+                participant_id = _query_participant_id(query)
+                lease = await self._leases.status(session_id, participant_id)
                 return 200, {**session, "lease": _lease_payload(lease)}
             if tail and tail[0] == "workspace":
                 path_values = query.get("path")
@@ -1794,7 +1799,7 @@ class RuntimeApi:
             if tail == ["lease", "heartbeat"]:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
-                return await self._heartbeat(session_id, body)
+                return await self._heartbeat(session_id, body, query)
             if tail in (["history"], ["read"]):
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
@@ -2407,42 +2412,70 @@ class RuntimeApi:
         body: bytes,
     ) -> tuple[int, dict[str, object]]:
         if method == "GET":
-            lease = await self._leases.status(session_id)
-            return 200, {"session_id": session_id, "lease": _lease_payload(lease)}
+            try:
+                participant_id = _query_participant_id(query)
+                lease = await self._leases.status(session_id, participant_id)
+            except ValueError as error:
+                return 400, {"code": "bad_request", "message": str(error)}
+            return 200, {
+                "session_id": session_id,
+                "participant_id": lease.participant_id if lease is not None else participant_id,
+                "lease": _lease_payload(lease),
+            }
         if method == "POST":
-            return await self._acquire(session_id, body)
+            return await self._acquire(session_id, body, query)
         if method == "DELETE":
             return await self._release(session_id, query)
         return 405, {"code": "method_not_allowed"}
 
-    async def _acquire(self, session_id: str, body: bytes) -> tuple[int, dict[str, object]]:
+    async def _acquire(
+        self,
+        session_id: str,
+        body: bytes,
+        query: dict[str, list[str]],
+    ) -> tuple[int, dict[str, object]]:
         try:
             payload = _json_body(body)
+            participant_id = _merge_participant_id(payload, query)
             lease = await self._leases.acquire(
                 session_id,
                 str(payload["owner_id"]),
                 owner=str(payload.get("owner", "client")),
                 ttl_seconds=_optional_float(payload.get("ttl_seconds")),
+                participant_id=participant_id,
             )
         except LeaseError as error:
             return error.http_status, error.to_problem()
         except (KeyError, TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
-        return 201, {"lease": _lease_payload(lease)}
+        return 201, {
+            "participant_id": lease.participant_id,
+            "lease": _lease_payload(lease),
+        }
 
-    async def _heartbeat(self, session_id: str, body: bytes) -> tuple[int, dict[str, object]]:
+    async def _heartbeat(
+        self,
+        session_id: str,
+        body: bytes,
+        query: dict[str, list[str]],
+    ) -> tuple[int, dict[str, object]]:
         try:
-            payload = _json_body(body)
+            payload = _json_body(body) if body else {}
+            participant_id = _merge_participant_id(payload, query)
             lease = await self._leases.heartbeat(
                 session_id,
                 str(payload["lease_id"]),
                 ttl_seconds=_optional_float(payload.get("ttl_seconds")),
+                participant_id=participant_id,
             )
         except LeaseError as error:
             return error.http_status, error.to_problem()
         except (KeyError, TypeError, ValueError) as error:
             return 400, {"code": "bad_request", "message": str(error)}
-        return 200, {"lease": _lease_payload(lease)}
+        return 200, {
+            "participant_id": lease.participant_id,
+            "lease": _lease_payload(lease),
+        }
 
     async def _release(
         self,
@@ -2450,13 +2483,31 @@ class RuntimeApi:
         query: dict[str, list[str]],
     ) -> tuple[int, dict[str, object]]:
         values = query.get("lease_id", [])
-        if not values:
+        if not values or not values[0].strip():
             return 400, {"code": "bad_request", "message": "lease_id is required"}
         try:
-            released = await self._leases.release(session_id, values[0])
+            participant_id = _query_participant_id(query)
+            actual_participant = participant_id
+            if participant_id is None:
+                for active in await self._leases.active_leases():
+                    if active.session_id == session_id and active.lease_id == values[0]:
+                        actual_participant = active.participant_id
+                        break
+            released = await self._leases.release(
+                session_id,
+                values[0],
+                participant_id=participant_id,
+            )
         except LeaseError as error:
             return error.http_status, error.to_problem()
-        return 200, {"released": released}
+        except ValueError as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+        return 200, {
+            "released": released,
+            "session_id": session_id,
+            "lease_id": values[0],
+            "participant_id": actual_participant if released else participant_id,
+        }
 
 
 def _blob_metadata(*, enabled: bool, max_blob_bytes: int) -> dict[str, object]:
@@ -2509,6 +2560,45 @@ def _optional_float(value: object) -> float | None:
     if isinstance(value, (int, float, str)):
         return float(value)
     raise ValueError("number expected")
+
+
+def _query_participant_id(query: Mapping[str, list[str]]) -> str | None:
+    values = query.get("participant_id")
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise ValueError("participant_id query parameter conflicts")
+    value: str = values[0]
+    if not value or value != value.strip() or any(char.isspace() for char in value):
+        raise ValueError("participant_id must be a non-empty string without whitespace")
+    return value
+
+
+def _merge_participant_id(
+    payload: Mapping[str, object],
+    query: Mapping[str, list[str]],
+) -> str | None:
+    query_participant = _query_participant_id(query)
+    body_participant: object = payload.get("participant_id")
+    if body_participant is not None:
+        if not isinstance(body_participant, str):
+            raise ValueError("participant_id must be a non-empty string or None")
+        if (
+            not body_participant
+            or body_participant != body_participant.strip()
+            or any(char.isspace() for char in body_participant)
+        ):
+            raise ValueError("participant_id must be a non-empty string without whitespace")
+    if (
+        body_participant is not None
+        and query_participant is not None
+        and body_participant != query_participant
+    ):
+        raise ValueError("participant_id body and query disagree")
+    if body_participant is not None:
+        assert isinstance(body_participant, str)
+        return body_participant
+    return query_participant
 
 
 def _lease_payload(lease: SessionLease | None) -> dict[str, object] | None:

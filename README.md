@@ -241,6 +241,36 @@ ClientToken(
     scope checks still apply separately; tokens without allowlist retain old
     behavior; master remains unrestricted.
 
+## Session lease lanes API
+
+Session lease endpoints accept optional `participant_id` lanes:
+
+```text
+POST   /api/v1/sessions/{id}/lease
+GET    /api/v1/sessions/{id}/lease[?participant_id=<id>]
+POST   /api/v1/sessions/{id}/lease/heartbeat
+DELETE /api/v1/sessions/{id}/lease?lease_id=<id>[&participant_id=<id>]
+```
+
+- body/query `participant_id` (acquire/heartbeat body or query; status/release
+  query); whitespace/empty/wrong-type/conflicting body vs query → 400;
+- `participant_id` omitted/`null` → default session-level lane (old behavior:
+  conflicts with any active lease; same default lane busy); explicit
+  participant id → independent lane; different lanes coexist, same lane busy;
+  default conflicts with participant lanes;
+- heartbeat/release accept optional `participant_id` and enforce lane
+  isolation (`lease_lost` on mismatch/missing lease);
+- responses include `participant_id` at top level and inside `lease` payload;
+  status returns `participant_id`/`lease` (null when lane absent);
+- scopes unchanged (`sessions.read` for status, `sessions.write` for
+  acquire/heartbeat/release) and configured session archive allowlist
+  preserved; `Runtime.acquire_session_lease` /
+  `heartbeat_session_lease` / `release_session_lease` / `session_lease`
+  accept optional `participant_id` keyword with default behavior unchanged;
+- direct HTTP tests cover parallel lanes, default conflict, same-lane busy,
+  heartbeat/release isolation, status default vs participant, invalid values,
+  allowlist/scope, and direct Runtime lane methods.
+
 ## Editor workspace API
 
 Session-scoped read/write filesystem endpoints for Editor mode:
