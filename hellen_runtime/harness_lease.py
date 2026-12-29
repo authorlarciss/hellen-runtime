@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from hellen_harness.psi.contracts.alpha import (
     ClientId,
@@ -23,7 +23,9 @@ class _LeaseMeta:
     host: str
     pid: int
     acquired_at: datetime
+    heartbeat_at: datetime
     ttl_seconds: int
+    participant_id: str | None = None
 
 
 class RuntimeLeaseBackend:
@@ -43,6 +45,7 @@ class RuntimeLeaseBackend:
         pid: int,
         ttl_seconds: int,
         now: datetime,
+        participant_id: str | None = None,
     ) -> Lease:
         try:
             lease = await self._worker.run(
@@ -51,6 +54,7 @@ class RuntimeLeaseBackend:
                     str(client_id),
                     owner="client",
                     ttl_seconds=float(ttl_seconds),
+                    participant_id=participant_id,
                 )
             )
         except RuntimeSessionBusyError as error:
@@ -62,7 +66,9 @@ class RuntimeLeaseBackend:
             host=host,
             pid=pid,
             acquired_at=now,
+            heartbeat_at=now,
             ttl_seconds=ttl_seconds,
+            participant_id=lease.participant_id,
         )
         return self._to_harness(
             lease,
@@ -80,8 +86,14 @@ class RuntimeLeaseBackend:
         *,
         client_id: ClientId,
         now: datetime,
+        participant_id: str | None = None,
     ) -> Lease:
-        current = await self._worker.run(self._manager.status(str(session_id)))
+        current = await self._worker.run(
+            self._manager.status(
+                str(session_id),
+                participant_id=participant_id,
+            )
+        )
         if current is None or current.owner_id != str(client_id):
             raise LeaseMismatchError("operation requires the lease holder")
         meta = self._meta.get(current.lease_id)
@@ -92,10 +104,15 @@ class RuntimeLeaseBackend:
                     str(session_id),
                     current.lease_id,
                     ttl_seconds=float(ttl),
+                    participant_id=participant_id,
                 )
             )
         except LeaseLostError as error:
             raise LeaseMismatchError("lease lost") from error
+        if meta is not None:
+            meta.heartbeat_at = now
+            meta.participant_id = updated.participant_id
+            self._meta[updated.lease_id] = meta
         return self._to_harness(
             updated,
             client_id=client_id,
@@ -112,15 +129,65 @@ class RuntimeLeaseBackend:
         *,
         client_id: ClientId,
         now: datetime,
+        participant_id: str | None = None,
     ) -> None:
-        current = await self._worker.run(self._manager.status(str(session_id)))
+        del now
+        current = await self._worker.run(
+            self._manager.status(
+                str(session_id),
+                participant_id=participant_id,
+            )
+        )
         if current is None or current.owner_id != str(client_id):
             raise LeaseMismatchError("operation requires the lease holder")
         try:
-            await self._worker.run(self._manager.release(str(session_id), current.lease_id))
+            await self._worker.run(
+                self._manager.release(
+                    str(session_id),
+                    current.lease_id,
+                    participant_id=participant_id,
+                )
+            )
         except LeaseLostError as error:
             raise LeaseMismatchError("lease lost") from error
         self._meta.pop(current.lease_id, None)
+
+    async def status(
+        self,
+        session_id: SessionId,
+        participant_id: str | None = None,
+    ) -> Lease | None:
+        lease = await self._worker.run(
+            self._manager.status(
+                str(session_id),
+                participant_id=participant_id,
+            )
+        )
+        if lease is None:
+            return None
+        meta = self._meta.get(lease.lease_id)
+        if meta is not None:
+            host = meta.host
+            pid = meta.pid
+            acquired_at = meta.acquired_at
+            heartbeat_at = meta.heartbeat_at
+            ttl_seconds = meta.ttl_seconds
+        else:
+            now = datetime.now(UTC)
+            host = "runtime"
+            pid = 1
+            acquired_at = now
+            heartbeat_at = now
+            ttl_seconds = max(1, int(lease.ttl_seconds))
+        return self._to_harness(
+            lease,
+            client_id=ClientId(lease.owner_id),
+            host=host,
+            pid=pid,
+            acquired_at=acquired_at,
+            heartbeat_at=heartbeat_at,
+            ttl_seconds=ttl_seconds,
+        )
 
     @staticmethod
     def _to_harness(
@@ -140,6 +207,7 @@ class RuntimeLeaseBackend:
             acquired_at=acquired_at,
             heartbeat_at=heartbeat_at,
             ttl_seconds=ttl_seconds,
+            participant_id=lease.participant_id,
         )
 
 
