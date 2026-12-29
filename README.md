@@ -401,16 +401,22 @@ PUT    /api/v1/archives/{archive_id}/stats
   canonical refs;
 - entity graph read endpoint:
   `GET /api/v1/archives/{archive_id}/entities/{entity_id}/parents` (alias
-  `/graph`; scope `archive.read`; allowlist enforced; non-GET 405); returns
-  source safe entity payload plus `parents` (from `core.parent` facet as
-  validated canonical ObjectRef entries with `id/kind/archive_id/object_ref/
-  ref`) and `children` (via raw `storage.references_to(entity_id,
-  axes=["core.parent"], archive_id=scope)` + `fetch_many` source safe entity
-  payloads, live same-archive children only), `parent_count`/`children_count`/
-  `counts`; missing/deleted entity -> 404 `entity_not_found`, missing archive/
-  reserved catalog -> 404 `archive_not_found`, invalid archive/entity id ->
-  400; multiple roots supported, no traversal beyond direct parents/children,
-  no internal fields;
+  `/graph`; scope `archive.read`; target archive allowlist enforced; non-GET
+  405); returns source safe entity payload plus `parents` (from `core.parent`
+  `ReferenceValue.archive_id`, `None`=current scope; parent entity fetched in
+  its archive and represented as validated canonical ObjectRef entry with
+  `id/kind/archive_id/object_ref/ref`) and `children` (via raw
+  `storage.references_to(entity_id, axes=["core.parent"], archive_id=target)`;
+  source fetched in its own archive and returned as safe entity payload —
+  cross-archive children included with their archive_id/canonical URI),
+  `parent_count`/`children_count`/`counts`; token allowlist: cross-archive
+  parent/child from an archive not allowed for the token is omitted without
+  error/leak (same for reserved archive cross-refs); missing or deleted
+  parent/child entries are skipped (no `hellen.unknown` placeholders);
+  missing/deleted target entity -> 404 `entity_not_found`, missing archive/
+  reserved target -> 404 `archive_not_found`, invalid ids -> 400; multiple
+  roots and cross-archive same raw ids supported, cycles are not traversed
+  (direct parents/children only), no internal fields;
 - canonical object refs: every safe archive entity payload (`/archives/{id}/
   entities`, restore response, delete response, including nested `entity`
   alias) also carries `object_ref` and `ref` canonical URIs

@@ -609,10 +609,57 @@ class ArchiveCatalogService:
             "q": q,
         }
 
+    @staticmethod
+    def _graph_archive_allowed(
+        archive_id: str,
+        allowed_archive_ids: frozenset[str] | None,
+    ) -> bool:
+        try:
+            parsed = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError):
+            return False
+        if is_reserved_archive_id(parsed):
+            return False
+        if allowed_archive_ids is None:
+            return True
+        return str(parsed) in allowed_archive_ids
+
+    def _graph_entity_payload(
+        self,
+        entity: Any,
+        allowed_archive_ids: frozenset[str] | None,
+    ) -> dict[str, object]:
+        payload = self._entity_payload(entity)
+        if allowed_archive_ids is None:
+            return payload
+        facets = payload.get("facets")
+        if not isinstance(facets, dict):
+            return payload
+        core_parents = facets.get(CORE_PARENT_AXIS_NAME)
+        if not isinstance(core_parents, list):
+            return payload
+        filtered: list[object] = []
+        for item in core_parents:
+            if isinstance(item, dict) and item.get("kind") == "reference":
+                ref_archive = item.get("archive_id") or str(entity.archive_id)
+                if not self._graph_archive_allowed(
+                    str(ref_archive),
+                    allowed_archive_ids,
+                ):
+                    continue
+            filtered.append(item)
+        if filtered:
+            facets[CORE_PARENT_AXIS_NAME] = filtered
+        else:
+            facets.pop(CORE_PARENT_AXIS_NAME, None)
+        return payload
+
     async def entity_graph(
         self,
         archive_id: str,
         entity_id: str,
+        *,
+        allowed_archive_ids: frozenset[str] | None = None,
     ) -> dict[str, object]:
         archive_id = unquote(archive_id)
         try:
@@ -660,38 +707,51 @@ class ArchiveCatalogService:
                     code="entity_not_found",
                     status=404,
                 )
-            entity_by_id = {str(item.id): item for item in archive_entities}
+            entity_cache: dict[tuple[str, str], Any] = {}
+
+            async def fetch_entity(archive_id: str, entity_id: str) -> Any:
+                key = (archive_id, entity_id)
+                if key in entity_cache:
+                    return entity_cache[key]
+                try:
+                    entity = await storage.get(
+                        EntityId(entity_id),
+                        archive_id=archive_id,
+                    )
+                except Exception:
+                    entity = None
+                if entity is not None and (
+                    entity.deleted_at is not None
+                    or str(entity.id) != entity_id
+                    or str(entity.archive_id) != archive_id
+                ):
+                    entity = None
+                entity_cache[key] = entity
+                return entity
+
             parent_payloads: list[dict[str, object]] = []
             seen_parents: set[tuple[str, str]] = set()
             for value in source.facets.get(CORE_PARENT_AXIS_NAME, ()):
                 if not isinstance(value, ReferenceValue):
                     continue
                 parent_entity_id = str(value.target)
-                parent_archive = value.archive_id or scope
+                parent_archive = str(value.archive_id) if value.archive_id else scope
                 key = (parent_archive, parent_entity_id)
                 if key in seen_parents:
                     continue
                 seen_parents.add(key)
-                parent_entity = (
-                    entity_by_id.get(parent_entity_id) if parent_archive == scope else None
-                )
-                if parent_entity is None and parent_archive != scope:
-                    with contextlib.suppress(Exception):
-                        other_entities = await storage.list_entities(
-                            include_deleted=True,
-                            archive_id=parent_archive,
-                        )
-                        parent_entity = next(
-                            (item for item in other_entities if str(item.id) == parent_entity_id),
-                            None,
-                        )
-                parent_kind = (
-                    str(parent_entity.kind) if parent_entity is not None else "hellen.unknown"
-                )
+                if not self._graph_archive_allowed(
+                    parent_archive,
+                    allowed_archive_ids,
+                ):
+                    continue
+                parent_entity = await fetch_entity(parent_archive, parent_entity_id)
+                if parent_entity is None:
+                    continue
                 parent_payloads.append(
                     self._canonical_reference_payload(
                         archive_id=parent_archive,
-                        kind=parent_kind,
+                        kind=str(parent_entity.kind),
                         entity_id=parent_entity_id,
                     )
                 )
@@ -707,36 +767,36 @@ class ArchiveCatalogService:
                 if callable(references_to)
                 else ()
             )
-            child_ids: list[str] = []
-            seen_children: set[str] = set()
+            child_keys: list[tuple[str, str]] = []
+            seen_children: set[tuple[str, str]] = set()
             for link in links:
-                if link.archive_id != scope:
-                    continue
+                child_archive = str(link.archive_id)
                 child_id = str(link.entity_id)
-                if child_id == resolved_entity_id or child_id in seen_children:
+                key = (child_archive, child_id)
+                if child_archive == scope and child_id == resolved_entity_id:
                     continue
-                seen_children.add(child_id)
-                child_ids.append(child_id)
-            child_entities_map: dict[str, Any] = {}
-            if child_ids:
-                fetched = await storage.fetch_many(
-                    [EntityId(child_id) for child_id in sorted(child_ids)],
-                    archive_id=scope,
-                )
-                child_entities_map = {str(item.id): item for item in fetched}
-            child_payloads = [
-                self._entity_payload(child_entities_map[child_id])
-                for child_id in sorted(child_ids)
-                if child_id in child_entities_map
-                and child_entities_map[child_id].deleted_at is None
-            ]
+                if key in seen_children:
+                    continue
+                seen_children.add(key)
+                if not self._graph_archive_allowed(
+                    child_archive,
+                    allowed_archive_ids,
+                ):
+                    continue
+                child_keys.append(key)
+            child_payloads: list[dict[str, object]] = []
+            for child_archive, child_id in sorted(child_keys):
+                child = await fetch_entity(child_archive, child_id)
+                if child is None:
+                    continue
+                child_payloads.append(self._graph_entity_payload(child, allowed_archive_ids))
         except ArchiveCatalogApiError:
             raise
         except ArchiveCatalogError as error:
             raise _map_catalog_error(error) from error
         except (TypeError, ValueError) as error:
             raise ArchiveCatalogApiError(str(error)) from error
-        source_payload = self._entity_payload(source)
+        source_payload = self._graph_entity_payload(source, allowed_archive_ids)
         counts = {"parents": len(parent_payloads), "children": len(child_payloads)}
         return {
             "archive_id": scope,

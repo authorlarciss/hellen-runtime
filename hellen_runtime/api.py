@@ -2188,7 +2188,11 @@ class RuntimeApi:
             if len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"}:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
-                return 200, await service.entity_graph(parts[3], parts[5])
+                return 200, await service.entity_graph(
+                    parts[3],
+                    parts[5],
+                    allowed_archive_ids=principal.archive_ids,
+                )
             if len(parts) == 7 and parts[4] == "entities" and parts[6] == "purge":
                 if method != "DELETE":
                     return 405, {"code": "method_not_allowed"}
