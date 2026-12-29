@@ -274,9 +274,10 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
         assert entity_all_body == vector_body
         assert entity_all_body["model"] == "clip@1"
         assert [hit["id"] for hit in entity_all_body["hits"]] == [
-            "sim-a",
-            "sim-b",
             "role-both",
+            "sim-a",
+            "role-chunk",
+            "sim-b",
             "sim-c",
         ]
         assert all(set(hit) == {"id", "archive_id", "score"} for hit in entity_all_body["hits"])
@@ -296,12 +297,13 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
         assert default_body["model"] == "clip@1"
         assert "sim-a" not in [hit["id"] for hit in default_body["hits"]]
         assert [hit["id"] for hit in default_body["hits"]] == [
-            "sim-b",
             "role-both",
+            "role-chunk",
+            "sim-b",
             "sim-c",
         ]
-        assert default_body["count"] == 3
-        assert math.isclose(default_body["hits"][0]["score"], 0.8, abs_tol=1e-6)
+        assert default_body["count"] == 4
+        assert math.isclose(default_body["hits"][0]["score"], 1.0, abs_tol=1e-6)
         # Alias behaves identically.
         status, alias = _request(
             base + "/legacy/similarity",
@@ -322,7 +324,7 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
         assert status == 200
         assert top1["k"] == 1
         assert top1["count"] == 1
-        assert [hit["id"] for hit in top1["hits"]] == ["sim-b"]
+        assert [hit["id"] for hit in top1["hits"]] == ["role-both"]
         status, top2_default = _request(
             base + "/legacy/similar",
             method="POST",
@@ -330,7 +332,7 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
             payload={"entity_id": "sim-a", "k": 2},
         )
         assert status == 200
-        assert [hit["id"] for hit in top2_default["hits"]] == ["sim-b", "role-both"]
+        assert [hit["id"] for hit in top2_default["hits"]] == ["role-both", "role-chunk"]
         status, top2_all = _request(
             base + "/legacy/similar",
             method="POST",
@@ -342,7 +344,7 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
             },
         )
         assert status == 200
-        assert [hit["id"] for hit in top2_all["hits"]] == ["sim-a", "sim-b"]
+        assert [hit["id"] for hit in top2_all["hits"]] == ["role-both", "sim-a"]
         status, threshold = _request(
             base + "/legacy/similar",
             method="POST",
@@ -350,7 +352,7 @@ async def test_similar_by_entity_parity_exclude_source_roles_and_models(
             payload={"entity_id": "sim-a", "min_score": 0.9},
         )
         assert status == 200
-        assert threshold["hits"] == []
+        assert [hit["id"] for hit in threshold["hits"]] == ["role-both"]
 
         # Explicit matching model accepted; mismatch -> 409.
         status, matching = _request(

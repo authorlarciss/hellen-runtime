@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from hellen_agora.psi.contracts.alpha import (
+    CORE_PARENT_AXIS_NAME,
     ArchiveActor,
     ArchiveScope,
     CommandContext,
@@ -31,7 +32,7 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveId,
     is_reserved_archive_id,
 )
-from hellen_axis.psi.contracts.alpha import EntityId
+from hellen_axis.psi.contracts.alpha import EntityId, ReferenceValue
 from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine, validate_model_key
 from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
 
@@ -353,6 +354,170 @@ class ArchiveCatalogService:
             "facets": facets,
             "object_ref": canonical_ref,
             "ref": canonical_ref,
+        }
+
+    @staticmethod
+    def _canonical_reference_payload(
+        *,
+        archive_id: str,
+        kind: str,
+        entity_id: str,
+    ) -> dict[str, object]:
+        canonical = canonical_entity_ref(
+            archive_id=archive_id,
+            kind=kind,
+            entity_id=entity_id,
+        )
+        return {
+            "id": entity_id,
+            "kind": kind,
+            "archive_id": archive_id,
+            "object_ref": canonical,
+            "ref": canonical,
+        }
+
+    async def entity_graph(
+        self,
+        archive_id: str,
+        entity_id: str,
+    ) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        resolved_entity_id = self._validate_entity_id(entity_id)
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            archive_entities = await scoped.list(include_deleted=True)
+            if not archive_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+            source = await scoped.get(EntityId(resolved_entity_id))
+            if source is None:
+                raise ArchiveCatalogApiError(
+                    f"entity {resolved_entity_id!r} not found in archive {scope!r}",
+                    code="entity_not_found",
+                    status=404,
+                )
+            entity_by_id = {str(item.id): item for item in archive_entities}
+            parent_payloads: list[dict[str, object]] = []
+            seen_parents: set[tuple[str, str]] = set()
+            for value in source.facets.get(CORE_PARENT_AXIS_NAME, ()):
+                if not isinstance(value, ReferenceValue):
+                    continue
+                parent_entity_id = str(value.target)
+                parent_archive = value.archive_id or scope
+                key = (parent_archive, parent_entity_id)
+                if key in seen_parents:
+                    continue
+                seen_parents.add(key)
+                parent_entity = (
+                    entity_by_id.get(parent_entity_id) if parent_archive == scope else None
+                )
+                if parent_entity is None and parent_archive != scope:
+                    with contextlib.suppress(Exception):
+                        other_entities = await storage.list_entities(
+                            include_deleted=True,
+                            archive_id=parent_archive,
+                        )
+                        parent_entity = next(
+                            (item for item in other_entities if str(item.id) == parent_entity_id),
+                            None,
+                        )
+                parent_kind = (
+                    str(parent_entity.kind) if parent_entity is not None else "hellen.unknown"
+                )
+                parent_payloads.append(
+                    self._canonical_reference_payload(
+                        archive_id=parent_archive,
+                        kind=parent_kind,
+                        entity_id=parent_entity_id,
+                    )
+                )
+            parent_payloads.sort(key=lambda item: (str(item["archive_id"]), str(item["id"])))
+            storage_any: Any = storage
+            references_to = getattr(storage_any, "references_to", None)
+            links = (
+                await references_to(
+                    EntityId(resolved_entity_id),
+                    axes=[CORE_PARENT_AXIS_NAME],
+                    archive_id=scope,
+                )
+                if callable(references_to)
+                else ()
+            )
+            child_ids: list[str] = []
+            seen_children: set[str] = set()
+            for link in links:
+                if link.archive_id != scope:
+                    continue
+                child_id = str(link.entity_id)
+                if child_id == resolved_entity_id or child_id in seen_children:
+                    continue
+                seen_children.add(child_id)
+                child_ids.append(child_id)
+            child_entities_map: dict[str, Any] = {}
+            if child_ids:
+                fetched = await storage.fetch_many(
+                    [EntityId(child_id) for child_id in sorted(child_ids)],
+                    archive_id=scope,
+                )
+                child_entities_map = {str(item.id): item for item in fetched}
+            child_payloads = [
+                self._entity_payload(child_entities_map[child_id])
+                for child_id in sorted(child_ids)
+                if child_id in child_entities_map
+                and child_entities_map[child_id].deleted_at is None
+            ]
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        source_payload = self._entity_payload(source)
+        counts = {"parents": len(parent_payloads), "children": len(child_payloads)}
+        return {
+            "archive_id": scope,
+            "id": str(source.id),
+            "entity_id": str(source.id),
+            "kind": str(source.kind),
+            "object_ref": source_payload["object_ref"],
+            "ref": source_payload["ref"],
+            "entity": source_payload,
+            "parents": parent_payloads,
+            "children": child_payloads,
+            "parent_count": len(parent_payloads),
+            "children_count": len(child_payloads),
+            "counts": counts,
         }
 
     @staticmethod

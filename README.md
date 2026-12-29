@@ -382,6 +382,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   DELETE returns card with `status=deleted`; restore returns `status=active`;
 - missing cards -> 404 `archive_not_found`; invalid payload/filters/CAS types
   -> 400 `bad_request`; reserved catalog mutations -> 409;
+- entity graph read endpoint:
+  `GET /api/v1/archives/{archive_id}/entities/{entity_id}/parents` (alias
+  `/graph`; scope `archive.read`; allowlist enforced; non-GET 405); returns
+  source safe entity payload plus `parents` (from `core.parent` facet as
+  validated canonical ObjectRef entries with `id/kind/archive_id/object_ref/
+  ref`) and `children` (via raw `storage.references_to(entity_id,
+  axes=["core.parent"], archive_id=scope)` + `fetch_many` source safe entity
+  payloads, live same-archive children only), `parent_count`/`children_count`/
+  `counts`; missing/deleted entity -> 404 `entity_not_found`, missing archive/
+  reserved catalog -> 404 `archive_not_found`, invalid archive/entity id ->
+  400; multiple roots supported, no traversal beyond direct parents/children,
+  no internal fields;
 - canonical object refs: every safe archive entity payload (`/archives/{id}/
   entities`, restore response, delete response, including nested `entity`
   alias) also carries `object_ref` and `ref` canonical URIs

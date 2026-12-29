@@ -1895,11 +1895,11 @@ class RuntimeApi:
         parts = [part for part in path.split("/") if part]
         if len(parts) < 3 or parts[:3] != ["api", "v1", "archives"]:
             return 404, {"code": "not_found"}
-        read_only_action = len(parts) == 5 and parts[4] in {"similar", "similarity"}
+        read_only_action = (len(parts) == 5 and parts[4] in {"similar", "similarity"}) or (
+            len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"}
+        )
         required_scope = (
-            SCOPE_ARCHIVE_READ
-            if method == "GET" or (method == "POST" and read_only_action)
-            else SCOPE_ARCHIVE_WRITE
+            SCOPE_ARCHIVE_READ if method == "GET" or read_only_action else SCOPE_ARCHIVE_WRITE
         )
         scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
@@ -1996,6 +1996,10 @@ class RuntimeApi:
                     payload,
                     expected_rev_query=expected_rev_query,
                 )
+            if len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"}:
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.entity_graph(parts[3], parts[5])
             if len(parts) == 7 and parts[4] == "entities" and parts[6] == "restore":
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
