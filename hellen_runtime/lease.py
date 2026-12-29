@@ -61,9 +61,26 @@ class LeaseLostError(LeaseError):
     http_status = 409
 
 
+def _validate_participant_id(participant_id: str | None) -> str | None:
+    if participant_id is None:
+        return None
+    if not isinstance(participant_id, str) or not participant_id.strip():
+        raise ValueError("participant_id must be a non-empty string or None")
+    if participant_id != participant_id.strip() or any(
+        character.isspace() for character in participant_id
+    ):
+        raise ValueError("participant_id must not contain whitespace")
+    return participant_id
+
+
 @dataclass(frozen=True, slots=True)
 class SessionLease:
-    """Активный lease сессии."""
+    """Активный lease сессии.
+
+    `participant_id=None` — session-level (default) lock.
+    `participant_id=<id>` — отдельная lane участника; разные lane могут
+    сосуществовать в одной сессии.
+    """
 
     session_id: str
     lease_id: str
@@ -73,10 +90,18 @@ class SessionLease:
     heartbeat_at: float
     expires_at: float
     ttl_seconds: float
+    participant_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_participant_id(self.participant_id)
 
 
 class SessionLeaseManager:
-    """Acquire/heartbeat/release для session lock.
+    """Acquire/heartbeat/release для session lock и participant lanes.
+
+    `participant_id=None` — session-level lock: конфликтует с любым активным
+    lease сессии. `participant_id=<id>` — lane участника: разные lane могут
+    сосуществовать; default конфликтует с lane, same lane busy.
 
     Все методы async и сериализованы внутренним asyncio.Lock. Менеджер
     должен вызываться из одного runtime event loop.
@@ -93,7 +118,7 @@ class SessionLeaseManager:
         self._default_ttl_seconds = float(default_ttl_seconds)
         self._clock = clock
         self._lock = asyncio.Lock()
-        self._by_session: dict[str, SessionLease] = {}
+        self._lanes: dict[str, dict[str | None, SessionLease]] = {}
         self._by_id: dict[str, SessionLease] = {}
 
     @property
@@ -101,14 +126,30 @@ class SessionLeaseManager:
         return self._default_ttl_seconds
 
     def _purge_expired(self, now: float) -> None:
-        expired = [lease for lease in self._by_session.values() if lease.expires_at <= now]
+        expired = [lease for lease in self._by_id.values() if lease.expires_at <= now]
         for lease in expired:
-            self._by_session.pop(lease.session_id, None)
+            lanes = self._lanes.get(lease.session_id)
+            if lanes is not None:
+                lanes.pop(lease.participant_id, None)
+                if not lanes:
+                    self._lanes.pop(lease.session_id, None)
             self._by_id.pop(lease.lease_id, None)
 
-    def _require_lease(self, session_id: str, lease_id: str, now: float) -> SessionLease:
-        lease = self._by_session.get(session_id)
-        if lease is None or lease.lease_id != lease_id or lease.expires_at <= now:
+    def _require_lease(
+        self,
+        session_id: str,
+        lease_id: str,
+        now: float,
+        *,
+        participant_id: str | None = None,
+    ) -> SessionLease:
+        lease = self._by_id.get(lease_id)
+        if (
+            lease is None
+            or lease.session_id != session_id
+            or lease.expires_at <= now
+            or (participant_id is not None and lease.participant_id != participant_id)
+        ):
             if lease is not None and lease.expires_at <= now:
                 self._purge_expired(now)
             raise LeaseLostError(
@@ -125,6 +166,7 @@ class SessionLeaseManager:
         *,
         owner: str = "runtime",
         ttl_seconds: float | None = None,
+        participant_id: str | None = None,
     ) -> SessionLease:
         if not session_id.strip():
             raise ValueError("session_id must be non-empty")
@@ -132,6 +174,7 @@ class SessionLeaseManager:
             raise ValueError("owner_id must be non-empty")
         if owner not in LEASE_OWNERS:
             raise ValueError(f"unknown lease owner: {owner!r}")
+        participant = _validate_participant_id(participant_id)
         ttl = self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         if ttl <= 0:
             raise ValueError("ttl_seconds must be positive")
@@ -139,13 +182,22 @@ class SessionLeaseManager:
         async with self._lock:
             now = self._clock()
             self._purge_expired(now)
-            existing = self._by_session.get(session_id)
-            if existing is not None:
-                retry_after = max(1, math.ceil(existing.expires_at - now))
+            lanes = self._lanes.get(session_id, {})
+            conflict: SessionLease | None = None
+            if participant is None:
+                if lanes:
+                    conflict = next(iter(lanes.values()))
+            else:
+                if None in lanes:
+                    conflict = lanes[None]
+                elif participant in lanes:
+                    conflict = lanes[participant]
+            if conflict is not None:
+                retry_after = max(1, math.ceil(conflict.expires_at - now))
                 raise SessionBusyError(
                     f"session {session_id!r} is busy",
                     session_id=session_id,
-                    lease_id=existing.lease_id,
+                    lease_id=conflict.lease_id,
                     retry_after=retry_after,
                 )
             lease = SessionLease(
@@ -157,8 +209,12 @@ class SessionLeaseManager:
                 heartbeat_at=now,
                 expires_at=now + ttl,
                 ttl_seconds=ttl,
+                participant_id=participant,
             )
-            self._by_session[session_id] = lease
+            if not lanes:
+                self._lanes[session_id] = {participant: lease}
+            else:
+                lanes[participant] = lease
             self._by_id[lease.lease_id] = lease
             return lease
 
@@ -168,13 +224,20 @@ class SessionLeaseManager:
         lease_id: str,
         *,
         ttl_seconds: float | None = None,
+        participant_id: str | None = None,
     ) -> SessionLease:
         ttl = self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         if ttl <= 0:
             raise ValueError("ttl_seconds must be positive")
+        participant = _validate_participant_id(participant_id)
         async with self._lock:
             now = self._clock()
-            lease = self._require_lease(session_id, lease_id, now)
+            lease = self._require_lease(
+                session_id,
+                lease_id,
+                now,
+                participant_id=participant,
+            )
             updated = SessionLease(
                 session_id=lease.session_id,
                 lease_id=lease.lease_id,
@@ -184,8 +247,10 @@ class SessionLeaseManager:
                 heartbeat_at=now,
                 expires_at=now + ttl,
                 ttl_seconds=ttl,
+                participant_id=lease.participant_id,
             )
-            self._by_session[session_id] = updated
+            lanes = self._lanes.setdefault(session_id, {})
+            lanes[updated.participant_id] = updated
             self._by_id[updated.lease_id] = updated
             return updated
 
@@ -195,11 +260,18 @@ class SessionLeaseManager:
         lease_id: str,
         *,
         require_active: bool = True,
+        participant_id: str | None = None,
     ) -> bool:
+        participant = _validate_participant_id(participant_id)
         async with self._lock:
             now = self._clock()
-            lease = self._by_session.get(session_id)
-            if lease is None or lease.lease_id != lease_id or lease.expires_at <= now:
+            lease = self._by_id.get(lease_id)
+            if (
+                lease is None
+                or lease.session_id != session_id
+                or lease.expires_at <= now
+                or (participant is not None and lease.participant_id != participant)
+            ):
                 if lease is not None and lease.expires_at <= now:
                     self._purge_expired(now)
                 if require_active:
@@ -209,21 +281,40 @@ class SessionLeaseManager:
                         lease_id=lease_id,
                     )
                 return False
-            self._by_session.pop(session_id, None)
+            lanes = self._lanes.get(session_id)
+            if lanes is not None:
+                lanes.pop(lease.participant_id, None)
+                if not lanes:
+                    self._lanes.pop(session_id, None)
             self._by_id.pop(lease_id, None)
             return True
 
-    async def status(self, session_id: str) -> SessionLease | None:
+    async def status(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+    ) -> SessionLease | None:
+        participant = _validate_participant_id(participant_id)
         async with self._lock:
             now = self._clock()
             self._purge_expired(now)
-            return self._by_session.get(session_id)
+            return self._lanes.get(session_id, {}).get(participant)
 
     async def active_leases(self) -> tuple[SessionLease, ...]:
         async with self._lock:
             now = self._clock()
             self._purge_expired(now)
-            return tuple(self._by_session.values())
+            leases = tuple(self._by_id.values())
+            return tuple(
+                sorted(
+                    leases,
+                    key=lambda lease: (
+                        lease.session_id,
+                        lease.participant_id or "",
+                        lease.lease_id,
+                    ),
+                )
+            )
 
 
 __all__ = [
