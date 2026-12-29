@@ -104,6 +104,7 @@ from hellen_runtime.workspace import MAX_WORKSPACE_FILE_BYTES
 API_VERSION = "1"
 API_HEADER = "X-Hellen-Api"
 MAX_REQUEST_BYTES = 64 * 1024
+MAX_ARCHIVE_IMPORT_BYTES = 16 * 1024 * 1024
 
 
 class _RequestTooLarge(Exception):
@@ -403,6 +404,8 @@ class RuntimeApi:
                 MAX_REQUEST_BYTES,
                 MAX_WORKSPACE_FILE_BYTES * 6 + 16384,
             )
+        elif parsed.path == "/api/v1/archives/import":
+            limit = max(MAX_REQUEST_BYTES, MAX_ARCHIVE_IMPORT_BYTES)
         else:
             limit = MAX_REQUEST_BYTES
         if length < 0:
@@ -1812,6 +1815,25 @@ class RuntimeApi:
                 if method == "POST":
                     return 201, await service.create_archive(_json_body(body))
                 return 405, {"code": "method_not_allowed"}
+            if len(parts) == 4 and parts[3] == "import":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                target_values: list[str] = []
+                for key in ("target_archive_id", "archive_id", "target"):
+                    values = query.get(key)
+                    if values:
+                        target_values.extend(values)
+                if len(set(target_values)) > 1:
+                    return 400, {
+                        "code": "bad_request",
+                        "message": "conflicting target archive_id query parameters",
+                    }
+                target_query = target_values[0] if target_values else None
+                return 201, await service.import_archive(
+                    payload,
+                    target_query=target_query,
+                )
             archive_id = parts[3]
             if len(parts) == 4:
                 if method == "GET":
@@ -1862,6 +1884,10 @@ class RuntimeApi:
                 )
             if len(parts) == 5:
                 action = parts[4]
+                if action == "export":
+                    if method != "GET":
+                        return 405, {"code": "method_not_allowed"}
+                    return 200, await service.export_archive(archive_id)
                 if action == "restore":
                     if method != "POST":
                         return 405, {"code": "method_not_allowed"}

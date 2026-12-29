@@ -1917,6 +1917,8 @@ class Runtime:
             "archives.catalog",
             "archives.entities",
             "archives.similarity",
+            "archives.export",
+            "archives.import",
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.extend(

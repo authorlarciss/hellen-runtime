@@ -390,6 +390,24 @@ PUT    /api/v1/archives/{archive_id}/stats
   `id/archive_id/score` (no vector/artifacts/derivation); model and archive
   scopes isolate hits, same raw id across archives stays unambiguous; capability
   `archives.similarity`;
+- archive bundle export/import:
+  `GET /api/v1/archives/{archive_id}/export` (scope `archive.read`;
+  `ArchiveBundle.export` JSON containing format/version/source archive_id/
+  schema/all entities incl. tombstones/artifact bytes base64; reserved
+  `hellen.catalog`, missing archive, invalid id → 404/400);
+  `POST /api/v1/archives/import` (scope `archive.write`; body is either a
+  direct bundle or wrapper `{"bundle": <bundle>, "target_archive_id": "..."}`
+  / `archive_id`/`target`; target may also be query `?target_archive_id=`/
+  `?archive_id=`/`?target=`; conflicting/missing target → 400); imports via
+  `ArchiveBundle.import_bundle(bundle, target)` so same-archive refs remap to
+  target, external refs stay preserved, timestamps/tombstones/artifacts/
+  schema are carried; target must be empty (409 `archive_not_empty`), invalid
+  bundle/collision → 400/409, reserved target → 404 `archive_not_found`, no
+  partial writes (bundle preflight/rollback); success 201 returns summary
+  `archive_id`/`target_archive_id`/`source_archive_id`/entity_count/
+  tombstone_count/artifact_count/remapped_reference_count/
+  preserved_external_reference_count; target catalog card is not auto-created
+  (entities/artifacts are exported/imported, cards remain catalog metadata);
 - derived stats refresh:
   `POST /api/v1/archives/{archive_id}/stats/refresh` (scope `archive.write`;
   optional body/query `expected_rev` CAS); uses scoped `ArchiveEngine` over

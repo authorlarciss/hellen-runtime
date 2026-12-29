@@ -18,6 +18,8 @@ from hellen_agora.psi.contracts.beta import (
     CATALOG_ARCHIVE_ID,
     DEFAULT_ARCHIVE_ID,
     OBJECT_ID_MAX_LENGTH,
+    ArchiveBundle,
+    ArchiveBundleError,
     ArchiveCard,
     ArchiveCatalog,
     ArchiveCatalogConflictError,
@@ -974,6 +976,144 @@ class ArchiveCatalogService:
             raise ArchiveCatalogApiError(str(error)) from error
         await self._emit_card_event("archive.card.stats_updated", card, rev)
         return self._card_response(card, rev)
+
+    async def export_archive(self, archive_id: str) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            entities = await scoped.list(include_deleted=True)
+            if not entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        try:
+            bundle = await ArchiveBundle(storage).export(scope)
+        except ArchiveBundleError as error:
+            raise ArchiveCatalogApiError(
+                str(error),
+                code="archive_bundle_error",
+                status=400,
+            ) from error
+        return dict(bundle)
+
+    async def import_archive(
+        self,
+        payload: Mapping[str, object] | None = None,
+        *,
+        target_query: str | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        if not isinstance(body, Mapping):
+            raise ArchiveCatalogApiError("import body must be a JSON object")
+        wrapper = "bundle" in body
+        body_target_keys: tuple[str, ...]
+        if wrapper:
+            allowed = {"bundle", "target_archive_id", "archive_id", "target"}
+            unknown = set(body) - allowed
+            if unknown:
+                raise ArchiveCatalogApiError(f"unknown archive import fields: {sorted(unknown)}")
+            bundle: object = body.get("bundle")
+            body_target_keys = ("target_archive_id", "archive_id", "target")
+        else:
+            bundle = body
+            body_target_keys = ("target_archive_id", "target")
+        targets: list[str] = []
+        for key in body_target_keys:
+            if key not in body:
+                continue
+            value = body[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ArchiveCatalogApiError(f"{key} must be a non-empty archive id")
+            targets.append(value)
+        if target_query is not None:
+            targets.append(target_query)
+        if not targets:
+            raise ArchiveCatalogApiError("target archive_id is required")
+        if len(set(targets)) > 1:
+            raise ArchiveCatalogApiError("conflicting target archive_id values")
+        try:
+            parsed_target = ArchiveId.parse(targets[0])
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid target archive_id: {error}") from error
+        if is_reserved_archive_id(parsed_target):
+            raise ArchiveCatalogApiError(
+                f"archive {parsed_target!s} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        target = str(parsed_target)
+        if not isinstance(bundle, (Mapping, str)):
+            raise ArchiveCatalogApiError("bundle must be a JSON object or JSON string")
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        try:
+            result = await ArchiveBundle(storage).import_bundle(bundle, target)
+        except ArchiveBundleError as error:
+            message = str(error)
+            if "not empty" in message:
+                raise ArchiveCatalogApiError(
+                    message,
+                    code="archive_not_empty",
+                    status=409,
+                ) from error
+            if "conflict" in message.lower() or "collision" in message.lower():
+                raise ArchiveCatalogApiError(
+                    message,
+                    code="archive_conflict",
+                    status=409,
+                ) from error
+            raise ArchiveCatalogApiError(
+                message,
+                code="archive_bundle_error",
+                status=400,
+            ) from error
+        summary = result.to_dict()
+        return {
+            **summary,
+            "target_archive_id": result.archive_id,
+        }
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)
