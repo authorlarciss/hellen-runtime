@@ -362,6 +362,16 @@ PUT    /api/v1/archives/{archive_id}/stats
   `id/archive_id/score` (no vector/artifacts/derivation); model and archive
   scopes isolate hits, same raw id across archives stays unambiguous; capability
   `archives.similarity`;
+- derived stats refresh:
+  `POST /api/v1/archives/{archive_id}/stats/refresh` (scope `archive.write`;
+  optional body/query `expected_rev` CAS); uses scoped `ArchiveEngine` over
+  shared catalog storage/registry to count non-deleted entities and sum sizes
+  of unique artifact refs via runtime `storage.get_artifact` (dedup by
+  content_hash, missing artifacts skipped), then `ArchiveCatalog.update_stats`
+  CAS and returns safe card payload (`card`/`archive` aliases + `rev`) and
+  emits `archive.card.stats_updated`; reserved `hellen.catalog`/missing
+  archive/card -> 404, empty archive with card -> 409 `archive_empty`, stale
+  CAS -> 409 `archive_conflict`, invalid payload -> 400;
 - safe metadata `archives`/`archive_catalog` (enabled, catalog id, card kind,
   scopes, filters/sort fields/operations; no card data/secrets) is exposed in
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability

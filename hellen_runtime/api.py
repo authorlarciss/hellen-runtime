@@ -1794,6 +1794,15 @@ class RuntimeApi:
                         expected_rev_query=expected_rev_query,
                     )
                 return 405, {"code": "method_not_allowed"}
+            if len(parts) == 6 and parts[4] == "stats" and parts[5] == "refresh":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await service.refresh_stats(
+                    parts[3],
+                    payload,
+                    expected_rev_query=expected_rev_query,
+                )
             if len(parts) == 6 and parts[4] == "entities":
                 if method != "DELETE":
                     return 405, {"code": "method_not_allowed"}

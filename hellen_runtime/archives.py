@@ -143,6 +143,7 @@ def archive_catalog_metadata(
             "entities",
             "similar",
             "similarity",
+            "stats_refresh",
         ],
     }
 
@@ -754,6 +755,97 @@ class ArchiveCatalogService:
             "entity": entity_payload,
             "status": "deleted",
         }
+
+    async def refresh_stats(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        body = payload or {}
+        unknown = set(body) - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive stats refresh fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            entities = await scoped.list(include_deleted=False)
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        active_entities = [entity for entity in entities if entity.deleted_at is None]
+        if not active_entities:
+            card_entry = await self._catalog.get_with_rev(scope)
+            if card_entry is None:
+                raise ArchiveCatalogApiError(
+                    f"archive {scope!r} not found",
+                    code="archive_not_found",
+                    status=404,
+                )
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} has no active entities",
+                code="archive_empty",
+                status=409,
+            )
+        object_count = len(active_entities)
+        unique_refs: dict[str, object] = {}
+        for entity in active_entities:
+            for reference in entity.artifacts.values():
+                unique_refs[str(reference.content_hash)] = reference
+        storage_bytes = 0
+        try:
+            for content_hash in sorted(unique_refs):
+                artifact = await storage.get_artifact(content_hash)
+                if artifact is None:
+                    continue
+                storage_bytes += artifact.size
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        try:
+            card = await self._catalog.update_stats(
+                scope,
+                object_count=object_count,
+                storage_bytes=storage_bytes,
+                expected_rev=expected_rev,
+            )
+            rev = await self._rev_for(str(card.archive_id))
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        await self._emit_card_event("archive.card.stats_updated", card, rev)
+        return self._card_response(card, rev)
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)
