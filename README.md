@@ -382,6 +382,23 @@ PUT    /api/v1/archives/{archive_id}/stats
   DELETE returns card with `status=deleted`; restore returns `status=active`;
 - missing cards -> 404 `archive_not_found`; invalid payload/filters/CAS types
   -> 400 `bad_request`; reserved catalog mutations -> 409;
+- cross-archive query (first slice):
+  `POST /api/v1/query` (alias `POST /api/v1/archives/query`; scope
+  `archive.read`; non-POST 405) body `{"archives": ["arc-a", "arc-b"],
+  "kind": "session", "q": "needle", "include_deleted": false,
+  "limit": 50, "offset": 0}`; `archives` required non-empty validated list
+  (deduped preserving order); token allowlist: any requested not allowed →
+  403 `forbidden` before reading; reserved `hellen.catalog` → fixed 404
+  `archive_not_found`; missing archive → fixed 404 `archive_not_found`
+  (fail-closed, no partial result); empty existing archive card → 200 empty;
+  queries each archive via scoped `ArchiveEngine`/storage, filters
+  kind (local or canonical)/q substring/include_deleted, merges and sorts
+  deterministically by `(archive_id, id)`, paginates with default limit 50 and
+  cap `MAX_QUERY_LIMIT=200`, offset; response `archives/items/entities/count/
+  total/limit/offset/include_deleted/kind/q`; item payloads are existing safe
+  entity payloads (`archive_id/id/kind/rev/deleted/updated_at/facets/object_ref/
+  ref`, no internal fields); cross-archive same raw id produces distinct
+  canonical refs;
 - entity graph read endpoint:
   `GET /api/v1/archives/{archive_id}/entities/{entity_id}/parents` (alias
   `/graph`; scope `archive.read`; allowlist enforced; non-GET 405); returns

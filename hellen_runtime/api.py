@@ -666,6 +666,27 @@ class RuntimeApi:
         if path == "/api/v1/notes" or path.startswith("/api/v1/notes/"):
             return await self._route_notes(method, path, query, body, auth)
 
+        if path == "/api/v1/query":
+            if method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_ARCHIVE_READ)
+            if scope_error is not None:
+                return scope_error
+            archive_service = self._archives_service
+            if archive_service is None:
+                return 503, {
+                    "code": "archives_unavailable",
+                    "message": "archive catalog is not configured",
+                }
+            try:
+                return 200, await archive_service.cross_archive_query(
+                    _json_body(body),
+                    allowed_archive_ids=auth.archive_ids,
+                )
+            except ArchiveCatalogApiError as error:
+                return error.http_status, error.to_problem()
+            except (TypeError, ValueError) as error:
+                return 400, {"code": "bad_request", "message": str(error)}
         if path == "/api/v1/archives" or path.startswith("/api/v1/archives/"):
             return await self._route_archives(method, path, query, body, auth)
 
@@ -1895,8 +1916,10 @@ class RuntimeApi:
         parts = [part for part in path.split("/") if part]
         if len(parts) < 3 or parts[:3] != ["api", "v1", "archives"]:
             return 404, {"code": "not_found"}
-        read_only_action = (len(parts) == 5 and parts[4] in {"similar", "similarity"}) or (
-            len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"}
+        read_only_action = (
+            (len(parts) == 4 and parts[3] == "query")
+            or (len(parts) == 5 and parts[4] in {"similar", "similarity"})
+            or (len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"})
         )
         required_scope = (
             SCOPE_ARCHIVE_READ if method == "GET" or read_only_action else SCOPE_ARCHIVE_WRITE
@@ -1934,10 +1957,17 @@ class RuntimeApi:
                             return archive_error
                     return 201, await service.create_archive(create_payload)
                 return 405, {"code": "method_not_allowed"}
-            if len(parts) >= 4 and parts[3] != "import":
+            if len(parts) >= 4 and parts[3] not in {"import", "query"}:
                 archive_error = self._forbidden_archive(principal, parts[3])
                 if archive_error is not None:
                     return archive_error
+            if len(parts) == 4 and parts[3] == "query":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.cross_archive_query(
+                    _json_body(body),
+                    allowed_archive_ids=principal.archive_ids,
+                )
             if len(parts) == 4 and parts[3] == "import":
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}

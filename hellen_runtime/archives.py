@@ -99,6 +99,7 @@ _SORT_FIELDS = (
 )
 _FILTERS = ("owner", "status", "favorite", "type", "title")
 MAX_SIMILAR_K = 100
+MAX_QUERY_LIMIT = 200
 
 
 class ArchiveCatalogApiError(Exception):
@@ -374,6 +375,151 @@ class ArchiveCatalogService:
             "archive_id": archive_id,
             "object_ref": canonical,
             "ref": canonical,
+        }
+
+    async def cross_archive_query(
+        self,
+        payload: Mapping[str, object] | None = None,
+        *,
+        allowed_archive_ids: frozenset[str] | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        if not isinstance(body, Mapping):
+            raise ArchiveCatalogApiError("query body must be a JSON object")
+        allowed_fields = {
+            "archives",
+            "kind",
+            "q",
+            "include_deleted",
+            "limit",
+            "offset",
+        }
+        unknown = set(body) - allowed_fields
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive query fields: {sorted(unknown)}")
+        raw_archives = body.get("archives")
+        if not isinstance(raw_archives, list) or not raw_archives:
+            raise ArchiveCatalogApiError("archives must be a non-empty list of archive ids")
+        archives: list[str] = []
+        seen_archives: set[str] = set()
+        for raw in raw_archives:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ArchiveCatalogApiError("archives must contain non-empty archive id strings")
+            try:
+                parsed_archive = ArchiveId.parse(raw)
+            except (TypeError, ValueError) as error:
+                raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+            archive = str(parsed_archive)
+            if archive not in seen_archives:
+                seen_archives.add(archive)
+                archives.append(archive)
+        for archive in archives:
+            parsed_archive = ArchiveId.parse(archive)
+            if is_reserved_archive_id(parsed_archive):
+                raise ArchiveCatalogApiError(
+                    f"archive {archive!r} is reserved for the system catalog; "
+                    "use /api/v1/archives for cards",
+                    code="archive_not_found",
+                    status=404,
+                )
+            if allowed_archive_ids is not None and archive not in allowed_archive_ids:
+                raise ArchiveCatalogApiError(
+                    f"archive {archive!r} is not allowed for this token",
+                    code="forbidden",
+                    status=403,
+                )
+        raw_kind = body.get("kind")
+        kind: str | None = None
+        if raw_kind is not None:
+            if not isinstance(raw_kind, str) or not raw_kind.strip():
+                raise ArchiveCatalogApiError("kind must be a non-empty string")
+            kind = raw_kind.strip()
+        raw_q = body.get("q")
+        q: str | None = None
+        if raw_q is not None:
+            if not isinstance(raw_q, str):
+                raise ArchiveCatalogApiError("q must be a string")
+            if raw_q.strip():
+                q = raw_q
+        raw_include_deleted = body.get("include_deleted", False)
+        if not isinstance(raw_include_deleted, bool):
+            raise ArchiveCatalogApiError("include_deleted must be a boolean")
+        include_deleted = raw_include_deleted
+        raw_limit = body.get("limit", 50)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ArchiveCatalogApiError("limit must be a positive integer")
+        limit = min(raw_limit, MAX_QUERY_LIMIT)
+        raw_offset = body.get("offset", 0)
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+            raise ArchiveCatalogApiError("offset must be a non-negative integer")
+        offset = raw_offset
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        collected: list[tuple[str, str, Any]] = []
+        try:
+            for archive in archives:
+                scoped = ArchiveEngine(
+                    catalog_engine.registry,
+                    catalog_engine.storage,
+                    clock=catalog_engine.clock,
+                    archive_id=archive,
+                )
+                await scoped.sync_manifests()
+                all_entities = await scoped.list(include_deleted=True)
+                if not all_entities:
+                    card_entry = await self._catalog.get_with_rev(archive)
+                    if card_entry is None:
+                        raise ArchiveCatalogApiError(
+                            f"archive {archive!r} not found",
+                            code="archive_not_found",
+                            status=404,
+                        )
+                kinds: set[str] | None = None
+                if kind is not None:
+                    if "." in kind:
+                        kinds = {kind}
+                    else:
+                        kinds = {
+                            manifest.canonical_kind(local)
+                            for manifest in scoped.types
+                            for local in manifest.object_kinds
+                            if local == kind
+                        } or {kind}
+                for entity in all_entities:
+                    if not include_deleted and entity.deleted_at is not None:
+                        continue
+                    if kinds is not None and str(entity.kind) not in kinds:
+                        continue
+                    if q is not None and not self._entity_matches_query(entity, q):
+                        continue
+                    collected.append((archive, str(entity.id), entity))
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        collected.sort(key=lambda item: (item[0], item[1]))
+        total = len(collected)
+        page = collected[offset : offset + limit]
+        items = [self._entity_payload(entity) for _, _, entity in page]
+        return {
+            "archives": archives,
+            "items": items,
+            "entities": items,
+            "count": len(items),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "include_deleted": include_deleted,
+            "kind": kind,
+            "q": q,
         }
 
     async def entity_graph(

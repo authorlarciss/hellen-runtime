@@ -1919,6 +1919,7 @@ class Runtime:
             "archives.similarity",
             "archives.export",
             "archives.import",
+            "archives.query",
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.extend(
