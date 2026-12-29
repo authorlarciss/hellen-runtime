@@ -33,7 +33,12 @@ from hellen_agora.psi.contracts.beta import (
     is_reserved_archive_id,
 )
 from hellen_axis.psi.contracts.alpha import EntityId, ReferenceValue
-from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine, validate_model_key
+from hellen_storage.psi.contracts.alpha import (
+    ISimilarityIndex,
+    IStorageEngine,
+    IVectorIndex,
+    validate_model_key,
+)
 from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
 
 from hellen_runtime.events import RuntimeEventBus
@@ -270,14 +275,20 @@ class ArchiveCatalogService:
         event_bus: RuntimeEventBus | None = None,
         *,
         storage: IStorageEngine | None = None,
+        vector_index: IVectorIndex | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
         self._storage = storage
+        self._vector_index = vector_index
 
     @property
     def catalog(self) -> ArchiveCatalog:
         return self._catalog
+
+    @property
+    def vector_index(self) -> IVectorIndex | None:
+        return self._vector_index
 
     @staticmethod
     def _event_payload(card: ArchiveCard, rev: int) -> dict[str, object]:
@@ -781,6 +792,76 @@ class ArchiveCatalogService:
             "include_deleted": include_deleted,
         }
 
+    async def _search_vector_index(
+        self,
+        *,
+        vector: list[float] | tuple[float, ...],
+        model: str,
+        k: int,
+        min_score: float | None,
+        scope: str,
+        scoped: ArchiveEngine,
+    ) -> list[tuple[str, str, float]] | None:
+        index = self._vector_index
+        if index is None:
+            return None
+        try:
+            search_k = max(k + 32, k * 2)
+            raw_hits = list(
+                index.search(
+                    vector,
+                    model_key=model,
+                    k=search_k,
+                    min_score=min_score,
+                    archive_id=scope,
+                )
+            )
+            candidates: dict[str, tuple[str, str, float]] = {}
+            skipped_invalid = False
+            entity_cache: dict[str, Any] = {}
+            for hit in raw_hits:
+                ref = getattr(hit, "ref", None)
+                hit_archive = str(getattr(hit, "archive_id", getattr(ref, "archive_id", "")))
+                ref_archive = str(getattr(ref, "archive_id", hit_archive))
+                object_id = getattr(hit, "object_id", None)
+                if object_id is None and ref is not None:
+                    object_id = getattr(ref, "object_id", None)
+                object_kind = getattr(hit, "object_kind", None)
+                if object_kind is None and ref is not None:
+                    object_kind = getattr(ref, "object_kind", None)
+                if not object_id or not str(object_id).strip():
+                    skipped_invalid = True
+                    continue
+                if hit_archive != scope or ref_archive != scope:
+                    skipped_invalid = True
+                    continue
+                resolved_id = str(object_id)
+                if resolved_id not in entity_cache:
+                    entity_cache[resolved_id] = await scoped.get(EntityId(resolved_id))
+                entity = entity_cache[resolved_id]
+                if entity is None or entity.deleted_at is not None:
+                    skipped_invalid = True
+                    continue
+                if str(entity.archive_id) != scope:
+                    skipped_invalid = True
+                    continue
+                if object_kind is not None and str(object_kind) != str(entity.kind):
+                    skipped_invalid = True
+                    continue
+                score = float(getattr(hit, "score", 0.0))
+                existing = candidates.get(resolved_id)
+                if existing is None or score > existing[2]:
+                    candidates[resolved_id] = (str(entity.id), scope, score)
+            if raw_hits and not candidates and skipped_invalid:
+                return None
+            normalized = sorted(
+                candidates.values(),
+                key=lambda item: (-item[2], item[1], item[0]),
+            )
+            return normalized[:k]
+        except Exception:
+            return None
+
     async def similar_archive(
         self,
         archive_id: str,
@@ -826,7 +907,14 @@ class ArchiveCatalogService:
             if not math.isfinite(min_score) or not -1.0 <= min_score <= 1.0:
                 raise ArchiveCatalogApiError("min_score must be a finite number between -1 and 1")
         storage = self._storage
-        if storage is None or not isinstance(storage, ISimilarityIndex):
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive similarity storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        similarity_storage = storage if isinstance(storage, ISimilarityIndex) else None
+        if self._vector_index is None and similarity_storage is None:
             raise ArchiveCatalogApiError(
                 "archive similarity storage is not configured",
                 code="archives_unavailable",
@@ -981,21 +1069,42 @@ class ArchiveCatalogService:
                 except ValueError as error:
                     raise ArchiveCatalogApiError(str(error)) from error
             fetch_k = k + 1 if exclude_source else k
-            hits = list(
-                await storage.similar_to(
+            hits_tuples: list[tuple[str, str, float]] | None = None
+            if self._vector_index is not None:
+                hits_tuples = await self._search_vector_index(
+                    vector=vector,
+                    model=model,
+                    k=fetch_k,
+                    min_score=min_score,
+                    scope=scope,
+                    scoped=scoped,
+                )
+            if hits_tuples is None:
+                if similarity_storage is None:
+                    raise ArchiveCatalogApiError(
+                        "archive similarity storage is not configured",
+                        code="archives_unavailable",
+                        status=503,
+                    )
+                raw_hits = await similarity_storage.similar_to(
                     vector,
                     model=model,
                     k=fetch_k,
                     min_score=min_score,
                     archive_id=scope,
                 )
-            )
+                hits_tuples = [
+                    (str(hit.id), hit.archive_id, float(hit.score))
+                    for hit in raw_hits
+                    if hit.archive_id == scope
+                ]
             if exclude_source and source_entity_id is not None:
-                hits = [
-                    hit
-                    for hit in hits
-                    if not (str(hit.id) == source_entity_id and hit.archive_id == scope)
+                hits_tuples = [
+                    item
+                    for item in hits_tuples
+                    if not (item[0] == source_entity_id and item[1] == scope)
                 ][:k]
+            hits = hits_tuples
         except ArchiveCatalogApiError:
             raise
         except ArchiveCatalogError as error:
@@ -1004,12 +1113,12 @@ class ArchiveCatalogService:
             raise ArchiveCatalogApiError(str(error)) from error
         hit_payloads = [
             {
-                "id": str(hit.id),
-                "archive_id": hit.archive_id,
-                "score": float(hit.score),
+                "id": hit_id,
+                "archive_id": hit_archive,
+                "score": score,
             }
-            for hit in hits
-            if hit.archive_id == scope
+            for hit_id, hit_archive, score in hits
+            if hit_archive == scope
         ]
         return {
             "archive_id": scope,

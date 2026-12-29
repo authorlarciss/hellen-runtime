@@ -36,7 +36,7 @@ from hellen_harness.psi.contracts.beta import (
     JobManager,
 )
 from hellen_harness.psi.core import AgentRuntime
-from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine
+from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine, IVectorIndex
 
 from hellen_runtime.agents import (
     AgentApiError,
@@ -127,6 +127,8 @@ class RuntimeApi:
         archive_engine: ArchiveEngine | None = None,
         archive_catalog: ArchiveCatalog | None = None,
         archive_storage: IStorageEngine | None = None,
+        vector_index: IVectorIndex | None = None,
+        vector_index_metadata: Mapping[str, object] | None = None,
         archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
@@ -252,6 +254,7 @@ class RuntimeApi:
                 archive_catalog,
                 self._events,
                 storage=archive_storage,
+                vector_index=vector_index,
             )
             if archive_catalog is not None
             else None
@@ -263,6 +266,7 @@ class RuntimeApi:
             if archive_catalog is not None
             else {}
         )
+        self._vector_index_metadata = dict(vector_index_metadata or {})
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -571,6 +575,7 @@ class RuntimeApi:
                 "lsp_server": lsp_server_payload,
                 "archives": dict(self._archives),
                 "archive_catalog": dict(self._archives),
+                "vector_index": dict(self._vector_index_metadata),
                 "mcp_servers": mcp_servers,
                 "tool_audit": dict(self._tool_audit),
                 "audit": dict(self._tool_audit),
@@ -615,6 +620,7 @@ class RuntimeApi:
                     "lsp": dict(self._lsp),
                     "archives": dict(self._archives),
                     "archive_catalog": dict(self._archives),
+                    "vector_index": dict(self._vector_index_metadata),
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),

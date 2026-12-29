@@ -65,6 +65,15 @@ def _parse_shell_sandbox_cli(raw: str) -> str:
     raise argparse.ArgumentTypeError("shell_sandbox must be 'off' or 'bwrap'")
 
 
+def _parse_vector_index_cli(raw: str) -> Path | None:
+    text = raw.strip()
+    if text.lower() in {"none", "null", "off"}:
+        return None
+    if not text:
+        raise argparse.ArgumentTypeError("vector-index must be a path or 'none'")
+    return Path(text).expanduser()
+
+
 def _parse_max_result_tokens_cli(raw: str) -> int | None:
     text = raw.strip()
     if text.lower() in {"none", "null", "off"}:
@@ -91,6 +100,14 @@ def _parser() -> argparse.ArgumentParser:
         default=_CLI_UNSET,
         metavar="ID",
         help="runtime session archive id (default legacy; not hellen.catalog)",
+    )
+    parser.add_argument(
+        "--vector-index",
+        dest="vector_index_path",
+        type=_parse_vector_index_cli,
+        default=_CLI_UNSET,
+        metavar="PATH|none",
+        help="optional persistent SQLite vector index path (default none)",
     )
     parser.add_argument(
         "--description-model",
@@ -269,6 +286,7 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "lsp_server": info.lsp_server,
         "archives": dict(info.archives),
         "archive_catalog": dict(info.archive_catalog),
+        "vector_index": dict(info.vector_index),
         "tool_audit": dict(info.tool_audit),
         "audit": dict(info.audit),
         "tool_audit_log": info.tool_audit_log,
@@ -304,6 +322,9 @@ async def _run(namespace: argparse.Namespace) -> int:
     archive_id = getattr(namespace, "archive_id", _CLI_UNSET)
     if archive_id is not _CLI_UNSET:
         runtime_kwargs["archive_id"] = archive_id
+    vector_index_path = getattr(namespace, "vector_index_path", _CLI_UNSET)
+    if vector_index_path is not _CLI_UNSET:
+        runtime_kwargs["vector_index_path"] = vector_index_path
     shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if shell_sandbox is None or isinstance(shell_sandbox, str):
         runtime_kwargs["shell_sandbox"] = shell_sandbox

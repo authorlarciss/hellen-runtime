@@ -70,7 +70,8 @@ from hellen_harness.psi.contracts.beta import (
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.delta.public.blob_store import FileBlobStore
-from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine
+from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine, IVectorIndex
+from hellen_storage.psi.contracts.beta import ArtifactVectorIndexBuilder
 from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
@@ -1421,6 +1422,37 @@ async def _migrate_catalog_non_card_entities(
     return migrated, skipped
 
 
+def _resolve_vector_index_path(value: object, *, env: Mapping[str, str]) -> Path | None:
+    if value is _UNSET:
+        env_raw = env.get("HELLEN_VECTOR_INDEX_PATH")
+        if env_raw is None or not env_raw.strip():
+            return None
+        raw: object = env_raw
+    elif value is None:
+        return None
+    else:
+        raw = value
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("vector_index_path must be a non-empty path or None")
+        path = Path(text).expanduser()
+    else:
+        raise ValueError("vector_index_path must be a filesystem path or None")
+    try:
+        if path.exists() and path.is_dir():
+            raise ValueError(f"vector_index_path {str(path)!r} must be a file, not a directory")
+        if path.exists() and not path.is_file():
+            raise ValueError(f"vector_index_path {str(path)!r} must be a regular file path")
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"vector_index_path parent {str(path.parent)!r} is not a directory")
+    except OSError as error:
+        raise ValueError(f"vector_index_path is invalid: {error}") from error
+    return path
+
+
 def _resolve_archive_id(value: object, *, env: Mapping[str, str]) -> str:
     if value is not _UNSET and value is not None:
         raw: object = value
@@ -1497,6 +1529,7 @@ class RuntimeInfo:
     lsp_server: dict[str, object] | None = None
     archives: dict[str, object] = field(default_factory=dict)
     archive_catalog: dict[str, object] = field(default_factory=dict)
+    vector_index: dict[str, object] = field(default_factory=dict)
     tool_audit: dict[str, object] = field(default_factory=dict)
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
@@ -1512,6 +1545,7 @@ class Runtime:
         host: str = "127.0.0.1",
         *,
         archive_id: str | ArchiveId | None | _Unset = _UNSET,
+        vector_index_path: Path | str | None | _Unset = _UNSET,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1584,6 +1618,16 @@ class Runtime:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.host = host
         self._archive_id = _resolve_archive_id(archive_id, env=os.environ)
+        self._vector_index_path = _resolve_vector_index_path(
+            vector_index_path,
+            env=os.environ,
+        )
+        self._vector_index: IVectorIndex | None = None
+        self._vector_index_metadata: dict[str, object] = {
+            "enabled": False,
+            "path": None if self._vector_index_path is None else str(self._vector_index_path),
+            "entries": 0,
+        }
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
@@ -1970,6 +2014,9 @@ class Runtime:
         capabilities.append("workspace")
         capabilities.append("workspace.read")
         capabilities.append("workspace.write")
+        if self._vector_index_path is not None:
+            capabilities.append("vector_index")
+            capabilities.append("archives.vector_index")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -1996,6 +2043,48 @@ class Runtime:
             or self._desktop_backend is not None
             or bool(self._mcp_adapters)
         )
+
+    async def _init_vector_index(self, storage: IStorageEngine) -> None:
+        path = self._vector_index_path
+        if path is None:
+            return
+        resolver = StorageResolver()
+        index: IVectorIndex | None = None
+        try:
+            index = resolver.make_sqlite_vector_index(path)
+            result = await ArtifactVectorIndexBuilder(
+                storage,
+                on_error="skip",
+            ).build_into(
+                index,
+                archive_id=None,
+            )
+            stats = result.stats
+        except Exception as error:
+            if index is not None:
+                close = getattr(index, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+            raise ValueError(f"cannot initialize vector index at {str(path)!r}: {error}") from error
+        self._vector_index = index
+        self._vector_index_metadata = {
+            "enabled": True,
+            "path": str(path),
+            "entries": int(stats.count),
+            "models": int(stats.models),
+            "model_keys": list(stats.model_keys),
+            "archives": list(stats.archives),
+            "backend": "sqlite",
+        }
+
+    async def _close_vector_index(self) -> None:
+        index = self._vector_index
+        self._vector_index = None
+        if index is not None:
+            close = getattr(index, "close", None)
+            if callable(close):
+                close()
 
     async def _bootstrap(
         self,
@@ -2027,6 +2116,7 @@ class Runtime:
         self._archive_storage = session_storage
         self._session_engine = session_engine
         self._catalog_engine = catalog_engine
+        await self._init_vector_index(session_storage)
         archive_engine = session_engine
         runtime_blob_store = self._blob_store if self._runtime_blob_store_available() else None
         active_spill_sink = (
@@ -2272,6 +2362,8 @@ class Runtime:
                 archive_engine=self._archive_engine,
                 archive_catalog=self._archive_catalog,
                 archive_storage=self._archive_storage,
+                vector_index=self._vector_index,
+                vector_index_metadata=self._vector_index_metadata,
                 archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -2279,6 +2371,15 @@ class Runtime:
             )
             api_port = await self._worker.run(self._api.start(self.host))
         except Exception:
+            if self._vector_index is not None:
+                with contextlib.suppress(Exception):
+                    self._worker.submit(self._close_vector_index()).result(timeout=5)
+                if self._vector_index is not None:
+                    close = getattr(self._vector_index, "close", None)
+                    if callable(close):
+                        with contextlib.suppress(Exception):
+                            close()
+                    self._vector_index = None
             self._worker.stop()
             self._worker = None
             self._leases = None
@@ -2386,6 +2487,7 @@ class Runtime:
             lsp_server=lsp_server_meta,
             archives=dict(self._archives_metadata),
             archive_catalog=dict(self._archives_metadata),
+            vector_index=dict(self._vector_index_metadata),
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(
@@ -2547,6 +2649,18 @@ class Runtime:
         return self._archive_id
 
     @property
+    def vector_index(self) -> IVectorIndex | None:
+        return self._vector_index
+
+    @property
+    def vector_index_path(self) -> Path | None:
+        return self._vector_index_path
+
+    @property
+    def vector_index_metadata(self) -> dict[str, object]:
+        return dict(self._vector_index_metadata)
+
+    @property
     def archive_storage(self) -> IStorageEngine | None:
         return self._archive_storage
 
@@ -2675,6 +2789,16 @@ class Runtime:
             if registry is not None:
                 with contextlib.suppress(Exception):
                     self._worker.submit(registry.aclose()).result(timeout=5)
+        if self._vector_index is not None:
+            if self._worker is not None:
+                with contextlib.suppress(Exception):
+                    self._worker.submit(self._close_vector_index()).result(timeout=5)
+            if self._vector_index is not None:
+                close = getattr(self._vector_index, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+                self._vector_index = None
         self._api = None
         if self._worker is not None:
             self._worker.stop()

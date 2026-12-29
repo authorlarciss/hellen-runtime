@@ -461,6 +461,23 @@ PUT    /api/v1/archives/{archive_id}/stats
   response compact safe payload `id/kind/archive_id/rev/deleted/facets/
   updated_at` plus `entity` alias (no provenance); restore rev bumps,
   tombstone remains isolated per archive and persists across reopen;
+- optional persistent vector index (`vector_index_path` Runtime arg, env
+  `HELLEN_VECTOR_INDEX_PATH`, CLI `--vector-index PATH|none`; default `None` =
+  legacy storage-only similarity): when configured, Runtime opens
+  `SqliteVectorIndex` via `StorageResolver.make_sqlite_vector_index`, fills it
+  at bootstrap via `ArtifactVectorIndexBuilder.build_into(index,
+  archive_id=None)` from storage embedding artifacts (bad/orphan artifacts
+  skipped), and uses it in `POST /archives/{id}/similar`: index search scoped
+  by archive/model/k/min_score; hits resolve `object_id`/`object_kind` binding
+  against visible entities in the requested archive (missing/foreign/deleted/
+  kind-mismatched bindings skipped; all-invalid results or unavailable/closed
+  index fall back to `storage.similar_to`); entity-bound mode/exclude_source
+  work identically; index is closed on `Runtime.stop`; metadata/capabilities
+  expose `vector_index` `{enabled, path, entries, models, model_keys,
+  archives, backend}` (also in `/api/v1/capabilities`, config and ready JSON;
+  capabilities include `vector_index`/`archives.vector_index` when enabled);
+  invalid configured paths fail fast with `ValueError`; index rebuilds from
+  storage on every start and persists in SQLite across reopen;
 - entity-bound similarity:
   `POST /api/v1/archives/{archive_id}/similar` (and `/similarity`) accepts
   either `{"vector": [...], "model": "provider@version"}` or
