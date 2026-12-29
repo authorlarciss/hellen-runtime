@@ -435,6 +435,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
   404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
   leak); capability `archives.entities`;
+- entity tombstone purge (hard GC):
+  `DELETE /api/v1/archives/{archive_id}/entities/{entity_id}/purge`
+  (fixed method choice; scope `archive.write`; optional body/query
+  `expected_rev` CAS); uses scoped `ArchiveEngine.purge(...,
+  context=ArchiveScope.DELETE)`; only tombstones can be purged: missing entity
+  → 404 `entity_not_found`, visible entity / stale expected_rev / other
+  conflicts → 409 `entity_conflict`, invalid archive/entity id/expected_rev/
+  payload → 400, reserved `hellen.catalog` → 404 `archive_not_found`;
+  any incoming reference (same-archive, cross-archive, or deleted-source)
+  blocks purge → 409 `reference_in_use`; outgoing references do not block;
+  non-DELETE methods → 405; success returns exact safe
+  `{archive_id, entity_id, purged: true}`; archived allowlist enforced;
 - entity tombstone deletion:
   `DELETE /api/v1/archives/{archive_id}/entities/{entity_id}`
   (scope `archive.write`; optional body/query `expected_rev` CAS); uses scoped

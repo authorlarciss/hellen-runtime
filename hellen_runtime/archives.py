@@ -1789,6 +1789,109 @@ class ArchiveCatalogService:
             if current_schema != schema_before:
                 await storage.set_schema(schema_before)
 
+    async def purge_entity(
+        self,
+        archive_id: str,
+        entity_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        resolved_entity_id = self._validate_entity_id(entity_id)
+        body = payload or {}
+        unknown = set(body) - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown entity purge fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        context = CommandContext(
+            actor=ArchiveActor.USER,
+            scopes=frozenset({ArchiveScope.DELETE}),
+        )
+        try:
+            await scoped.sync_manifests()
+            existing_entities = await scoped.list(include_deleted=True)
+            if not existing_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+            result = await scoped.purge(
+                EntityId(resolved_entity_id),
+                context,
+                expected_rev=expected_rev,
+            )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        if isinstance(result, list):
+            detail = "; ".join(error.detail for error in result)
+            codes = {
+                getattr(getattr(error, "code", None), "value", str(getattr(error, "code", "")))
+                for error in result
+            }
+            if "does not exist" in detail:
+                raise ArchiveCatalogApiError(
+                    f"entity {resolved_entity_id!r} not found in archive {scope!r}",
+                    code="entity_not_found",
+                    status=404,
+                )
+            if "expected_rev must be" in detail:
+                raise ArchiveCatalogApiError(
+                    detail,
+                    code="bad_request",
+                    status=400,
+                )
+            if "reference_in_use" in codes:
+                raise ArchiveCatalogApiError(
+                    detail,
+                    code="reference_in_use",
+                    status=409,
+                )
+            raise ArchiveCatalogApiError(
+                detail or "entity cannot be purged",
+                code="entity_conflict",
+                status=409,
+            )
+        if result is not True:
+            raise ArchiveCatalogApiError(
+                "entity purge failed unexpectedly",
+                code="entity_conflict",
+                status=409,
+            )
+        return {
+            "archive_id": scope,
+            "entity_id": resolved_entity_id,
+            "purged": True,
+        }
+
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)
         return entry[1] if entry is not None else 0

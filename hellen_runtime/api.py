@@ -2072,6 +2072,16 @@ class RuntimeApi:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}
                 return 200, await service.entity_graph(parts[3], parts[5])
+            if len(parts) == 7 and parts[4] == "entities" and parts[6] == "purge":
+                if method != "DELETE":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await service.purge_entity(
+                    parts[3],
+                    parts[5],
+                    payload,
+                    expected_rev_query=expected_rev_query,
+                )
             if len(parts) == 7 and parts[4] == "entities" and parts[6] == "restore":
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
