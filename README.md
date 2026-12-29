@@ -294,6 +294,17 @@ PUT    /api/v1/archives/{archive_id}/stats
   `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
   404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
   leak); capability `archives.entities`;
+- entity tombstone restore:
+  `POST /api/v1/archives/{archive_id}/entities/{entity_id}/restore`
+  (scope `archive.write`; optional body/query `expected_rev` CAS); uses a
+  scoped `ArchiveEngine.restore(..., context=ArchiveScope.WRITE)` over shared
+  catalog storage/registry for the requested archive; reserved
+  `hellen.catalog` and missing archive -> 404, missing entity -> 404
+  `entity_not_found`, active entity/stale rev/policy/foreign conflict -> 409
+  `entity_conflict`, invalid archive/entity id/expected_rev/payload -> 400;
+  response compact safe payload `id/kind/archive_id/rev/deleted/facets/
+  updated_at` plus `entity` alias (no provenance); restore rev bumps,
+  tombstone remains isolated per archive and persists across reopen;
 - similarity search:
   `POST /api/v1/archives/{archive_id}/similar` (alias `/similarity`; scope
   `archive.read` even though POST); body `vector` (non-empty finite list,

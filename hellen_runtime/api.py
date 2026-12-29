@@ -1770,6 +1770,16 @@ class RuntimeApi:
                         expected_rev_query=expected_rev_query,
                     )
                 return 405, {"code": "method_not_allowed"}
+            if len(parts) == 7 and parts[4] == "entities" and parts[6] == "restore":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await service.restore_entity(
+                    parts[3],
+                    parts[5],
+                    payload,
+                    expected_rev_query=expected_rev_query,
+                )
             if len(parts) == 5:
                 action = parts[4]
                 if action == "restore":

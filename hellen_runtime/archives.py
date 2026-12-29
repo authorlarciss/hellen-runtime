@@ -6,11 +6,18 @@ import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote
 
+from hellen_agora.psi.contracts.alpha import (
+    ArchiveActor,
+    ArchiveScope,
+    CommandContext,
+)
 from hellen_agora.psi.contracts.beta import (
     ARCHIVE_CARD_KIND,
     CATALOG_ARCHIVE_ID,
     DEFAULT_ARCHIVE_ID,
+    OBJECT_ID_MAX_LENGTH,
     ArchiveCard,
     ArchiveCatalog,
     ArchiveCatalogConflictError,
@@ -20,6 +27,7 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveId,
     is_reserved_archive_id,
 )
+from hellen_axis.psi.contracts.alpha import EntityId
 from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine, validate_model_key
 from hellen_storage.psi.contracts.iota import facet_to_data
 
@@ -538,6 +546,97 @@ class ArchiveCatalogService:
             "model": model,
             "k": k,
         }
+
+    @staticmethod
+    def _validate_entity_id(raw_entity_id: str) -> str:
+        entity_id = unquote(raw_entity_id)
+        if not isinstance(entity_id, str) or not entity_id:
+            raise ArchiveCatalogApiError("entity_id must be a non-empty id")
+        if entity_id != entity_id.strip():
+            raise ArchiveCatalogApiError("entity_id must not have surrounding whitespace")
+        if any(ord(char) < 0x20 or ord(char) == 0x7F or char.isspace() for char in entity_id):
+            raise ArchiveCatalogApiError("entity_id must not contain whitespace/control characters")
+        if len(entity_id) > OBJECT_ID_MAX_LENGTH:
+            raise ArchiveCatalogApiError(f"entity_id is too long (max {OBJECT_ID_MAX_LENGTH})")
+        return entity_id
+
+    async def restore_entity(
+        self,
+        archive_id: str,
+        entity_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        resolved_entity_id = self._validate_entity_id(entity_id)
+        body = payload or {}
+        unknown = set(body) - {"expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown entity restore fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        context = CommandContext(
+            actor=ArchiveActor.USER,
+            scopes=frozenset({ArchiveScope.WRITE}),
+        )
+        try:
+            await scoped.sync_manifests()
+            existing_entities = await scoped.list(include_deleted=True)
+            if not existing_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+            result = await scoped.restore(
+                EntityId(resolved_entity_id),
+                context,
+                expected_rev=expected_rev,
+            )
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        if isinstance(result, list):
+            detail = "; ".join(error.detail for error in result)
+            if "does not exist" in detail:
+                raise ArchiveCatalogApiError(
+                    f"entity {resolved_entity_id!r} not found in archive {scope!r}",
+                    code="entity_not_found",
+                    status=404,
+                )
+            if "expected_rev must" in detail:
+                raise ArchiveCatalogApiError(detail)
+            raise ArchiveCatalogApiError(
+                detail or "entity cannot be restored",
+                code="entity_conflict",
+                status=409,
+            )
+        entity_payload = self._entity_payload(result)
+        return {**entity_payload, "entity": entity_payload}
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)
