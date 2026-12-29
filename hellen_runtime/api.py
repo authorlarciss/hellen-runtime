@@ -1880,6 +1880,7 @@ class RuntimeApi:
                 return 201, await service.import_archive(
                     payload,
                     target_query=target_query,
+                    principal=principal,
                 )
             archive_id = parts[3]
             if len(parts) == 4:

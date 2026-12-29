@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -35,7 +36,7 @@ from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine,
 from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
 
 from hellen_runtime.events import RuntimeEventBus
-from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE
+from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE, ClientToken
 
 _CREATE_FIELDS = frozenset(
     {
@@ -1067,6 +1068,7 @@ class ArchiveCatalogService:
         payload: Mapping[str, object] | None = None,
         *,
         target_query: str | None = None,
+        principal: ClientToken | None = None,
     ) -> dict[str, object]:
         body = payload or {}
         if not isinstance(body, Mapping):
@@ -1119,6 +1121,13 @@ class ArchiveCatalogService:
                 status=503,
             )
         try:
+            schema_before = await storage.get_schema()
+            artifacts_before = {
+                reference.content_hash for reference in await storage.list_artifacts()
+            }
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        try:
             result = await ArchiveBundle(storage).import_bundle(bundle, target)
         except ArchiveBundleError as error:
             message = str(error)
@@ -1139,11 +1148,124 @@ class ArchiveCatalogService:
                 code="archive_bundle_error",
                 status=400,
             ) from error
+        owner = principal.principal if principal is not None else "master"
+        now = self._catalog.engine.clock()
+        try:
+            source_entry = await self._catalog.get_with_rev(result.source_archive_id)
+            source_card = source_entry[0] if source_entry is not None else None
+            card_fields = self._import_card_fields(
+                target=target,
+                source_card=source_card,
+                owner=owner,
+                now=now,
+            )
+            card = await self._catalog.create(**card_fields)
+            rev = await self._rev_for(str(card.archive_id))
+        except ArchiveCatalogConflictError as error:
+            await self._rollback_import(
+                storage=storage,
+                target=target,
+                artifacts_before=artifacts_before,
+                schema_before=schema_before,
+            )
+            raise ArchiveCatalogApiError(
+                f"archive card for {target!r} already exists; import rolled back",
+                code="archive_conflict",
+                status=409,
+            ) from error
+        except ArchiveCatalogError as error:
+            await self._rollback_import(
+                storage=storage,
+                target=target,
+                artifacts_before=artifacts_before,
+                schema_before=schema_before,
+            )
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            await self._rollback_import(
+                storage=storage,
+                target=target,
+                artifacts_before=artifacts_before,
+                schema_before=schema_before,
+            )
+            raise ArchiveCatalogApiError(f"archive card creation failed: {error}") from error
+        await self._emit_card_event("archive.card.created", card, rev)
         summary = result.to_dict()
         return {
             **summary,
             "target_archive_id": result.archive_id,
+            "card": self._card_payload(card, rev),
         }
+
+    @staticmethod
+    def _import_card_fields(
+        *,
+        target: str,
+        source_card: ArchiveCard | None,
+        owner: str,
+        now: datetime,
+    ) -> dict[str, Any]:
+        if source_card is not None:
+            return {
+                "archive_id": target,
+                "title": source_card.title,
+                "description": source_card.description,
+                "primary_type_id": source_card.primary_type_id,
+                "type_version": source_card.type_version,
+                "owner": source_card.owner,
+                "tags": source_card.tags,
+                "favorite": source_card.favorite,
+                "icon": source_card.icon,
+                "color": source_card.color,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+                "object_count": 0,
+                "storage_bytes": 0,
+            }
+        return {
+            "archive_id": target,
+            "title": target,
+            "description": "",
+            "primary_type_id": "hellen.session",
+            "type_version": "1",
+            "owner": owner,
+            "tags": (),
+            "favorite": False,
+            "icon": None,
+            "color": None,
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+            "object_count": 0,
+            "storage_bytes": 0,
+        }
+
+    async def _rollback_import(
+        self,
+        *,
+        storage: IStorageEngine,
+        target: str,
+        artifacts_before: set[str],
+        schema_before: Any,
+    ) -> None:
+        with contextlib.suppress(Exception):
+            entities = await storage.list_entities(
+                include_deleted=True,
+                archive_id=target,
+            )
+            for entity in entities:
+                with contextlib.suppress(Exception):
+                    await storage.delete(entity.id, archive_id=target)
+        with contextlib.suppress(Exception):
+            for reference in await storage.list_artifacts():
+                if reference.content_hash not in artifacts_before:
+                    with contextlib.suppress(Exception):
+                        await storage.delete_artifact(reference.content_hash)
+        with contextlib.suppress(Exception):
+            current_schema = await storage.get_schema()
+            if current_schema != schema_before:
+                await storage.set_schema(schema_before)
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)

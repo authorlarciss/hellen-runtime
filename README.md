@@ -418,8 +418,16 @@ PUT    /api/v1/archives/{archive_id}/stats
   partial writes (bundle preflight/rollback); success 201 returns summary
   `archive_id`/`target_archive_id`/`source_archive_id`/entity_count/
   tombstone_count/artifact_count/remapped_reference_count/
-  preserved_external_reference_count; target catalog card is not auto-created
-  (entities/artifacts are exported/imported, cards remain catalog metadata);
+  preserved_external_reference_count + `card` safe payload; on success import
+  creates a catalog card for target (emits `archive.card.created`):
+  metadata copied from source card when present (title/description/
+  primary_type_id/type_version/owner/tags/favorite/icon/color), otherwise
+  fallback title=target id, primary_type_id=`hellen.session`, owner=principal,
+  status=active, created_at/updated_at=now, stats 0/0; if import fails no card
+  remains; card-create conflict (e.g. target card already exists or duplicate
+  empty import) rolls back imported target entities/new artifacts/schema and
+  returns 409 `archive_conflict`; target reserved/missing archive rules
+  unchanged;
 - derived stats refresh:
   `POST /api/v1/archives/{archive_id}/stats/refresh` (scope `archive.write`;
   optional body/query `expected_rev` CAS); uses scoped `ArchiveEngine` over
