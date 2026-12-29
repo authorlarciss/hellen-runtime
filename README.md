@@ -233,10 +233,13 @@ ClientToken(
     (body wrapper/query variants);
   - forbidden archive → `403 forbidden` (with `archive_id`/`principal` on
     path endpoints; reserved catalog denied for restricted tokens);
-  - sessions routes and read-only `/api/v1/entities` enforce configured
-    session archive allowlist (`runtime.archive_id`); token with configured
-    session archive allowed works, token excluding it gets 403; tokens without
-    allowlist retain old behavior.
+  - sessions routes (including workspace list/file GET/PUT/DELETE/move) and
+    read-only `/api/v1/entities` enforce configured session archive allowlist
+    (`runtime.archive_id`); token with configured session archive allowed works,
+    token excluding it (or allowlisting only reserved/unknown archive) gets
+    403 `forbidden` before filesystem access; workspace.read/workspace.write
+    scope checks still apply separately; tokens without allowlist retain old
+    behavior; master remains unrestricted.
 
 ## Editor workspace API
 
