@@ -1577,7 +1577,7 @@ class Runtime:
         dyn_generator_timeout_s: float | None = None,
         tool_dispatcher: ToolDispatcher | ToolRegistry | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
-        client_tokens: Mapping[str, ClientToken] | None = None,
+        client_tokens: Mapping[str, ClientToken | Mapping[str, Any]] | None = None,
         sse_heartbeat_s: float = 15.0,
         chat_stream_timeout_s: float = 60.0,
     ) -> None:

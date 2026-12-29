@@ -202,6 +202,42 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   `sealed`, `turn_ids`, `tip`, `source_hash` (no compaction text); SSE clients
   receive it on `/api/v1/events`; failed POST emits no event.
 
+## Client token archive allowlist
+
+Client tokens can optionally restrict archive access:
+
+```python
+ClientToken(
+    "client-id",
+    "user:alice",
+    frozenset({SCOPE_ARCHIVE_READ}),
+    archive_ids=frozenset({"arc-a"}),  # None = all archives
+)
+```
+
+- `archive_ids=None` (default) keeps old unrestricted behavior; master token is
+  always unrestricted; `archive_ids=frozenset()` allows no archives;
+- ids are validated through Agora `ArchiveId` (invalid config raises
+  `ValueError`); config parser/`ClientToken.from_mapping`/`from_dict` accepts
+  `archive_ids` or `archives` alias (lists allowed), and `Runtime(client_tokens=...)`
+  coerces mapping configs; `capabilities` exposes `archive_ids` (`null` = all);
+- `ClientToken.allows_archive(archive_id)` validates archive id; restricted
+  tokens always deny reserved `hellen.catalog` even if listed; unrestricted
+  tokens pass allowlist so existing reserved endpoints keep 404;
+- enforced across archive catalog endpoints:
+  - `GET /api/v1/archives` filters cards/`total`/`count` to allowed archives;
+  - `POST /api/v1/archives` create archive id, all `GET/PATCH/DELETE/restore/
+    stats/stats refresh/export/entities/similar/entity restore/delete` paths
+    under `/archives/{archive_id}` require allowed archive;
+  - `POST /api/v1/archives/import` requires allowed target archive id
+    (body wrapper/query variants);
+  - forbidden archive → `403 forbidden` (with `archive_id`/`principal` on
+    path endpoints; reserved catalog denied for restricted tokens);
+  - sessions routes and read-only `/api/v1/entities` enforce configured
+    session archive allowlist (`runtime.archive_id`); token with configured
+    session archive allowed works, token excluding it gets 403; tokens without
+    allowlist retain old behavior.
+
 ## Editor workspace API
 
 Session-scoped read/write filesystem endpoints for Editor mode:

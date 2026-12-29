@@ -86,6 +86,8 @@ from hellen_runtime.tokens import SCOPE_SETTINGS_READ as SCOPE_SETTINGS_READ
 from hellen_runtime.tokens import SCOPE_SETTINGS_WRITE as SCOPE_SETTINGS_WRITE
 from hellen_runtime.tokens import ClientToken as ClientToken
 from hellen_runtime.tokens import RuntimeTokenRegistry as RuntimeTokenRegistry
+from hellen_runtime.tokens import client_token_from_mapping as client_token_from_mapping
+from hellen_runtime.tokens import parse_client_token as parse_client_token
 from hellen_runtime.web_fetch import DEFAULT_WEB_MAX_BYTES as DEFAULT_WEB_MAX_BYTES
 from hellen_runtime.web_fetch import DEFAULT_WEB_TIMEOUT as DEFAULT_WEB_TIMEOUT
 from hellen_runtime.web_fetch import WebFetchConfig as WebFetchConfig
@@ -103,6 +105,8 @@ __all__ = [
     "DshImportResult",
     "API_VERSION",
     "ClientToken",
+    "client_token_from_mapping",
+    "parse_client_token",
     "LeaseError",
     "LeaseLostError",
     "MAX_BLOB_BYTES",

@@ -1111,6 +1111,12 @@ class ArchiveCatalogService:
                 status=404,
             )
         target = str(parsed_target)
+        if principal is not None and not principal.allows_archive(target):
+            raise ArchiveCatalogApiError(
+                f"archive {target!r} is not allowed for this token",
+                code="forbidden",
+                status=403,
+            )
         if not isinstance(bundle, (Mapping, str)):
             raise ArchiveCatalogApiError("bundle must be a JSON object or JSON string")
         storage = self._storage
@@ -1271,7 +1277,12 @@ class ArchiveCatalogService:
         entry = await self._catalog.get_with_rev(archive_id)
         return entry[1] if entry is not None else 0
 
-    async def list_archives(self, query: Mapping[str, list[str]]) -> dict[str, object]:
+    async def list_archives(
+        self,
+        query: Mapping[str, list[str]],
+        *,
+        allowed_archive_ids: frozenset[str] | None = None,
+    ) -> dict[str, object]:
         owner = _query_single(query, "owner")
         status_values = query.get("status")
         status: object | None = None
@@ -1350,6 +1361,10 @@ class ArchiveCatalogService:
             if isinstance(error, (ArchiveCatalogError,)):
                 raise _map_catalog_error(error) from error
             raise ArchiveCatalogApiError(str(error)) from error
+        if allowed_archive_ids is not None:
+            all_cards = tuple(
+                card for card in all_cards if str(card.archive_id) in allowed_archive_ids
+            )
         total = len(all_cards)
         page = all_cards[offset:] if limit is None else all_cards[offset : offset + limit]
         payloads: list[dict[str, object]] = []

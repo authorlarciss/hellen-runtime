@@ -7,11 +7,11 @@ import contextlib
 import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import asdict
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from hellen_agora.beta.public.archive_engine import ArchiveEngine
 from hellen_agora.gamma.public.archive_api import ArchiveApi
-from hellen_agora.psi.contracts.beta import ArchiveCatalog
+from hellen_agora.psi.contracts.beta import ArchiveCatalog, ArchiveId
 from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
@@ -357,6 +357,14 @@ class RuntimeApi:
                 if scope_error is not None:
                     await self._write_json(writer, scope_error[0], scope_error[1])
                     return
+                if self._archive_engine is not None:
+                    archive_error = self._forbidden_archive(
+                        auth,
+                        self._archive_engine.archive_id,
+                    )
+                    if archive_error is not None:
+                        await self._write_json(writer, archive_error[0], archive_error[1])
+                        return
                 await self._serve_chat_stream(reader, writer, stream_parts[3], body)
                 return
             status, payload = await self._route(method, path, query, headers, body)
@@ -520,6 +528,7 @@ class RuntimeApi:
                 "client_id": auth.client_id,
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
+                "archive_ids": (None if auth.archive_ids is None else sorted(auth.archive_ids)),
                 "max_agent_depth": self._max_agent_depth,
                 "max_invocation_hops": self._max_invocation_hops,
                 "max_result_tokens": self._max_result_tokens,
@@ -862,6 +871,14 @@ class RuntimeApi:
         if scope_error is not None:
             await self._write_json(writer, scope_error[0], scope_error[1])
             return
+        archive_scope = (
+            self._archive_engine.archive_id if self._archive_engine is not None else None
+        )
+        if archive_scope is not None:
+            archive_error = self._forbidden_archive(auth, archive_scope)
+            if archive_error is not None:
+                await self._write_json(writer, archive_error[0], archive_error[1])
+                return
         archive = self._archive
         if archive is None:
             await self._write_json(
@@ -1433,6 +1450,24 @@ class RuntimeApi:
             "principal": principal.principal,
         }
 
+    def _forbidden_archive(
+        self,
+        principal: ClientToken,
+        archive_id: object,
+    ) -> tuple[int, dict[str, object]] | None:
+        try:
+            parsed = ArchiveId.parse(unquote(str(archive_id)))
+        except (TypeError, ValueError):
+            return None
+        if principal.allows_archive(str(parsed)):
+            return None
+        return 403, {
+            "code": "forbidden",
+            "message": f"archive {str(parsed)!r} is not allowed for this token",
+            "archive_id": str(parsed),
+            "principal": principal.principal,
+        }
+
     async def _route_sessions(
         self,
         method: str,
@@ -1471,6 +1506,13 @@ class RuntimeApi:
                 "code": "sessions_unavailable",
                 "message": "agent runtime is not configured",
             }
+        session_archive = (
+            self._archive_engine.archive_id if self._archive_engine is not None else None
+        )
+        if session_archive is not None:
+            archive_error = self._forbidden_archive(principal, session_archive)
+            if archive_error is not None:
+                return archive_error
         try:
             if len(parts) == 3:
                 if method == "GET":
@@ -1858,10 +1900,29 @@ class RuntimeApi:
         try:
             if len(parts) == 3:
                 if method == "GET":
-                    return 200, await service.list_archives(query)
+                    return 200, await service.list_archives(
+                        query,
+                        allowed_archive_ids=principal.archive_ids,
+                    )
                 if method == "POST":
-                    return 201, await service.create_archive(_json_body(body))
+                    create_payload = _json_body(body)
+                    raw_archive_id = create_payload.get(
+                        "archive_id",
+                        create_payload.get("id"),
+                    )
+                    if isinstance(raw_archive_id, str):
+                        archive_error = self._forbidden_archive(
+                            principal,
+                            raw_archive_id,
+                        )
+                        if archive_error is not None:
+                            return archive_error
+                    return 201, await service.create_archive(create_payload)
                 return 405, {"code": "method_not_allowed"}
+            if len(parts) >= 4 and parts[3] != "import":
+                archive_error = self._forbidden_archive(principal, parts[3])
+                if archive_error is not None:
+                    return archive_error
             if len(parts) == 4 and parts[3] == "import":
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
