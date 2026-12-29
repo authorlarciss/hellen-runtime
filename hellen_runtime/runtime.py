@@ -1966,6 +1966,7 @@ class Runtime:
         capabilities.append("notes")
         capabilities.append("workspace")
         capabilities.append("workspace.read")
+        capabilities.append("workspace.write")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []

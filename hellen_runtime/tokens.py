@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 SCOPE_SESSIONS_READ = "sessions.read"
 SCOPE_SESSIONS_WRITE = "sessions.write"
 SCOPE_WORKSPACE_READ = "workspace.read"
+SCOPE_WORKSPACE_WRITE = "workspace.write"
 SCOPE_AGENTS_READ = "agents.read"
 SCOPE_AGENTS_WRITE = "agents.write"
 SCOPE_APPROVAL = "approval"
@@ -31,6 +32,7 @@ ALL_SCOPES = frozenset(
         SCOPE_SESSIONS_READ,
         SCOPE_SESSIONS_WRITE,
         SCOPE_WORKSPACE_READ,
+        SCOPE_WORKSPACE_WRITE,
         SCOPE_AGENTS_READ,
         SCOPE_AGENTS_WRITE,
         SCOPE_APPROVAL,
@@ -163,4 +165,5 @@ __all__ = [
     "SCOPE_SESSIONS_READ",
     "SCOPE_SESSIONS_WRITE",
     "SCOPE_WORKSPACE_READ",
+    "SCOPE_WORKSPACE_WRITE",
 ]

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import stat
+import tempfile
 from pathlib import Path, PurePosixPath
 
 MAX_WORKSPACE_FILE_BYTES = 1024 * 1024
@@ -300,9 +303,237 @@ def read_workspace_file(session_cwd: str, raw_path: object) -> dict[str, object]
         "root": str(root),
         "path": normalized,
         "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
         "encoding": "utf-8",
         "content": text,
         "text": text,
+    }
+
+
+def _parse_expected_sha256(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) != 64:
+        raise WorkspaceError(
+            "expected_sha256 must be a 64-char hex sha256 or null",
+            code="bad_request",
+            status=400,
+        )
+    try:
+        int(value, 16)
+    except ValueError as error:
+        raise WorkspaceError(
+            "expected_sha256 must be a 64-char hex sha256 or null",
+            code="bad_request",
+            status=400,
+        ) from error
+    return value.lower()
+
+
+def _current_umask() -> int:
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+def _resolve_write_parent(root: Path, rel: Path) -> tuple[Path, str]:
+    if rel == Path():
+        raise WorkspaceError(
+            "workspace file path must point to a file",
+            code="not_a_file",
+            status=400,
+        )
+    parent_rel = rel.parent
+    parent_logical = root if parent_rel == Path() else root / parent_rel
+    try:
+        parent_resolved = parent_logical.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise WorkspaceError(
+            "workspace parent directory not found",
+            code="path_not_found",
+            status=404,
+        ) from error
+    except (OSError, RuntimeError) as error:
+        raise WorkspaceError(
+            f"invalid workspace parent path: {error}",
+            code="invalid_path",
+            status=400,
+        ) from error
+    if parent_resolved != root and root not in parent_resolved.parents:
+        raise WorkspaceError(
+            "path escapes session workspace root",
+            code="invalid_path",
+            status=400,
+        )
+    if not parent_resolved.is_dir():
+        raise WorkspaceError(
+            "workspace parent path is not a directory",
+            code="not_a_directory",
+            status=400,
+        )
+    return parent_resolved, rel.name
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(65536):
+                digest.update(chunk)
+    except PermissionError as error:
+        raise WorkspaceError(
+            "workspace file is not readable",
+            code="permission_denied",
+            status=403,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace file cannot be read: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    return digest.hexdigest()
+
+
+def write_workspace_file(
+    session_cwd: str,
+    raw_path: object,
+    payload: object,
+) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        raise WorkspaceError(
+            "request body must be a JSON object",
+            code="bad_request",
+            status=400,
+        )
+    unknown = set(payload) - {"content", "expected_sha256"}
+    if unknown:
+        raise WorkspaceError(
+            f"unknown workspace file fields: {sorted(unknown)}",
+            code="bad_request",
+            status=400,
+        )
+    raw_content = payload.get("content")
+    if not isinstance(raw_content, str):
+        raise WorkspaceError(
+            "content must be a UTF-8 string",
+            code="bad_request",
+            status=400,
+        )
+    if "\x00" in raw_content:
+        raise WorkspaceError(
+            "binary content is not supported by the text workspace API",
+            code="binary_file",
+            status=415,
+        )
+    try:
+        data = raw_content.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise WorkspaceError(
+            "content must be valid UTF-8 text",
+            code="binary_file",
+            status=415,
+        ) from error
+    if len(data) > MAX_WORKSPACE_FILE_BYTES:
+        raise WorkspaceError(
+            f"workspace file exceeds size cap ({MAX_WORKSPACE_FILE_BYTES} bytes)",
+            code="file_too_large",
+            status=413,
+        )
+    expected_sha256 = _parse_expected_sha256(payload.get("expected_sha256"))
+    root = resolve_workspace_root(session_cwd)
+    rel, normalized = _parse_relative_path(raw_path, required=True)
+    parent_resolved, target_name = _resolve_write_parent(root, rel)
+    target = parent_resolved / target_name
+    try:
+        target_stat = target.lstat()
+    except FileNotFoundError:
+        target_stat = None
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace target cannot be inspected: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    created = target_stat is None
+    existing_mode: int | None = None
+    if target_stat is not None:
+        if stat.S_ISLNK(target_stat.st_mode):
+            raise WorkspaceError(
+                "symlink targets are not allowed for workspace writes",
+                code="invalid_path",
+                status=400,
+            )
+        if stat.S_ISDIR(target_stat.st_mode):
+            raise WorkspaceError(
+                "workspace path is a directory",
+                code="not_a_file",
+                status=400,
+            )
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise WorkspaceError(
+                "workspace path is not a regular file",
+                code="not_a_file",
+                status=400,
+            )
+        existing_mode = stat.S_IMODE(target_stat.st_mode)
+        if expected_sha256 is not None:
+            current_sha = _sha256_file(target)
+            if current_sha != expected_sha256:
+                raise WorkspaceError(
+                    "workspace file sha256 conflict",
+                    code="sha256_conflict",
+                    status=409,
+                )
+    elif expected_sha256 is not None:
+        raise WorkspaceError(
+            "workspace file sha256 conflict: file does not exist",
+            code="sha256_conflict",
+            status=409,
+        )
+    sha256 = hashlib.sha256(data).hexdigest()
+    temp_path: str | None = None
+    fd: int | None = None
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix=".workspace-", dir=str(parent_resolved))
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        if existing_mode is not None:
+            os.chmod(temp_path, existing_mode)
+        else:
+            os.chmod(temp_path, 0o666 & ~_current_umask())
+        os.replace(temp_path, target)
+        temp_path = None
+    except PermissionError as error:
+        raise WorkspaceError(
+            "workspace file is not writable",
+            code="permission_denied",
+            status=403,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace file cannot be written: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if temp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
+    return {
+        "root": str(root),
+        "path": normalized,
+        "size": len(data),
+        "sha256": sha256,
+        "encoding": "utf-8",
+        "created": created,
     }
 
 
@@ -312,4 +543,5 @@ __all__ = [
     "list_workspace_directory",
     "read_workspace_file",
     "resolve_workspace_root",
+    "write_workspace_file",
 ]

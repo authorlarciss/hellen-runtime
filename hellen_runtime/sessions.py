@@ -70,6 +70,7 @@ from hellen_runtime.workspace import (
     WorkspaceError,
     list_workspace_directory,
     read_workspace_file,
+    write_workspace_file,
 )
 
 
@@ -703,6 +704,24 @@ class SessionServiceApi:
                 status=error.status,
             ) from error
         return {"session_id": session_id, **payload}
+
+    async def workspace_write_file(
+        self,
+        session_id: str,
+        *,
+        path: object,
+        payload: object,
+    ) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        try:
+            result = write_workspace_file(session.cwd, path, payload)
+        except WorkspaceError as error:
+            raise SessionApiError(
+                str(error),
+                code=error.code,
+                status=error.status,
+            ) from error
+        return {"session_id": session_id, **result}
 
     @staticmethod
     def _note_visible(note: Note, owner: DynOwner | None) -> bool:

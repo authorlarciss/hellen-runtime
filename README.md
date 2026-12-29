@@ -202,18 +202,20 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   `sealed`, `turn_ids`, `tip`, `source_hash` (no compaction text); SSE clients
   receive it on `/api/v1/events`; failed POST emits no event.
 
-## Editor workspace API (read-only)
+## Editor workspace API
 
-Session-scoped read-only filesystem endpoints for Editor mode:
+Session-scoped read/write filesystem endpoints for Editor mode:
 
 ```text
 GET /api/v1/sessions/{session_id}/workspace[?path=subdir]
 GET /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
+PUT /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
 ```
 
-- scope: dedicated `workspace.read` (`SCOPE_WORKSPACE_READ` in `ALL_SCOPES`;
-  `sessions.read`/`sessions.write` do not grant access → 403; master token has
-  all scopes); capabilities include `workspace`/`workspace.read`;
+- scopes: dedicated `workspace.read` (`SCOPE_WORKSPACE_READ`) for GET and
+  `workspace.write` (`SCOPE_WORKSPACE_WRITE`) for PUT, both in `ALL_SCOPES`;
+  sessions scopes do not grant access → 403; capabilities include `workspace`,
+  `workspace.read`, `workspace.write`; master token has all scopes;
 - workspace root = session `cwd`; root must be an existing absolute directory
   (`400 workspace_root_invalid` otherwise); endpoints are GET-only (other
   methods 405);
@@ -221,8 +223,20 @@ GET /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
   `entries` (`name`, `type`: `file|dir|symlink|other`, `size` bytes or null,
   `readable`), `count`; entries sorted by name; filesystem contents are never
   included in listing;
-- file response: `session_id`, `root`, relative `path`, `size`, `encoding`
-  (`utf-8`), `content`/`text`; safe payload without env secrets;
+- file GET response: `session_id`, `root`, relative `path`, `size`, `sha256`,
+  `encoding` (`utf-8`), `content`/`text`; safe payload without env secrets;
+- file PUT body: `{"content": "<UTF-8 text>", "expected_sha256": "<optional 64-hex>"}`;
+  response `session_id/root/path/size/sha256/encoding/created` (no content
+  echo); create and update allowed, limit 1 MiB (`413 file_too_large`), NUL/
+  invalid UTF-8 text denied (`415 binary_file`), optional sha256 CAS mismatch →
+  `409 sha256_conflict`, invalid payload → 400;
+- PUT uses atomic temp file in resolved parent + `os.replace`, preserves
+  existing file mode, creates with default umask mode, parent must exist and
+  resolve inside root (`404 path_not_found` missing parent, `400
+  not_a_directory` non-dir parent), existing target symlinks are rejected
+  fail-closed (no write-through, `400 invalid_path`), directories/non-regular
+  targets → `400 not_a_file`, permission failures → `403 permission_denied`;
+  failed writes leave original file and directory free of temp artifacts;
 - security: lexical traversal (`..`), absolute paths, backslashes, control
   chars, missing paths (404 `path_not_found`), symlink escape outside root
   (`400 invalid_path`), directories/non-regular files (`400 not_a_file`),

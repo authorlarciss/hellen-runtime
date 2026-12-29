@@ -95,9 +95,11 @@ from hellen_runtime.tokens import (
     SCOPE_SETTINGS_READ,
     SCOPE_SETTINGS_WRITE,
     SCOPE_WORKSPACE_READ,
+    SCOPE_WORKSPACE_WRITE,
     ClientToken,
     RuntimeTokenRegistry,
 )
+from hellen_runtime.workspace import MAX_WORKSPACE_FILE_BYTES
 
 API_VERSION = "1"
 API_HEADER = "X-Hellen-Api"
@@ -392,7 +394,17 @@ class RuntimeApi:
             headers[key.strip().lower()] = value.strip()
         length = int(headers.get("content-length", "0"))
         parsed = urlparse(target)
-        limit = self._blob_request_limit if parsed.path == "/api/v1/blobs" else MAX_REQUEST_BYTES
+        if parsed.path == "/api/v1/blobs":
+            limit = self._blob_request_limit
+        elif parsed.path.startswith("/api/v1/sessions/") and parsed.path.endswith(
+            "/workspace/file"
+        ):
+            limit = max(
+                MAX_REQUEST_BYTES,
+                MAX_WORKSPACE_FILE_BYTES * 6 + 16384,
+            )
+        else:
+            limit = MAX_REQUEST_BYTES
         if length < 0:
             return None
         if length > limit:
@@ -1383,13 +1395,23 @@ class RuntimeApi:
         if len(parts) < 3 or parts[2] != "sessions":
             return 404, {"code": "not_found"}
         is_workspace = len(parts) >= 5 and parts[4] == "workspace"
-        required_scope = (
-            SCOPE_WORKSPACE_READ
-            if is_workspace
-            else SCOPE_SESSIONS_READ
-            if method == "GET"
-            else SCOPE_SESSIONS_WRITE
-        )
+        is_workspace_file = len(parts) == 6 and parts[4] == "workspace" and parts[5] == "file"
+        if is_workspace:
+            if method == "PUT" and is_workspace_file:
+                required_scope = SCOPE_WORKSPACE_WRITE
+            elif (
+                method == "GET"
+                or not (
+                    principal.has_scope(SCOPE_WORKSPACE_READ)
+                    or principal.has_scope(SCOPE_WORKSPACE_WRITE)
+                )
+                or principal.has_scope(SCOPE_WORKSPACE_READ)
+            ):
+                required_scope = SCOPE_WORKSPACE_READ
+            else:
+                required_scope = SCOPE_WORKSPACE_WRITE
+        else:
+            required_scope = SCOPE_SESSIONS_READ if method == "GET" else SCOPE_SESSIONS_WRITE
         scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
             return scope_error
@@ -1419,20 +1441,35 @@ class RuntimeApi:
                 lease = await self._leases.status(session_id)
                 return 200, {**session, "lease": _lease_payload(lease)}
             if tail and tail[0] == "workspace":
-                if method != "GET":
-                    return 405, {"code": "method_not_allowed"}
                 path_values = query.get("path")
                 requested_path: object = path_values[0] if path_values else None
                 if tail == ["workspace"]:
+                    if method != "GET":
+                        return 405, {"code": "method_not_allowed"}
                     return 200, await service.workspace_list(
                         session_id,
                         path=requested_path,
                     )
                 if tail == ["workspace", "file"]:
-                    return 200, await service.workspace_file(
-                        session_id,
-                        path=requested_path,
-                    )
+                    if method == "GET":
+                        return 200, await service.workspace_file(
+                            session_id,
+                            path=requested_path,
+                        )
+                    if method == "PUT":
+                        write_payload = _json_body(body)
+                        if requested_path is None:
+                            raise SessionApiError(
+                                "path query parameter is required",
+                                code="invalid_path",
+                                status=400,
+                            )
+                        return 200, await service.workspace_write_file(
+                            session_id,
+                            path=requested_path,
+                            payload=write_payload,
+                        )
+                    return 405, {"code": "method_not_allowed"}
                 return 404, {"code": "not_found"}
             if tail == ["lease"]:
                 return await self._route_lease(method, session_id, query, body)
