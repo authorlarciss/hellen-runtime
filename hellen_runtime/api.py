@@ -654,6 +654,37 @@ class RuntimeApi:
                 },
             }
 
+        if path == "/api/v1/archive/gc":
+            if method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_SETTINGS_WRITE)
+            if scope_error is not None:
+                return scope_error
+            archive_service = self._archives_service
+            if archive_service is None:
+                return 503, {
+                    "code": "archives_unavailable",
+                    "message": "archive catalog is not configured",
+                }
+            dry_run_values = query.get("dry_run")
+            if dry_run_values and len(set(dry_run_values)) > 1:
+                return 400, {
+                    "code": "bad_request",
+                    "message": "conflicting dry_run query parameters",
+                }
+            dry_run_query = dry_run_values[0] if dry_run_values else None
+            try:
+                payload = _json_body(body) if body else {}
+                return 200, await archive_service.batch_purge_tombstones(
+                    payload,
+                    allowed_archive_ids=auth.archive_ids,
+                    dry_run_query=dry_run_query,
+                )
+            except ArchiveCatalogApiError as error:
+                return error.http_status, error.to_problem()
+            except (TypeError, ValueError) as error:
+                return 400, {"code": "bad_request", "message": str(error)}
+
         if path in {"/api/v1/artifacts/gc", "/api/v1/archive/artifacts/gc"}:
             if method != "POST":
                 return 405, {"code": "method_not_allowed"}

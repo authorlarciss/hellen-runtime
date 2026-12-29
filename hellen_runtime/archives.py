@@ -1898,6 +1898,221 @@ class ArchiveCatalogService:
             if current_schema != schema_before:
                 await storage.set_schema(schema_before)
 
+    async def batch_purge_tombstones(
+        self,
+        payload: Mapping[str, object] | None = None,
+        *,
+        allowed_archive_ids: frozenset[str] | None = None,
+        dry_run_query: str | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        if not isinstance(body, Mapping):
+            raise ArchiveCatalogApiError("request body must be a JSON object")
+        unknown = set(body) - {"archives", "dry_run"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive gc fields: {sorted(unknown)}")
+        dry_run = True
+        if "dry_run" in body:
+            raw_dry = body["dry_run"]
+            if not isinstance(raw_dry, bool):
+                raise ArchiveCatalogApiError("dry_run must be a boolean")
+            dry_run = raw_dry
+        if dry_run_query is not None:
+            parsed_dry = _parse_bool_text(dry_run_query, "dry_run")
+            if "dry_run" in body and parsed_dry != dry_run:
+                raise ArchiveCatalogApiError("conflicting dry_run values")
+            dry_run = parsed_dry
+        archive_list: list[str] = []
+        if "archives" in body:
+            raw_archives = body["archives"]
+            if not isinstance(raw_archives, list) or not raw_archives:
+                raise ArchiveCatalogApiError("archives must be a non-empty list of archive ids")
+            seen: set[str] = set()
+            for raw in raw_archives:
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ArchiveCatalogApiError(
+                        "archives must contain non-empty archive id strings"
+                    )
+                try:
+                    parsed = ArchiveId.parse(raw)
+                except (TypeError, ValueError) as error:
+                    raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+                archive = str(parsed)
+                if archive not in seen:
+                    seen.add(archive)
+                    archive_list.append(archive)
+        else:
+            try:
+                cards = await self._catalog.list(include_deleted=False)
+            except ArchiveCatalogError as error:
+                raise _map_catalog_error(error) from error
+            allowed: set[str] = set()
+            for card in cards:
+                archive = str(card.archive_id)
+                try:
+                    parsed = ArchiveId.parse(archive)
+                except (TypeError, ValueError):
+                    continue
+                if is_reserved_archive_id(parsed):
+                    continue
+                if allowed_archive_ids is not None and archive not in allowed_archive_ids:
+                    continue
+                allowed.add(archive)
+            archive_list = sorted(allowed)
+        for archive in archive_list:
+            parsed = ArchiveId.parse(archive)
+            if is_reserved_archive_id(parsed):
+                raise ArchiveCatalogApiError(
+                    f"archive {archive!r} is reserved for the system catalog; "
+                    "use /api/v1/archives for cards",
+                    code="archive_not_found",
+                    status=404,
+                )
+            if allowed_archive_ids is not None and archive not in allowed_archive_ids:
+                raise ArchiveCatalogApiError(
+                    f"archive {archive!r} is not allowed for this token",
+                    code="forbidden",
+                    status=403,
+                )
+        catalog_engine = self._catalog.engine
+        engine_cache: dict[str, tuple[ArchiveEngine, list[Any]]] = {}
+        try:
+            for archive in archive_list:
+                scoped = ArchiveEngine(
+                    catalog_engine.registry,
+                    catalog_engine.storage,
+                    clock=catalog_engine.clock,
+                    archive_id=archive,
+                )
+                await scoped.sync_manifests()
+                all_entities = list(await scoped.list(include_deleted=True))
+                if not all_entities:
+                    card_entry = await self._catalog.get_with_rev(archive)
+                    if card_entry is None:
+                        raise ArchiveCatalogApiError(
+                            f"archive {archive!r} not found",
+                            code="archive_not_found",
+                            status=404,
+                        )
+                engine_cache[archive] = (scoped, all_entities)
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        context = CommandContext(
+            actor=ArchiveActor.USER,
+            scopes=frozenset({ArchiveScope.DELETE}),
+        )
+        entries: list[dict[str, object]] = []
+        total_purged = 0
+        total_skipped = 0
+        total_failed = 0
+        total_would = 0
+        for archive in archive_list:
+            scoped, all_entities = engine_cache[archive]
+            tombstones = sorted(
+                (entity for entity in all_entities if entity.deleted_at is not None),
+                key=lambda entity: str(entity.id),
+            )
+            purged_ids: list[str] = []
+            would_purge_ids: list[str] = []
+            skipped_items: list[dict[str, object]] = []
+            failed_items: list[dict[str, object]] = []
+            for tombstone in tombstones:
+                entity_id = str(tombstone.id)
+                if dry_run:
+                    try:
+                        links = await scoped.references_to(
+                            EntityId(entity_id),
+                            include_deleted=True,
+                        )
+                    except Exception:
+                        failed_items.append({"entity_id": entity_id, "reason": "failed"})
+                        continue
+                    if links:
+                        skipped_items.append(
+                            {
+                                "entity_id": entity_id,
+                                "reason": "reference_in_use",
+                            }
+                        )
+                    else:
+                        would_purge_ids.append(entity_id)
+                    continue
+                try:
+                    result = await scoped.purge(EntityId(entity_id), context)
+                except Exception:
+                    failed_items.append({"entity_id": entity_id, "reason": "failed"})
+                    continue
+                if result is True:
+                    purged_ids.append(entity_id)
+                    continue
+                if isinstance(result, list):
+                    detail = "; ".join(str(getattr(error, "detail", "")) for error in result)
+                    codes = {
+                        getattr(
+                            getattr(error, "code", None),
+                            "value",
+                            str(getattr(error, "code", "")),
+                        )
+                        for error in result
+                    }
+                    if "reference_in_use" in codes or "incoming references" in detail:
+                        skipped_items.append(
+                            {
+                                "entity_id": entity_id,
+                                "reason": "reference_in_use",
+                            }
+                        )
+                    else:
+                        failed_items.append({"entity_id": entity_id, "reason": "failed"})
+                else:
+                    failed_items.append({"entity_id": entity_id, "reason": "failed"})
+            scanned = len(tombstones)
+            purged = len(purged_ids)
+            skipped = len(skipped_items)
+            failed = len(failed_items)
+            would_count = len(would_purge_ids) if dry_run else purged
+            total_purged += purged
+            total_skipped += skipped
+            total_failed += failed
+            total_would += would_count
+            entries.append(
+                {
+                    "archive_id": archive,
+                    "scanned": scanned,
+                    "tombstones": scanned,
+                    "purged": purged,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "would_purge": would_count,
+                    "purged_ids": purged_ids,
+                    "would_purge_ids": would_purge_ids if dry_run else purged_ids,
+                    "skipped_items": skipped_items,
+                    "failed_items": failed_items,
+                }
+            )
+        return {
+            "dry_run": dry_run,
+            "archives": entries,
+            "results": entries,
+            "purged": total_purged,
+            "skipped": total_skipped,
+            "failed": total_failed,
+            "would_purge": total_would,
+            "total_purged": total_purged,
+            "total_skipped": total_skipped,
+            "total_failed": total_failed,
+            "totals": {
+                "purged": total_purged,
+                "skipped": total_skipped,
+                "failed": total_failed,
+                "would_purge": total_would,
+            },
+        }
+
     async def purge_entity(
         self,
         archive_id: str,

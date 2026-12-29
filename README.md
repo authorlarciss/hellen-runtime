@@ -482,6 +482,25 @@ PUT    /api/v1/archives/{archive_id}/stats
   response compact safe payload `id/kind/archive_id/rev/deleted/facets/
   updated_at` plus `entity` alias (no provenance); restore rev bumps,
   tombstone remains isolated per archive and persists across reopen;
+- batch tombstone GC:
+  `POST /api/v1/archive/gc` (path outside `/archives/{id}`; scope
+  `settings.write`; non-POST 405); optional body `archives` list[str]
+  (omitted => all active catalog cards allowed to token; provided must be
+  non-empty validated list; dedup) and `dry_run` default `true` (body/query,
+  explicit false for purge); validation upfront: invalid ids → 400, reserved
+  `hellen.catalog` → 404, archive not allowed by token allowlist → 403,
+  missing archive → 404 (`no partial purge`); per archive scoped engine lists
+  `include_deleted=True`, processes only tombstones: dry-run evaluates
+  incoming refs (`reference_in_use` skipped, eligible reported as
+  `would_purge*`/`would_purge_ids`); explicit false calls
+  `ArchiveEngine.purge(..., ArchiveScope.DELETE)`, incoming refs (including
+  deleted/cross-archive sources) skip as `reference_in_use`, other failures
+  skip as `failed`; safe response:
+  `dry_run`, per-archive entries in `archives`/`results` with
+  `archive_id/scanned/tombstones/purged/skipped/failed/would_purge/
+  purged_ids/would_purge_ids/skipped_items/failed_items`, plus totals
+  `purged/skipped/failed/would_purge` and `total_*`/`totals`; no internal
+  fields or error details;
 - artifact GC:
   `POST /api/v1/artifacts/gc` (alias `/api/v1/archive/artifacts/gc`; scope
   `settings.write`; non-POST 405); body/query `dry_run` default `true` (explicit
