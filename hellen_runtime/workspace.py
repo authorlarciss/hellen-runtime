@@ -537,10 +537,231 @@ def write_workspace_file(
     }
 
 
+def _require_parent_writable(parent: Path) -> None:
+    try:
+        parent_stat = parent.lstat()
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace parent directory cannot be inspected: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    if (
+        not stat.S_ISDIR(parent_stat.st_mode)
+        or not (parent_stat.st_mode & 0o222)
+        or not (parent_stat.st_mode & 0o111)
+        or not os.access(parent, os.W_OK | os.X_OK)
+    ):
+        raise WorkspaceError(
+            "workspace parent directory is not writable",
+            code="permission_denied",
+            status=403,
+        )
+
+
+def delete_workspace_file(session_cwd: str, raw_path: object) -> dict[str, object]:
+    root = resolve_workspace_root(session_cwd)
+    rel, normalized = _parse_relative_path(raw_path, required=True)
+    parent_resolved, target_name = _resolve_write_parent(root, rel)
+    _require_parent_writable(parent_resolved)
+    target = parent_resolved / target_name
+    try:
+        target_stat = target.lstat()
+    except FileNotFoundError as error:
+        raise WorkspaceError(
+            "workspace file not found",
+            code="path_not_found",
+            status=404,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace file cannot be inspected: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    if stat.S_ISLNK(target_stat.st_mode):
+        raise WorkspaceError(
+            "symlink targets are not allowed for workspace deletion",
+            code="invalid_path",
+            status=400,
+        )
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise WorkspaceError(
+            "workspace path is not a regular file",
+            code="not_a_file",
+            status=400,
+        )
+    try:
+        os.unlink(target)
+    except FileNotFoundError as error:
+        raise WorkspaceError(
+            "workspace file not found",
+            code="path_not_found",
+            status=404,
+        ) from error
+    except PermissionError as error:
+        raise WorkspaceError(
+            "workspace file cannot be deleted",
+            code="permission_denied",
+            status=403,
+        ) from error
+    except IsADirectoryError as error:
+        raise WorkspaceError(
+            "workspace path is not a regular file",
+            code="not_a_file",
+            status=400,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace file cannot be deleted: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    return {
+        "root": str(root),
+        "path": normalized,
+        "deleted": True,
+    }
+
+
+def move_workspace_entry(session_cwd: str, payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        raise WorkspaceError(
+            "request body must be a JSON object",
+            code="bad_request",
+            status=400,
+        )
+    unknown = set(payload) - {"source_path", "destination_path"}
+    if unknown:
+        raise WorkspaceError(
+            f"unknown workspace move fields: {sorted(unknown)}",
+            code="bad_request",
+            status=400,
+        )
+    raw_source = payload.get("source_path")
+    raw_destination = payload.get("destination_path")
+    if not isinstance(raw_source, str) or not raw_source:
+        raise WorkspaceError(
+            "source_path is required",
+            code="invalid_path",
+            status=400,
+        )
+    if not isinstance(raw_destination, str) or not raw_destination:
+        raise WorkspaceError(
+            "destination_path is required",
+            code="invalid_path",
+            status=400,
+        )
+    root = resolve_workspace_root(session_cwd)
+    source_rel, source_normalized = _parse_relative_path(raw_source, required=True)
+    destination_rel, destination_normalized = _parse_relative_path(
+        raw_destination,
+        required=True,
+    )
+    if source_normalized == destination_normalized:
+        raise WorkspaceError(
+            "source_path and destination_path must differ",
+            code="invalid_path",
+            status=400,
+        )
+    source_parent, source_name = _resolve_write_parent(root, source_rel)
+    destination_parent, destination_name = _resolve_write_parent(root, destination_rel)
+    _require_parent_writable(source_parent)
+    _require_parent_writable(destination_parent)
+    source = source_parent / source_name
+    destination = destination_parent / destination_name
+    try:
+        source_stat = source.lstat()
+    except FileNotFoundError as error:
+        raise WorkspaceError(
+            "workspace source not found",
+            code="path_not_found",
+            status=404,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace source cannot be inspected: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    if stat.S_ISLNK(source_stat.st_mode):
+        raise WorkspaceError(
+            "symlink sources are not allowed for workspace move",
+            code="invalid_path",
+            status=400,
+        )
+    if not (stat.S_ISREG(source_stat.st_mode) or stat.S_ISDIR(source_stat.st_mode)):
+        raise WorkspaceError(
+            "workspace source must be a regular file or directory",
+            code="not_a_file",
+            status=400,
+        )
+    try:
+        destination_stat = destination.lstat()
+    except FileNotFoundError:
+        destination_stat = None
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace destination cannot be inspected: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    if destination_stat is not None:
+        raise WorkspaceError(
+            "workspace destination already exists",
+            code="destination_exists",
+            status=409,
+        )
+    if stat.S_ISDIR(source_stat.st_mode):
+        try:
+            source_resolved = source.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise WorkspaceError(
+                f"workspace source cannot be resolved: {error}",
+                code="workspace_error",
+                status=400,
+            ) from error
+        if destination_parent == source_resolved or source_resolved in destination_parent.parents:
+            raise WorkspaceError(
+                "destination cannot be inside the source directory",
+                code="invalid_path",
+                status=400,
+            )
+    try:
+        os.replace(source, destination)
+    except FileNotFoundError as error:
+        raise WorkspaceError(
+            "workspace source not found",
+            code="path_not_found",
+            status=404,
+        ) from error
+    except PermissionError as error:
+        raise WorkspaceError(
+            "workspace move is not permitted",
+            code="permission_denied",
+            status=403,
+        ) from error
+    except OSError as error:
+        raise WorkspaceError(
+            f"workspace move failed: {error}",
+            code="workspace_error",
+            status=400,
+        ) from error
+    return {
+        "root": str(root),
+        "source": source_normalized,
+        "destination": destination_normalized,
+        "source_path": source_normalized,
+        "destination_path": destination_normalized,
+    }
+
+
 __all__ = [
     "MAX_WORKSPACE_FILE_BYTES",
     "WorkspaceError",
+    "delete_workspace_file",
     "list_workspace_directory",
+    "move_workspace_entry",
     "read_workspace_file",
     "resolve_workspace_root",
     "write_workspace_file",

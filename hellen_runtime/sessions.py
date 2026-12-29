@@ -68,7 +68,9 @@ from hellen_runtime.inbox import (
 )
 from hellen_runtime.workspace import (
     WorkspaceError,
+    delete_workspace_file,
     list_workspace_directory,
+    move_workspace_entry,
     read_workspace_file,
     write_workspace_file,
 )
@@ -715,6 +717,39 @@ class SessionServiceApi:
         session = await self._runtime.sessions.session(SessionId(session_id))
         try:
             result = write_workspace_file(session.cwd, path, payload)
+        except WorkspaceError as error:
+            raise SessionApiError(
+                str(error),
+                code=error.code,
+                status=error.status,
+            ) from error
+        return {"session_id": session_id, **result}
+
+    async def workspace_delete_file(
+        self,
+        session_id: str,
+        *,
+        path: object = None,
+    ) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        try:
+            result = delete_workspace_file(session.cwd, path)
+        except WorkspaceError as error:
+            raise SessionApiError(
+                str(error),
+                code=error.code,
+                status=error.status,
+            ) from error
+        return {"session_id": session_id, **result}
+
+    async def workspace_move(
+        self,
+        session_id: str,
+        payload: object,
+    ) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        try:
+            result = move_workspace_entry(session.cwd, payload)
         except WorkspaceError as error:
             raise SessionApiError(
                 str(error),

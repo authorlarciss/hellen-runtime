@@ -1481,8 +1481,11 @@ class RuntimeApi:
             return 404, {"code": "not_found"}
         is_workspace = len(parts) >= 5 and parts[4] == "workspace"
         is_workspace_file = len(parts) == 6 and parts[4] == "workspace" and parts[5] == "file"
+        is_workspace_move = len(parts) == 6 and parts[4] == "workspace" and parts[5] == "move"
         if is_workspace:
-            if method == "PUT" and is_workspace_file:
+            if (is_workspace_file and method in {"PUT", "DELETE"}) or (
+                is_workspace_move and method == "POST"
+            ):
                 required_scope = SCOPE_WORKSPACE_WRITE
             elif (
                 method == "GET"
@@ -1561,7 +1564,19 @@ class RuntimeApi:
                             path=requested_path,
                             payload=write_payload,
                         )
+                    if method == "DELETE":
+                        return 200, await service.workspace_delete_file(
+                            session_id,
+                            path=requested_path,
+                        )
                     return 405, {"code": "method_not_allowed"}
+                if tail == ["workspace", "move"]:
+                    if method != "POST":
+                        return 405, {"code": "method_not_allowed"}
+                    return 200, await service.workspace_move(
+                        session_id,
+                        _json_body(body),
+                    )
                 return 404, {"code": "not_found"}
             if tail == ["lease"]:
                 return await self._route_lease(method, session_id, query, body)

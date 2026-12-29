@@ -246,6 +246,8 @@ Session-scoped read/write filesystem endpoints for Editor mode:
 GET /api/v1/sessions/{session_id}/workspace[?path=subdir]
 GET /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
 PUT /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
+DELETE /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
+POST /api/v1/sessions/{session_id}/workspace/move
 ```
 
 - scopes: dedicated `workspace.read` (`SCOPE_WORKSPACE_READ`) for GET and
@@ -266,6 +268,21 @@ PUT /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
   echo); create and update allowed, limit 1 MiB (`413 file_too_large`), NUL/
   invalid UTF-8 text denied (`415 binary_file`), optional sha256 CAS mismatch →
   `409 sha256_conflict`, invalid payload → 400;
+- DELETE file (scope `workspace.write`): file only, target and parent
+  symlinks are rejected fail-closed (`400 invalid_path`), missing →
+  `404 path_not_found`, directories/non-regular → `400 not_a_file`, readonly
+  parent → `403 permission_denied`; success `200` returns safe
+  `session_id/path/deleted=true` (+ `root`); no partial deletes;
+- POST `/workspace/move` (scope `workspace.write`, body
+  `{"source_path": "...", "destination_path": "..."}`): supports regular files
+  and directories via atomic `os.replace`; source/destination path safety and
+  symlink escape denial, source symlink rejected, destination must not exist
+  (`409 destination_exists`, including broken symlinks), destination parent
+  must exist inside root (`404 path_not_found`/`400 not_a_directory`),
+  directory move into itself rejected, readonly parents → `403
+  permission_denied`; success returns safe `source/destination` plus
+  `source_path`/`destination_path` aliases and `root`; failures leave source
+  and destination unchanged;
 - PUT uses atomic temp file in resolved parent + `os.replace`, preserves
   existing file mode, creates with default umask mode, parent must exist and
   resolve inside root (`404 path_not_found` missing parent, `400
