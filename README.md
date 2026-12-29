@@ -294,6 +294,21 @@ PUT    /api/v1/archives/{archive_id}/stats
   `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
   404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
   leak); capability `archives.entities`;
+- entity tombstone deletion:
+  `DELETE /api/v1/archives/{archive_id}/entities/{entity_id}`
+  (scope `archive.write`; optional body/query `expected_rev` CAS); uses scoped
+  `ArchiveEngine.delete(..., context=ArchiveScope.DELETE)` over shared catalog
+  storage/registry; enforces incoming-reference `on_delete` policies via the
+  engine (`restrict`/reference_in_use -> 409 `reference_in_use`,
+  `retain`/`set_null`/`cascade` and cross-archive fail-safe policies work as
+  implemented by Agora; forbid kind delete -> 409 `entity_conflict`);
+  reserved `hellen.catalog` and missing archive -> 404 `archive_not_found`,
+  missing entity -> 404 `entity_not_found`, stale CAS -> 409
+  `entity_conflict`, invalid archive/entity id/expected_rev/payload -> 400;
+  response compact safe deleted entity (`id/kind/archive_id/rev/deleted/facets/
+  updated_at` + `entity` alias + `status="deleted"`, no provenance); tombstone
+  hidden from default entities list, visible with `include_deleted=true`,
+  isolated per archive and persists across reopen;
 - entity tombstone restore:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/restore`
   (scope `archive.write`; optional body/query `expected_rev` CAS); uses a
