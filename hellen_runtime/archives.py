@@ -399,6 +399,28 @@ class ArchiveCatalogService:
                         )
         return str(entity.provenance.at.isoformat())
 
+    @staticmethod
+    def _entity_updated_sort_value(entity: Any) -> float:
+        for axis, values in entity.facets.items():
+            if not axis.endswith("updated_at"):
+                continue
+            for value in values:
+                raw = getattr(value, "value", None)
+                if (
+                    isinstance(raw, (int, float))
+                    and not isinstance(raw, bool)
+                    and math.isfinite(float(raw))
+                ):
+                    return float(raw) / 1000.0
+        provenance = getattr(entity, "provenance", None)
+        at = getattr(provenance, "at", None)
+        if at is not None:
+            try:
+                return float(at.timestamp())
+            except (TypeError, ValueError, OSError):
+                pass
+        return 0.0
+
     @classmethod
     def _entity_payload(cls, entity: Any) -> dict[str, object]:
         canonical_ref = canonical_entity_ref(
@@ -771,6 +793,18 @@ class ArchiveCatalogService:
         )
         q_raw = _query_single(query, "q")
         q = q_raw if q_raw is not None and q_raw.strip() else None
+        sort_by_raw = _query_single(query, "sort_by")
+        sort_by = "id"
+        if sort_by_raw is not None:
+            sort_by = sort_by_raw.strip().lower()
+            if sort_by not in {"id", "kind", "updated_at", "rev"}:
+                raise ArchiveCatalogApiError("sort_by must be one of id, kind, updated_at, rev")
+        order_raw = _query_single(query, "order")
+        order = "asc"
+        if order_raw is not None:
+            order = order_raw.strip().lower()
+            if order not in {"asc", "desc"}:
+                raise ArchiveCatalogApiError("order must be asc or desc")
         limit_raw = _query_single(query, "limit")
         limit = 50
         if limit_raw is not None:
@@ -830,7 +864,20 @@ class ArchiveCatalogService:
             and (kinds is None or str(entity.kind) in kinds)
             and (q is None or self._entity_matches_query(entity, q))
         ]
-        filtered.sort(key=lambda entity: (str(entity.id), str(entity.kind)))
+
+        def entity_sort_key(entity: Any) -> tuple[Any, str]:
+            if sort_by == "kind":
+                return (str(entity.kind), str(entity.id))
+            if sort_by == "rev":
+                return (entity.rev, str(entity.id))
+            if sort_by == "updated_at":
+                return (
+                    self._entity_updated_sort_value(entity),
+                    str(entity.id),
+                )
+            return (str(entity.id), str(entity.kind))
+
+        filtered.sort(key=entity_sort_key, reverse=(order == "desc"))
         total = len(filtered)
         page = filtered[offset : offset + limit]
         payloads = [self._entity_payload(entity) for entity in page]
@@ -844,6 +891,8 @@ class ArchiveCatalogService:
             "limit": limit,
             "offset": offset,
             "include_deleted": include_deleted,
+            "sort_by": sort_by,
+            "order": order,
         }
 
     @staticmethod

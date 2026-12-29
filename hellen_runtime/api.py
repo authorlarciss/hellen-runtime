@@ -442,7 +442,13 @@ class RuntimeApi:
         body = await reader.readexactly(length) if length else b""
         query = parse_qs(
             parsed.query,
-            keep_blank_values="/shell-jobs" in parsed.path,
+            keep_blank_values=(
+                "/shell-jobs" in parsed.path
+                or (
+                    parsed.path.startswith("/api/v1/archives/")
+                    and parsed.path.endswith("/entities")
+                )
+            ),
         )
         return method, parsed.path, query, headers, body
 

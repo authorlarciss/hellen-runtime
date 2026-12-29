@@ -424,13 +424,16 @@ PUT    /api/v1/archives/{archive_id}/stats
   list/detail also include `object_ref`/`ref` while preserving existing card
   fields;
 - read-only archive-scoped entities endpoint:
-  `GET /api/v1/archives/{archive_id}/entities?kind=&include_deleted=&limit=&offset=&q=`
+  `GET /api/v1/archives/{archive_id}/entities?kind=&include_deleted=&limit=&offset=&q=&sort_by=&order=`
   (scope `archive.read`); it builds a scoped `ArchiveEngine` over the shared
   catalog storage/registry for the requested archive id (not `session_engine`),
   returns compact safe payload `id/kind/archive_id/rev/deleted/updated_at/
   facets` plus `entities/items/ids/count/total/limit/offset`; supports
   canonical or local `kind` filter, `include_deleted`, case-insensitive `q`,
-  and stable id pagination (default limit 50); same raw entity id in different
+  `sort_by=id|kind|updated_at|rev` and `order=asc|desc` (default id/asc;
+  sorting applied before pagination, response echoes `sort_by`/`order`,
+  `updated_at` compares numeric facet timestamp/provenance timestamp),
+  and stable pagination (default limit 50, non-negative offset); same raw entity id in different
   archives is distinguished by `archive_id`; missing/empty archive -> 404
   `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
   404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
