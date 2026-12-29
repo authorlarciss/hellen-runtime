@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveId,
     is_reserved_archive_id,
 )
+from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine, validate_model_key
 from hellen_storage.psi.contracts.iota import facet_to_data
 
 from hellen_runtime.events import RuntimeEventBus
@@ -83,6 +85,7 @@ _SORT_FIELDS = (
     "storage_bytes",
 )
 _FILTERS = ("owner", "status", "favorite", "type", "title")
+MAX_SIMILAR_K = 100
 
 
 class ArchiveCatalogApiError(Exception):
@@ -130,6 +133,8 @@ def archive_catalog_metadata(
             "restore",
             "stats",
             "entities",
+            "similar",
+            "similarity",
         ],
     }
 
@@ -226,9 +231,12 @@ class ArchiveCatalogService:
         self,
         catalog: ArchiveCatalog,
         event_bus: RuntimeEventBus | None = None,
+        *,
+        storage: IStorageEngine | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
+        self._storage = storage
 
     @property
     def catalog(self) -> ArchiveCatalog:
@@ -418,6 +426,117 @@ class ArchiveCatalogService:
             "limit": limit,
             "offset": offset,
             "include_deleted": include_deleted,
+        }
+
+    async def similar_archive(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        allowed = {"vector", "model", "k", "min_score"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive similarity fields: {sorted(unknown)}")
+        raw_vector = payload.get("vector")
+        if not isinstance(raw_vector, list) or not raw_vector:
+            raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
+        vector: list[float] = []
+        for value in raw_vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
+            vector.append(numeric)
+        if not any(value != 0.0 for value in vector):
+            raise ArchiveCatalogApiError("vector must be non-zero")
+        raw_model = payload.get("model")
+        if not isinstance(raw_model, str):
+            raise ArchiveCatalogApiError("model must be a non-empty string")
+        try:
+            model = validate_model_key(raw_model)
+        except ValueError as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        raw_k = payload.get("k", 10)
+        if isinstance(raw_k, bool) or not isinstance(raw_k, int):
+            raise ArchiveCatalogApiError("k must be a positive integer")
+        if raw_k < 1:
+            raise ArchiveCatalogApiError("k must be a positive integer")
+        k = min(raw_k, MAX_SIMILAR_K)
+        raw_min_score = payload.get("min_score")
+        min_score: float | None = None
+        if raw_min_score is not None:
+            if isinstance(raw_min_score, bool) or not isinstance(raw_min_score, (int, float)):
+                raise ArchiveCatalogApiError("min_score must be a finite number between -1 and 1")
+            min_score = float(raw_min_score)
+            if not math.isfinite(min_score) or not -1.0 <= min_score <= 1.0:
+                raise ArchiveCatalogApiError("min_score must be a finite number between -1 and 1")
+        storage = self._storage
+        if storage is None or not isinstance(storage, ISimilarityIndex):
+            raise ArchiveCatalogApiError(
+                "archive similarity storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            entities = await scoped.list(include_deleted=True)
+            if not entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+            hits = await storage.similar_to(
+                vector,
+                model=model,
+                k=k,
+                min_score=min_score,
+                archive_id=scope,
+            )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        hit_payloads = [
+            {
+                "id": str(hit.id),
+                "archive_id": hit.archive_id,
+                "score": float(hit.score),
+            }
+            for hit in hits
+            if hit.archive_id == scope
+        ]
+        return {
+            "archive_id": scope,
+            "hits": hit_payloads,
+            "items": hit_payloads,
+            "count": len(hit_payloads),
+            "model": model,
+            "k": k,
         }
 
     async def _rev_for(self, archive_id: str) -> int:

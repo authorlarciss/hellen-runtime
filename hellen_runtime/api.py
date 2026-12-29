@@ -36,7 +36,7 @@ from hellen_harness.psi.contracts.beta import (
     JobManager,
 )
 from hellen_harness.psi.core import AgentRuntime
-from hellen_storage.psi.contracts.alpha import IBlobStore
+from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine
 
 from hellen_runtime.agents import (
     AgentApiError,
@@ -121,6 +121,7 @@ class RuntimeApi:
         agent_store: AgentStore | None = None,
         archive_engine: ArchiveEngine | None = None,
         archive_catalog: ArchiveCatalog | None = None,
+        archive_storage: IStorageEngine | None = None,
         archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
@@ -241,7 +242,11 @@ class RuntimeApi:
         self._archive = ArchiveApi(archive_engine) if archive_engine is not None else None
         self._archive_catalog = archive_catalog
         self._archives_service = (
-            ArchiveCatalogService(archive_catalog, self._events)
+            ArchiveCatalogService(
+                archive_catalog,
+                self._events,
+                storage=archive_storage,
+            )
             if archive_catalog is not None
             else None
         )
@@ -1719,7 +1724,15 @@ class RuntimeApi:
         body: bytes,
         principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
-        required_scope = SCOPE_ARCHIVE_READ if method == "GET" else SCOPE_ARCHIVE_WRITE
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[:3] != ["api", "v1", "archives"]:
+            return 404, {"code": "not_found"}
+        read_only_action = len(parts) == 5 and parts[4] in {"similar", "similarity"}
+        required_scope = (
+            SCOPE_ARCHIVE_READ
+            if method == "GET" or (method == "POST" and read_only_action)
+            else SCOPE_ARCHIVE_WRITE
+        )
         scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
             return scope_error
@@ -1729,9 +1742,6 @@ class RuntimeApi:
                 "code": "archives_unavailable",
                 "message": "archive catalog is not configured",
             }
-        parts = [part for part in path.split("/") if part]
-        if len(parts) < 3 or parts[:3] != ["api", "v1", "archives"]:
-            return 404, {"code": "not_found"}
         expected_values = query.get("expected_rev")
         expected_rev_query = expected_values[0] if expected_values else None
         try:
@@ -1786,6 +1796,13 @@ class RuntimeApi:
                     return 200, await service.list_archive_entities(
                         archive_id,
                         query,
+                    )
+                if action in {"similar", "similarity"}:
+                    if method != "POST":
+                        return 405, {"code": "method_not_allowed"}
+                    return 200, await service.similar_archive(
+                        archive_id,
+                        _json_body(body),
                     )
                 return 404, {"code": "not_found"}
             return 404, {"code": "not_found"}

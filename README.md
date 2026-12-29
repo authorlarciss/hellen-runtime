@@ -294,6 +294,18 @@ PUT    /api/v1/archives/{archive_id}/stats
   `archive_not_found`; reserved `hellen.catalog` is explicitly rejected with
   404 `archive_not_found` (cards remain only via `/api/v1/archives`, no card
   leak); capability `archives.entities`;
+- similarity search:
+  `POST /api/v1/archives/{archive_id}/similar` (alias `/similarity`; scope
+  `archive.read` even though POST); body `vector` (non-empty finite list,
+  non-zero), `model` (`validate_model_key`, e.g. `clip@1`), optional `k`
+  (default 10, effective capped at 100), optional `min_score` (finite
+  [-1, 1]); uses raw runtime `storage.similar_to(...)` exact search scoped to
+  requested archive id (not session_engine); reserved `hellen.catalog` and
+  missing archives -> 404; invalid payload -> 400; response:
+  `archive_id/hits/items/count/model/k`, hit fields only
+  `id/archive_id/score` (no vector/artifacts/derivation); model and archive
+  scopes isolate hits, same raw id across archives stays unambiguous; capability
+  `archives.similarity`;
 - safe metadata `archives`/`archive_catalog` (enabled, catalog id, card kind,
   scopes, filters/sort fields/operations; no card data/secrets) is exposed in
   `RuntimeInfo`, ready JSON, `/api/v1/capabilities` and `config`; capability

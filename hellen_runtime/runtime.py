@@ -1916,6 +1916,7 @@ class Runtime:
             "archive.entities",
             "archives.catalog",
             "archives.entities",
+            "archives.similarity",
         ]
         if self._shell_sandbox_backend is not None:
             capabilities.extend(
@@ -1971,6 +1972,7 @@ class Runtime:
         self._leases: SessionLeaseManager | None = None
         self._api: RuntimeApi | None = None
         self._archive_engine: ArchiveEngine | None = None
+        self._archive_storage: IStorageEngine | None = None
         self._session_engine: ArchiveEngine | None = None
         self._catalog_engine: ArchiveEngine | None = None
         self._archive_catalog: ArchiveCatalog | None = None
@@ -2016,6 +2018,7 @@ class Runtime:
             catalog_engine=catalog_engine,
         )
         self._archive_catalog = archive_catalog
+        self._archive_storage = session_storage
         self._session_engine = session_engine
         self._catalog_engine = catalog_engine
         archive_engine = session_engine
@@ -2262,6 +2265,7 @@ class Runtime:
                 blob_max_bytes=self._blob_max_bytes,
                 archive_engine=self._archive_engine,
                 archive_catalog=self._archive_catalog,
+                archive_storage=self._archive_storage,
                 archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -2274,6 +2278,7 @@ class Runtime:
             self._leases = None
             self._api = None
             self._archive_engine = None
+            self._archive_storage = None
             self._session_engine = None
             self._catalog_engine = None
             self._archive_catalog = None
@@ -2536,6 +2541,10 @@ class Runtime:
         return self._archive_id
 
     @property
+    def archive_storage(self) -> IStorageEngine | None:
+        return self._archive_storage
+
+    @property
     def archive_engine(self) -> ArchiveEngine | None:
         return self._session_engine
 
@@ -2667,6 +2676,7 @@ class Runtime:
         self._participant_invoker.detach()
         self._leases = None
         self._archive_engine = None
+        self._archive_storage = None
         self._session_engine = None
         self._catalog_engine = None
         self._archive_catalog = None
