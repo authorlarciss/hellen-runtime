@@ -266,7 +266,12 @@ class RuntimeApi:
             if archive_catalog is not None
             else {}
         )
-        self._vector_index_metadata = dict(vector_index_metadata or {})
+        self._vector_index = vector_index
+        self._vector_index_metadata = (
+            vector_index_metadata
+            if isinstance(vector_index_metadata, dict)
+            else dict(vector_index_metadata or {})
+        )
         self._server: asyncio.Server | None = None
         self.port: int | None = None
 
@@ -634,6 +639,37 @@ class RuntimeApi:
                     ),
                 },
             }
+
+        if path == "/api/v1/vector-index/rebuild":
+            if method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_SETTINGS_WRITE)
+            if scope_error is not None:
+                return scope_error
+            if self._vector_index is None:
+                return 409, {
+                    "code": "vector_index_disabled",
+                    "message": "vector index is not enabled",
+                }
+            archive_service = self._archives_service
+            if archive_service is None:
+                return 503, {
+                    "code": "archives_unavailable",
+                    "message": "archive catalog is not configured",
+                }
+            try:
+                metadata, counters = await archive_service.rebuild_vector_index()
+            except ArchiveCatalogApiError as error:
+                return error.http_status, error.to_problem()
+            metadata["path"] = self._vector_index_metadata.get("path")
+            self._vector_index_metadata.clear()
+            self._vector_index_metadata.update(metadata)
+            response: dict[str, object] = {
+                **metadata,
+                **counters,
+                "rebuild": dict(counters),
+            }
+            return 200, response
 
         if path == "/api/v1/invocations":
             if method != "GET":

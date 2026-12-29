@@ -2487,7 +2487,7 @@ class Runtime:
             lsp_server=lsp_server_meta,
             archives=dict(self._archives_metadata),
             archive_catalog=dict(self._archives_metadata),
-            vector_index=dict(self._vector_index_metadata),
+            vector_index=self._vector_index_metadata,
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(

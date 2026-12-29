@@ -461,6 +461,21 @@ PUT    /api/v1/archives/{archive_id}/stats
   response compact safe payload `id/kind/archive_id/rev/deleted/facets/
   updated_at` plus `entity` alias (no provenance); restore rev bumps,
   tombstone remains isolated per archive and persists across reopen;
+- live vector index rebuild:
+  `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
+  archive.write/read/sessions → 403; non-POST 405); rebuilds the configured
+  `SqliteVectorIndex` in place from current storage artifacts via
+  `ArtifactVectorIndexBuilder.build_into(index, archive_id=None,
+  on_error='skip')` so newly added embeddings become visible in
+  `/archives/{id}/similar` without restart; disabled vector index → 409
+  `vector_index_disabled`; rebuild failure/unavailable index → 503
+  `vector_index_unavailable`; invalid configured paths still fail fast at
+  startup with `ValueError`; safe response includes
+  `enabled/path/entries/models/model_keys/archives/backend` plus rebuild
+  counters `rebuilt/scanned/indexed/skipped/skipped_count/warnings/
+  warnings_count` and nested `rebuild`; updates shared
+  `vector_index` metadata in `/capabilities`, `RuntimeInfo`, and runtime
+  properties;
 - optional persistent vector index (`vector_index_path` Runtime arg, env
   `HELLEN_VECTOR_INDEX_PATH`, CLI `--vector-index PATH|none`; default `None` =
   legacy storage-only similarity): when configured, Runtime opens

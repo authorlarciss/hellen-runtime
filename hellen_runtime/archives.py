@@ -39,6 +39,7 @@ from hellen_storage.psi.contracts.alpha import (
     IVectorIndex,
     validate_model_key,
 )
+from hellen_storage.psi.contracts.beta import ArtifactVectorIndexBuilder
 from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
 
 from hellen_runtime.events import RuntimeEventBus
@@ -289,6 +290,53 @@ class ArchiveCatalogService:
     @property
     def vector_index(self) -> IVectorIndex | None:
         return self._vector_index
+
+    async def rebuild_vector_index(self) -> tuple[dict[str, object], dict[str, object]]:
+        index = self._vector_index
+        if index is None:
+            raise ArchiveCatalogApiError(
+                "vector index is not enabled",
+                code="vector_index_disabled",
+                status=409,
+            )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        try:
+            result = await ArtifactVectorIndexBuilder(storage).build_into(
+                index,
+                archive_id=None,
+                on_error="skip",
+            )
+            stats = result.stats
+        except Exception as error:
+            raise ArchiveCatalogApiError(
+                f"vector index rebuild failed: {error}",
+                code="vector_index_unavailable",
+                status=503,
+            ) from error
+        metadata: dict[str, object] = {
+            "enabled": True,
+            "entries": int(stats.count),
+            "models": int(stats.models),
+            "model_keys": list(stats.model_keys),
+            "archives": list(stats.archives),
+            "backend": "sqlite",
+        }
+        counters: dict[str, object] = {
+            "rebuilt": True,
+            "scanned": int(result.scanned),
+            "indexed": int(result.indexed),
+            "skipped": int(result.skipped_count),
+            "skipped_count": int(result.skipped_count),
+            "warnings": len(result.warnings),
+            "warnings_count": len(result.warnings),
+        }
+        return metadata, counters
 
     @staticmethod
     def _event_payload(card: ArchiveCard, rev: int) -> dict[str, object]:
