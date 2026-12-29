@@ -364,6 +364,20 @@ PUT    /api/v1/archives/{archive_id}/stats
   response compact safe payload `id/kind/archive_id/rev/deleted/facets/
   updated_at` plus `entity` alias (no provenance); restore rev bumps,
   tombstone remains isolated per archive and persists across reopen;
+- entity-bound similarity:
+  `POST /api/v1/archives/{archive_id}/similar` (and `/similarity`) accepts
+  either `{"vector": [...], "model": "provider@version"}` or
+  `{"entity_id": "..."}`; entity mode looks up a visible entity in the
+  requested archive, selects its embedding artifact role `embedding` (preferred)
+  or `embedding:*`, reads artifact bytes via storage, derives model key from
+  `DerivedBy` (`plugin@version`), decodes float32 and calls the same
+  `similar_to`; optional `model` must match derived key (`409 model_mismatch`),
+  `exclude_source` defaults to `true` for entity mode (pass `false` for exact
+  parity with vector queries); missing/foreign/deleted entity → 404
+  `entity_not_found`, missing embedding bytes/role → 409 `embedding_missing`,
+  missing derivation → 409 `embedding_model_missing`, binary/nonfinite/zero →
+  400 `invalid_embedding`, dimension mismatch → 400; k/min_score and response
+  hits shape are unchanged;
 - similarity search:
   `POST /api/v1/archives/{archive_id}/similar` (alias `/similarity`; scope
   `archive.read` even though POST); body `vector` (non-empty finite list,

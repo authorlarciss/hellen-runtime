@@ -29,7 +29,7 @@ from hellen_agora.psi.contracts.beta import (
 )
 from hellen_axis.psi.contracts.alpha import EntityId
 from hellen_storage.psi.contracts.alpha import ISimilarityIndex, IStorageEngine, validate_model_key
-from hellen_storage.psi.contracts.iota import facet_to_data
+from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
 
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE
@@ -454,30 +454,19 @@ class ArchiveCatalogService:
                 code="archive_not_found",
                 status=404,
             )
-        allowed = {"vector", "model", "k", "min_score"}
+        has_vector = "vector" in payload
+        has_entity = "entity_id" in payload
+        if has_vector and has_entity:
+            raise ArchiveCatalogApiError("pass either vector or entity_id, not both")
+        if not has_vector and not has_entity:
+            raise ArchiveCatalogApiError("pass vector or entity_id")
+        if has_entity:
+            allowed = {"entity_id", "model", "k", "min_score", "exclude_source"}
+        else:
+            allowed = {"vector", "model", "k", "min_score"}
         unknown = set(payload) - allowed
         if unknown:
             raise ArchiveCatalogApiError(f"unknown archive similarity fields: {sorted(unknown)}")
-        raw_vector = payload.get("vector")
-        if not isinstance(raw_vector, list) or not raw_vector:
-            raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
-        vector: list[float] = []
-        for value in raw_vector:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
-            numeric = float(value)
-            if not math.isfinite(numeric):
-                raise ArchiveCatalogApiError("vector must be a non-empty list of finite numbers")
-            vector.append(numeric)
-        if not any(value != 0.0 for value in vector):
-            raise ArchiveCatalogApiError("vector must be non-zero")
-        raw_model = payload.get("model")
-        if not isinstance(raw_model, str):
-            raise ArchiveCatalogApiError("model must be a non-empty string")
-        try:
-            model = validate_model_key(raw_model)
-        except ValueError as error:
-            raise ArchiveCatalogApiError(str(error)) from error
         raw_k = payload.get("k", 10)
         if isinstance(raw_k, bool) or not isinstance(raw_k, int):
             raise ArchiveCatalogApiError("k must be a positive integer")
@@ -506,10 +495,14 @@ class ArchiveCatalogService:
             clock=catalog_engine.clock,
             archive_id=scope,
         )
+        vector: list[float] | tuple[float, ...]
+        model: str
+        exclude_source = False
+        source_entity_id: str | None = None
         try:
             await scoped.sync_manifests()
-            entities = await scoped.list(include_deleted=True)
-            if not entities:
+            existing_entities = await scoped.list(include_deleted=True)
+            if not existing_entities:
                 card_entry = await self._catalog.get_with_rev(scope)
                 if card_entry is None:
                     raise ArchiveCatalogApiError(
@@ -517,13 +510,148 @@ class ArchiveCatalogService:
                         code="archive_not_found",
                         status=404,
                     )
-            hits = await storage.similar_to(
-                vector,
-                model=model,
-                k=k,
-                min_score=min_score,
-                archive_id=scope,
+            if has_entity:
+                raw_entity_id = payload.get("entity_id")
+                if not isinstance(raw_entity_id, str) or not raw_entity_id.strip():
+                    raise ArchiveCatalogApiError("entity_id must be a non-empty string")
+                if raw_entity_id != raw_entity_id.strip():
+                    raise ArchiveCatalogApiError("entity_id must not have surrounding whitespace")
+                if any(
+                    ord(char) < 0x20 or ord(char) == 0x7F or char.isspace()
+                    for char in raw_entity_id
+                ):
+                    raise ArchiveCatalogApiError(
+                        "entity_id must not contain whitespace/control characters"
+                    )
+                if len(raw_entity_id) > OBJECT_ID_MAX_LENGTH:
+                    raise ArchiveCatalogApiError(
+                        f"entity_id is too long (max {OBJECT_ID_MAX_LENGTH})"
+                    )
+                source_entity_id = raw_entity_id
+                source = await scoped.get(EntityId(source_entity_id))
+                if source is None:
+                    raise ArchiveCatalogApiError(
+                        f"entity {source_entity_id!r} not found in archive {scope!r}",
+                        code="entity_not_found",
+                        status=404,
+                    )
+                embedding_roles = sorted(
+                    role
+                    for role in source.artifacts
+                    if role == "embedding" or role.startswith("embedding:")
+                )
+                if not embedding_roles:
+                    raise ArchiveCatalogApiError(
+                        f"entity {source_entity_id!r} has no embedding artifact",
+                        code="embedding_missing",
+                        status=409,
+                    )
+                role = "embedding" if "embedding" in embedding_roles else embedding_roles[0]
+                reference = source.artifacts[role]
+                artifact = await storage.get_artifact(reference.content_hash)
+                if artifact is None:
+                    raise ArchiveCatalogApiError(
+                        f"embedding artifact for entity {source_entity_id!r} is missing",
+                        code="embedding_missing",
+                        status=409,
+                    )
+                try:
+                    decoded = decode_embedding(artifact.data)
+                except (TypeError, ValueError) as error:
+                    raise ArchiveCatalogApiError(
+                        f"invalid embedding artifact: {error}",
+                        code="invalid_embedding",
+                        status=400,
+                    ) from error
+                if not decoded or not any(value != 0.0 for value in decoded):
+                    raise ArchiveCatalogApiError(
+                        "embedding vector must be non-zero",
+                        code="invalid_embedding",
+                        status=400,
+                    )
+                vector = decoded
+                derived_model = model_key(reference.derived_by)
+                if derived_model is None:
+                    raise ArchiveCatalogApiError(
+                        f"embedding artifact for entity {source_entity_id!r} "
+                        "has no model derivation",
+                        code="embedding_model_missing",
+                        status=409,
+                    )
+                try:
+                    derived_model = validate_model_key(derived_model)
+                except ValueError as error:
+                    raise ArchiveCatalogApiError(
+                        f"invalid embedding model derivation: {error}",
+                        code="embedding_model_missing",
+                        status=409,
+                    ) from error
+                raw_model = payload.get("model")
+                if raw_model is not None:
+                    if not isinstance(raw_model, str):
+                        raise ArchiveCatalogApiError("model must be a non-empty string")
+                    try:
+                        explicit_model = validate_model_key(raw_model)
+                    except ValueError as error:
+                        raise ArchiveCatalogApiError(str(error)) from error
+                    if explicit_model != derived_model:
+                        raise ArchiveCatalogApiError(
+                            f"model filter {explicit_model!r} does not match "
+                            f"embedding model {derived_model!r}",
+                            code="model_mismatch",
+                            status=409,
+                        )
+                    model = explicit_model
+                else:
+                    model = derived_model
+                raw_exclude_source = payload.get("exclude_source", True)
+                if not isinstance(raw_exclude_source, bool):
+                    raise ArchiveCatalogApiError("exclude_source must be a boolean")
+                exclude_source = raw_exclude_source
+            else:
+                raw_vector = payload.get("vector")
+                if not isinstance(raw_vector, list) or not raw_vector:
+                    raise ArchiveCatalogApiError(
+                        "vector must be a non-empty list of finite numbers"
+                    )
+                parsed_vector: list[float] = []
+                for value in raw_vector:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise ArchiveCatalogApiError(
+                            "vector must be a non-empty list of finite numbers"
+                        )
+                    numeric = float(value)
+                    if not math.isfinite(numeric):
+                        raise ArchiveCatalogApiError(
+                            "vector must be a non-empty list of finite numbers"
+                        )
+                    parsed_vector.append(numeric)
+                if not any(value != 0.0 for value in parsed_vector):
+                    raise ArchiveCatalogApiError("vector must be non-zero")
+                vector = parsed_vector
+                raw_model = payload.get("model")
+                if not isinstance(raw_model, str):
+                    raise ArchiveCatalogApiError("model must be a non-empty string")
+                try:
+                    model = validate_model_key(raw_model)
+                except ValueError as error:
+                    raise ArchiveCatalogApiError(str(error)) from error
+            fetch_k = k + 1 if exclude_source else k
+            hits = list(
+                await storage.similar_to(
+                    vector,
+                    model=model,
+                    k=fetch_k,
+                    min_score=min_score,
+                    archive_id=scope,
+                )
             )
+            if exclude_source and source_entity_id is not None:
+                hits = [
+                    hit
+                    for hit in hits
+                    if not (str(hit.id) == source_entity_id and hit.archive_id == scope)
+                ][:k]
         except ArchiveCatalogApiError:
             raise
         except ArchiveCatalogError as error:
