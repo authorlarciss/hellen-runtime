@@ -94,6 +94,7 @@ from hellen_runtime.tokens import (
     SCOPE_SESSIONS_WRITE,
     SCOPE_SETTINGS_READ,
     SCOPE_SETTINGS_WRITE,
+    SCOPE_WORKSPACE_READ,
     ClientToken,
     RuntimeTokenRegistry,
 )
@@ -1378,7 +1379,17 @@ class RuntimeApi:
         body: bytes,
         principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
-        required_scope = SCOPE_SESSIONS_READ if method == "GET" else SCOPE_SESSIONS_WRITE
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[2] != "sessions":
+            return 404, {"code": "not_found"}
+        is_workspace = len(parts) >= 5 and parts[4] == "workspace"
+        required_scope = (
+            SCOPE_WORKSPACE_READ
+            if is_workspace
+            else SCOPE_SESSIONS_READ
+            if method == "GET"
+            else SCOPE_SESSIONS_WRITE
+        )
         scope_error = self._require_scope(principal, required_scope)
         if scope_error is not None:
             return scope_error
@@ -1388,9 +1399,6 @@ class RuntimeApi:
                 "code": "sessions_unavailable",
                 "message": "agent runtime is not configured",
             }
-        parts = [part for part in path.split("/") if part]
-        if len(parts) < 3 or parts[2] != "sessions":
-            return 404, {"code": "not_found"}
         try:
             if len(parts) == 3:
                 if method == "GET":
@@ -1410,6 +1418,22 @@ class RuntimeApi:
                 session = await service.get(session_id)
                 lease = await self._leases.status(session_id)
                 return 200, {**session, "lease": _lease_payload(lease)}
+            if tail and tail[0] == "workspace":
+                if method != "GET":
+                    return 405, {"code": "method_not_allowed"}
+                path_values = query.get("path")
+                requested_path: object = path_values[0] if path_values else None
+                if tail == ["workspace"]:
+                    return 200, await service.workspace_list(
+                        session_id,
+                        path=requested_path,
+                    )
+                if tail == ["workspace", "file"]:
+                    return 200, await service.workspace_file(
+                        session_id,
+                        path=requested_path,
+                    )
+                return 404, {"code": "not_found"}
             if tail == ["lease"]:
                 return await self._route_lease(method, session_id, query, body)
             if tail == ["lease", "heartbeat"]:

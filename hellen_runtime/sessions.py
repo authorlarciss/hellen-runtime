@@ -66,6 +66,11 @@ from hellen_runtime.inbox import (
     inbox_payload,
     item_to_user_input,
 )
+from hellen_runtime.workspace import (
+    WorkspaceError,
+    list_workspace_directory,
+    read_workspace_file,
+)
 
 
 class SessionApiError(Exception):
@@ -664,6 +669,40 @@ class SessionServiceApi:
             "checkpoint": result_payload,
             "compaction": result_payload,
         }
+
+    async def workspace_list(
+        self,
+        session_id: str,
+        *,
+        path: object = None,
+    ) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        try:
+            payload = list_workspace_directory(session.cwd, path)
+        except WorkspaceError as error:
+            raise SessionApiError(
+                str(error),
+                code=error.code,
+                status=error.status,
+            ) from error
+        return {"session_id": session_id, **payload}
+
+    async def workspace_file(
+        self,
+        session_id: str,
+        *,
+        path: object = None,
+    ) -> dict[str, object]:
+        session = await self._runtime.sessions.session(SessionId(session_id))
+        try:
+            payload = read_workspace_file(session.cwd, path)
+        except WorkspaceError as error:
+            raise SessionApiError(
+                str(error),
+                code=error.code,
+                status=error.status,
+            ) from error
+        return {"session_id": session_id, **payload}
 
     @staticmethod
     def _note_visible(note: Note, owner: DynOwner | None) -> bool:

@@ -202,6 +202,36 @@ GET  /api/v1/sessions/{id}/compactions/{checkpoint_id}[?owner=...]
   `sealed`, `turn_ids`, `tip`, `source_hash` (no compaction text); SSE clients
   receive it on `/api/v1/events`; failed POST emits no event.
 
+## Editor workspace API (read-only)
+
+Session-scoped read-only filesystem endpoints for Editor mode:
+
+```text
+GET /api/v1/sessions/{session_id}/workspace[?path=subdir]
+GET /api/v1/sessions/{session_id}/workspace/file?path=relative/file.txt
+```
+
+- scope: dedicated `workspace.read` (`SCOPE_WORKSPACE_READ` in `ALL_SCOPES`;
+  `sessions.read`/`sessions.write` do not grant access → 403; master token has
+  all scopes); capabilities include `workspace`/`workspace.read`;
+- workspace root = session `cwd`; root must be an existing absolute directory
+  (`400 workspace_root_invalid` otherwise); endpoints are GET-only (other
+  methods 405);
+- list response: `session_id`, `root`, relative `path` (`.` for root),
+  `entries` (`name`, `type`: `file|dir|symlink|other`, `size` bytes or null,
+  `readable`), `count`; entries sorted by name; filesystem contents are never
+  included in listing;
+- file response: `session_id`, `root`, relative `path`, `size`, `encoding`
+  (`utf-8`), `content`/`text`; safe payload without env secrets;
+- security: lexical traversal (`..`), absolute paths, backslashes, control
+  chars, missing paths (404 `path_not_found`), symlink escape outside root
+  (`400 invalid_path`), directories/non-regular files (`400 not_a_file`),
+  binary/non-UTF-8/NUL files (`415 binary_file`), files above 1 MiB
+  (`413 file_too_large`), unreadable files (`403 permission_denied`);
+  symlinks resolving inside root remain readable; read-only (no writes);
+- missing session -> 404 `session_not_found`; filesystem state is read from
+  disk so changes are visible after reopen.
+
 ## Private memory notes
 
 Runtime exposes harness private memory notes over HTTP:
