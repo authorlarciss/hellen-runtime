@@ -189,7 +189,7 @@ async def test_import_creates_card_from_source_metadata_event_and_reopen(
             assert card["icon"] == "folder"
             assert card["color"] == "#123456"
             assert card["status"] == "active"
-            assert card["object_count"] == 0
+            assert card["object_count"] == 1
             assert card["storage_bytes"] == 0
             assert card["rev"] >= 1
             assert card["created_at"] != "2020-01-01T00:00:00Z"
@@ -203,7 +203,7 @@ async def test_import_creates_card_from_source_metadata_event_and_reopen(
             assert event.data["owner"] == "alice"
             assert event.data["favorite"] is True
             assert event.data["rev"] == card["rev"]
-            assert event.data["object_count"] == 0
+            assert event.data["object_count"] == 1
             assert event.data["storage_bytes"] == 0
         finally:
             await _unsubscribe(runtime, subscription)
@@ -292,7 +292,7 @@ async def test_import_card_fallback_metadata_failed_import_no_card_and_duplicate
         assert card["icon"] is None
         assert card["color"] is None
         assert card["status"] == "active"
-        assert card["object_count"] == 0
+        assert card["object_count"] == 1
         assert card["storage_bytes"] == 0
         status, fetched = _request(base + "/dst-fallback", token=reader)
         assert status == 200

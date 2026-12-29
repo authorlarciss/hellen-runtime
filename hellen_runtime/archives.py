@@ -40,7 +40,12 @@ from hellen_storage.psi.contracts.alpha import (
     validate_model_key,
 )
 from hellen_storage.psi.contracts.beta import ArtifactVectorIndexBuilder
-from hellen_storage.psi.contracts.iota import decode_embedding, facet_to_data, model_key
+from hellen_storage.psi.contracts.iota import (
+    EMBEDDING_MEDIA_TYPE,
+    decode_embedding,
+    facet_to_data,
+    model_key,
+)
 
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.tokens import SCOPE_ARCHIVE_READ, SCOPE_ARCHIVE_WRITE, ClientToken
@@ -106,6 +111,7 @@ _SORT_FIELDS = (
 _FILTERS = ("owner", "status", "favorite", "type", "title")
 MAX_SIMILAR_K = 100
 MAX_QUERY_LIMIT = 200
+EMBEDDING_MEDIA_TYPE_PREFIX = "application/vnd.hellen.axis.embedding+"
 
 
 class ArchiveCatalogApiError(Exception):
@@ -840,6 +846,33 @@ class ArchiveCatalogService:
             "include_deleted": include_deleted,
         }
 
+    @staticmethod
+    def _is_embedding_media_type(media_type: object) -> bool:
+        if not isinstance(media_type, str):
+            return False
+        return media_type == EMBEDDING_MEDIA_TYPE or media_type.startswith(
+            EMBEDDING_MEDIA_TYPE_PREFIX
+        )
+
+    async def _derived_stats(
+        self,
+        storage: IStorageEngine,
+        entities: list[Any],
+    ) -> tuple[int, int]:
+        active_entities = [entity for entity in entities if entity.deleted_at is None]
+        object_count = len(active_entities)
+        unique_refs: dict[str, Any] = {}
+        for entity in active_entities:
+            for reference in entity.artifacts.values():
+                unique_refs[str(reference.content_hash)] = reference
+        storage_bytes = 0
+        for content_hash in sorted(unique_refs):
+            artifact = await storage.get_artifact(content_hash)
+            if artifact is None:
+                continue
+            storage_bytes += artifact.size
+        return object_count, storage_bytes
+
     async def _search_vector_index(
         self,
         *,
@@ -1028,10 +1061,24 @@ class ArchiveCatalogService:
                     )
                 role = "embedding" if "embedding" in embedding_roles else embedding_roles[0]
                 reference = source.artifacts[role]
+                if not self._is_embedding_media_type(reference.media_type):
+                    raise ArchiveCatalogApiError(
+                        f"embedding artifact for entity {source_entity_id!r} "
+                        f"has non-embedding media type {reference.media_type!r}",
+                        code="embedding_missing",
+                        status=409,
+                    )
                 artifact = await storage.get_artifact(reference.content_hash)
                 if artifact is None:
                     raise ArchiveCatalogApiError(
                         f"embedding artifact for entity {source_entity_id!r} is missing",
+                        code="embedding_missing",
+                        status=409,
+                    )
+                if not self._is_embedding_media_type(artifact.media_type):
+                    raise ArchiveCatalogApiError(
+                        f"embedding artifact for entity {source_entity_id!r} "
+                        f"has non-embedding stored media type {artifact.media_type!r}",
                         code="embedding_missing",
                         status=409,
                     )
@@ -1447,18 +1494,11 @@ class ArchiveCatalogService:
                 code="archive_empty",
                 status=409,
             )
-        object_count = len(active_entities)
-        unique_refs: dict[str, object] = {}
-        for entity in active_entities:
-            for reference in entity.artifacts.values():
-                unique_refs[str(reference.content_hash)] = reference
-        storage_bytes = 0
         try:
-            for content_hash in sorted(unique_refs):
-                artifact = await storage.get_artifact(content_hash)
-                if artifact is None:
-                    continue
-                storage_bytes += artifact.size
+            object_count, storage_bytes = await self._derived_stats(
+                storage,
+                active_entities,
+            )
         except (TypeError, ValueError) as error:
             raise ArchiveCatalogApiError(str(error)) from error
         try:
@@ -1627,11 +1667,17 @@ class ArchiveCatalogService:
         try:
             source_entry = await self._catalog.get_with_rev(result.source_archive_id)
             source_card = source_entry[0] if source_entry is not None else None
+            object_count, storage_bytes = await self._derived_stats(
+                storage,
+                list(result.entities),
+            )
             card_fields = self._import_card_fields(
                 target=target,
                 source_card=source_card,
                 owner=owner,
                 now=now,
+                object_count=object_count,
+                storage_bytes=storage_bytes,
             )
             card = await self._catalog.create(**card_fields)
             rev = await self._rev_for(str(card.archive_id))
@@ -1678,6 +1724,8 @@ class ArchiveCatalogService:
         source_card: ArchiveCard | None,
         owner: str,
         now: datetime,
+        object_count: int,
+        storage_bytes: int,
     ) -> dict[str, Any]:
         if source_card is not None:
             return {
@@ -1694,8 +1742,8 @@ class ArchiveCatalogService:
                 "status": "active",
                 "created_at": now,
                 "updated_at": now,
-                "object_count": 0,
-                "storage_bytes": 0,
+                "object_count": object_count,
+                "storage_bytes": storage_bytes,
             }
         return {
             "archive_id": target,
@@ -1711,8 +1759,8 @@ class ArchiveCatalogService:
             "status": "active",
             "created_at": now,
             "updated_at": now,
-            "object_count": 0,
-            "storage_bytes": 0,
+            "object_count": object_count,
+            "storage_bytes": storage_bytes,
         }
 
     async def _rollback_import(

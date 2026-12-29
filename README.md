@@ -540,7 +540,11 @@ PUT    /api/v1/archives/{archive_id}/stats
   metadata copied from source card when present (title/description/
   primary_type_id/type_version/owner/tags/favorite/icon/color), otherwise
   fallback title=target id, primary_type_id=`hellen.session`, owner=principal,
-  status=active, created_at/updated_at=now, stats 0/0; if import fails no card
+  status=active, created_at/updated_at=now; card derived stats are computed
+  from imported target entities using refresh semantics (object_count = active
+  imported entities; storage_bytes = sum of unique artifact ref sizes of those
+  active entities via storage.get_artifact, missing artifacts skipped) instead
+  of hardcoded 0/0; if import fails no card
   remains; card-create conflict (e.g. target card already exists or duplicate
   empty import) rolls back imported target entities/new artifacts/schema and
   returns 409 `archive_conflict`; target reserved/missing archive rules
