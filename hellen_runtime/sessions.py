@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Mapping
 from contextvars import Token
@@ -1783,81 +1784,109 @@ class SessionServiceApi:
         run_id = self._begin_inbox_run(session_id, participant_id)
         acked = False
         delivery_queue = source.bind_delivery_queue(session_id) if source is not None else None
+        runtime_stream = self._runtime.stream(
+            SessionId(session_id),
+            text,
+            actor=Actor.USER,
+            approval_id=approval_id,
+            blocks=blocks,
+            attachments=attachments,
+            tool_loop=loop,
+            participant_id=participant_id,
+            exchange_id=exchange_id,
+        )
         try:
-            async for event in self._runtime.stream(
-                SessionId(session_id),
-                text,
-                actor=Actor.USER,
-                approval_id=approval_id,
-                blocks=blocks,
-                attachments=attachments,
-                tool_loop=loop,
-                participant_id=participant_id,
-                exchange_id=exchange_id,
-            ):
-                if delivery_queue is not None:
-                    for delivered_batch in _drain_delivery_queue(delivery_queue):
-                        for delivered_item in delivered_batch:
-                            yield UserInputStreamEvent(
-                                item_to_user_input(delivered_item),
-                                item=delivered_item,
-                            )
-                if event.kind is StreamKind.DONE and event.turn is not None:
-                    final_turn = event.turn
-                    if not acked and run_id is not None:
-                        archived_steps = await self._runtime.steps(
-                            SessionId(session_id),
-                            turn_id=final_turn.id,
-                        )
-                        await self._ack_inbox_steps(session_id, run_id, archived_steps)
-                        acked = True
-                if (
-                    event.kind is StreamKind.TOOL_CALL
-                    and event.tool_call is not None
-                    and generator_enabled
-                    and event.tool_call.description is None
-                ):
-                    # Harness generates the description after tool execution.
-                    # Hold this event until then so stream payloads and persisted
-                    # ToolStep carry the same generator description/source.
-                    pending_tool_calls.append(event)
-                    continue
-                if (
-                    event.kind is StreamKind.TOOL_RESULT
-                    and event.tool_call is not None
-                    and pending_tool_calls
-                ):
-                    matched_index = next(
-                        (
-                            index
-                            for index, pending in enumerate(pending_tool_calls)
-                            if pending.tool_call is not None
-                            and pending.tool_call.id == event.tool_call.id
-                        ),
-                        0,
-                    )
-                    yield pending_tool_calls.pop(matched_index)
-                elif pending_tool_calls:
-                    for pending in pending_tool_calls:
-                        yield pending
-                    pending_tool_calls.clear()
-                if (
-                    event.kind is StreamKind.ERROR
-                    and event.approval_id is not None
-                    and event.stop_reason == "approval_required"
-                ):
-                    await self._emit(
-                        "approval.created",
-                        {"approval_id": event.approval_id, "session_id": session_id},
-                    )
-                yield event
-            if delivery_queue is not None:
-                for delivered_batch in _drain_delivery_queue(delivery_queue):
-                    for delivered_item in delivered_batch:
-                        yield UserInputStreamEvent(
-                            item_to_user_input(delivered_item),
-                            item=delivered_item,
-                        )
+            stream_done = False
+            while not stream_done:
+                emitted: list[StreamEvent | UserInputStreamEvent] = []
+                context_token = self._bind_inbox_run_context(
+                    session_id,
+                    participant_id,
+                    run_id,
+                )
+                try:
+                    try:
+                        event = await runtime_stream.__anext__()
+                    except StopAsyncIteration:
+                        stream_done = True
+                        if delivery_queue is not None:
+                            for delivered_batch in _drain_delivery_queue(delivery_queue):
+                                for delivered_item in delivered_batch:
+                                    emitted.append(
+                                        UserInputStreamEvent(
+                                            item_to_user_input(delivered_item),
+                                            item=delivered_item,
+                                        )
+                                    )
+                    else:
+                        if delivery_queue is not None:
+                            for delivered_batch in _drain_delivery_queue(delivery_queue):
+                                for delivered_item in delivered_batch:
+                                    emitted.append(
+                                        UserInputStreamEvent(
+                                            item_to_user_input(delivered_item),
+                                            item=delivered_item,
+                                        )
+                                    )
+                        if event.kind is StreamKind.DONE and event.turn is not None:
+                            final_turn = event.turn
+                            if not acked and run_id is not None:
+                                archived_steps = await self._runtime.steps(
+                                    SessionId(session_id),
+                                    turn_id=final_turn.id,
+                                )
+                                await self._ack_inbox_steps(
+                                    session_id,
+                                    run_id,
+                                    archived_steps,
+                                )
+                                acked = True
+                        hold_event = False
+                        if (
+                            event.kind is StreamKind.TOOL_CALL
+                            and event.tool_call is not None
+                            and generator_enabled
+                            and event.tool_call.description is None
+                        ):
+                            # Harness generates the description after tool execution.
+                            # Hold this event until then so stream payloads and persisted
+                            # ToolStep carry the same generator description/source.
+                            pending_tool_calls.append(event)
+                            hold_event = True
+                        if not hold_event:
+                            if (
+                                event.kind is StreamKind.TOOL_RESULT
+                                and event.tool_call is not None
+                                and pending_tool_calls
+                            ):
+                                matched_index = next(
+                                    (
+                                        index
+                                        for index, pending in enumerate(pending_tool_calls)
+                                        if pending.tool_call is not None
+                                        and pending.tool_call.id == event.tool_call.id
+                                    ),
+                                    0,
+                                )
+                                emitted.append(pending_tool_calls.pop(matched_index))
+                            elif pending_tool_calls:
+                                emitted.extend(pending_tool_calls)
+                                pending_tool_calls.clear()
+                            if (
+                                event.kind is StreamKind.ERROR
+                                and event.approval_id is not None
+                                and event.stop_reason == "approval_required"
+                            ):
+                                await self._emit(
+                                    "approval.created",
+                                    {"approval_id": event.approval_id, "session_id": session_id},
+                                )
+                            emitted.append(event)
+                finally:
+                    if context_token is not None:
+                        current_run_context.reset(context_token)
+                for emitted_event in emitted:
+                    yield emitted_event
         except ApprovalRequiredError as error:
             await self._emit(
                 "approval.created",
@@ -1865,6 +1894,10 @@ class SessionServiceApi:
             )
             raise
         finally:
+            close_stream = getattr(runtime_stream, "aclose", None)
+            if callable(close_stream):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await close_stream()
             if source is not None and delivery_queue is not None:
                 source.unbind_delivery_queue(session_id, delivery_queue)
             if run_id is not None and not acked:

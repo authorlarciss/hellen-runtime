@@ -765,9 +765,11 @@ parallel participant-lane scheduler (`ParticipantInvocationService`):
   `from_id/chain/hop/parent/root` from the current task context (not
   no-arg active lane selection); `InboxInputSource.pending_inputs` prefers
   matching-session current context and otherwise falls back to
-  `active(session_id)`; session send/regenerate bind their tracker context
-  so existing default/participant chat behavior is unchanged (stream keeps
-  tracker fallback);
+  `active(session_id)`; session send/regenerate bind their tracker context,
+  and `SessionServiceApi.stream` binds the tracker context per async-generator
+  iteration (reset before each yield/finally, safe for early close/cancel),
+  so nested `agent.invoke` and targeted inbox in stream participant lanes see
+  the right context while default/legacy stream behavior is unchanged;
 - scheduler tracks active invocation tasks per session/participant lane via
   `InboxRunTracker`: each queued invocation attempts
   `try_begin(session_id, target_participant_id)`; different participant lanes
