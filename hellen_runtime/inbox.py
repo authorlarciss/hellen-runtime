@@ -10,7 +10,7 @@ import threading
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -288,6 +288,44 @@ class InboxRunContext:
     chain: tuple[str, ...] = ()
     parent_invocation_id: str | None = None
     root_invocation_id: str | None = None
+    session_id: str | None = None
+
+
+_CURRENT_RUN_CONTEXT: ContextVar[InboxRunContext | None] = ContextVar(
+    "hellen_current_run_context",
+    default=None,
+)
+
+
+class _CurrentRunContextApi:
+    """ContextVar accessors for task-scoped active run context."""
+
+    def bind(self, context: InboxRunContext) -> Token[InboxRunContext | None]:
+        return _CURRENT_RUN_CONTEXT.set(context)
+
+    def reset(self, token: Token[InboxRunContext | None]) -> None:
+        _CURRENT_RUN_CONTEXT.reset(token)
+
+    def get(self) -> InboxRunContext | None:
+        return _CURRENT_RUN_CONTEXT.get()
+
+    def __call__(self) -> InboxRunContext | None:
+        return self.get()
+
+
+current_run_context = _CurrentRunContextApi()
+
+
+def bind_current_run_context(context: InboxRunContext) -> Token[InboxRunContext | None]:
+    return current_run_context.bind(context)
+
+
+def reset_current_run_context(token: Token[InboxRunContext | None]) -> None:
+    current_run_context.reset(token)
+
+
+def get_current_run_context() -> InboxRunContext | None:
+    return current_run_context.get()
 
 
 class InboxRunTracker:
@@ -317,6 +355,7 @@ class InboxRunTracker:
         root_invocation_id: str | None = None,
     ) -> str:
         context = self._make_context(
+            session_id=session_id,
             participant_id=participant_id,
             invocation_id=invocation_id,
             hop=hop,
@@ -349,6 +388,7 @@ class InboxRunTracker:
         root_invocation_id: str | None = None,
     ) -> str | None:
         context = self._make_context(
+            session_id=session_id,
             participant_id=participant_id,
             invocation_id=invocation_id,
             hop=hop,
@@ -373,6 +413,7 @@ class InboxRunTracker:
     @staticmethod
     def _make_context(
         *,
+        session_id: str,
         participant_id: str | None,
         invocation_id: str | None,
         hop: int,
@@ -391,6 +432,7 @@ class InboxRunTracker:
             chain=resolved_chain,
             parent_invocation_id=parent_invocation_id,
             root_invocation_id=root_invocation_id,
+            session_id=session_id,
         )
 
     def end(self, session_id: str, run_id: str) -> None:
@@ -978,12 +1020,18 @@ class InboxInputSource:
         session_id = self._session_id(request, context)
         if session_id is None:
             return ()
-        run_id = self._tracker.active(session_id)
-        if run_id is None:
-            # No active run: queued items must wait for an explicit next
-            # top-level user Turn/Exchange (ADR-0011), never a silent injection.
-            return ()
-        active_participant = self._tracker.active_participant(session_id)
+        current_context = current_run_context.get()
+        run_id: str | None
+        if current_context is not None and current_context.session_id == session_id:
+            run_id = current_context.run_id
+            active_participant = current_context.participant_id
+        else:
+            run_id = self._tracker.active(session_id)
+            if run_id is None:
+                # No active run: queued items must wait for an explicit next
+                # top-level user Turn/Exchange (ADR-0011), never a silent injection.
+                return ()
+            active_participant = self._tracker.active_participant(session_id)
         items = self._store.claim_pending(
             session_id,
             run_id=run_id,
@@ -1087,8 +1135,12 @@ __all__ = [
     "InboxStatus",
     "InboxStore",
     "InboxStoreError",
+    "bind_current_run_context",
     "bind_delivery_queue",
+    "current_run_context",
+    "get_current_run_context",
     "inbox_payload",
     "item_to_user_input",
+    "reset_current_run_context",
     "reset_delivery_queue",
 ]

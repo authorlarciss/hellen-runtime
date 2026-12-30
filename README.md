@@ -756,6 +756,18 @@ parallel participant-lane scheduler (`ParticipantInvocationService`):
   before `mark_completed` recovers as completed from existing user/agent
   turns without duplicating shared timeline; a partial exchange (user turn
   only) fails as `invocation_partial_exchange` instead of duplicating;
+- task-scoped current run context (`current_run_context.bind/reset/get`,
+  `bind_current_run_context`/`reset_current_run_context`/
+  `get_current_run_context`) carries `InboxRunContext` with
+  `session_id/participant_id/run_id/invocation_id/hop/chain/parent/root`;
+  invocation tasks bind their marked invocation context around
+  `agent.send` and reset in `finally`; nested `invoke()` derives
+  `from_id/chain/hop/parent/root` from the current task context (not
+  no-arg active lane selection); `InboxInputSource.pending_inputs` prefers
+  matching-session current context and otherwise falls back to
+  `active(session_id)`; session send/regenerate bind their tracker context
+  so existing default/participant chat behavior is unchanged (stream keeps
+  tracker fallback);
 - scheduler tracks active invocation tasks per session/participant lane via
   `InboxRunTracker`: each queued invocation attempts
   `try_begin(session_id, target_participant_id)`; different participant lanes

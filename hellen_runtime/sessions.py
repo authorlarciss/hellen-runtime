@@ -6,6 +6,7 @@ import asyncio
 import builtins
 import json
 from collections.abc import AsyncGenerator, Mapping
+from contextvars import Token
 from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
@@ -60,9 +61,11 @@ from hellen_runtime.inbox import (
     InboxInputSource,
     InboxItem,
     InboxNotFoundError,
+    InboxRunContext,
     InboxRunTracker,
     InboxStatus,
     InboxStore,
+    current_run_context,
     inbox_payload,
     item_to_user_input,
 )
@@ -1362,6 +1365,19 @@ class SessionServiceApi:
             )
         return run_id
 
+    def _bind_inbox_run_context(
+        self,
+        session_id: str,
+        participant_id: str | None,
+        run_id: str | None,
+    ) -> Token[InboxRunContext | None] | None:
+        if run_id is None or self._inbox_tracker is None:
+            return None
+        context = self._inbox_tracker.active_context(session_id, participant_id)
+        if context is None:
+            return None
+        return current_run_context.bind(context)
+
     def _end_inbox_run(self, session_id: str, run_id: str | None) -> None:
         if self._inbox_tracker is not None and run_id is not None:
             self._inbox_tracker.end(session_id, run_id)
@@ -1908,6 +1924,7 @@ class SessionServiceApi:
         if exchange_id is not None and participant_id is None:
             raise SessionApiError("exchange_id requires participant_id")
         run_id = self._begin_inbox_run(session_id, participant_id)
+        context_token = self._bind_inbox_run_context(session_id, participant_id, run_id)
         try:
             try:
                 result = await self._runtime.regenerate(
@@ -1934,7 +1951,11 @@ class SessionServiceApi:
             self._release_inbox_run(session_id, run_id)
             raise
         finally:
-            self._end_inbox_run(session_id, run_id)
+            try:
+                if context_token is not None:
+                    current_run_context.reset(context_token)
+            finally:
+                self._end_inbox_run(session_id, run_id)
         await self._emit(
             "session.message_sent",
             {
@@ -1960,6 +1981,7 @@ class SessionServiceApi:
             raise SessionApiError("exchange_id requires participant_id")
         await self._reconcile_inbox(session_id)
         run_id = self._begin_inbox_run(session_id, participant_id)
+        context_token = self._bind_inbox_run_context(session_id, participant_id, run_id)
         try:
             try:
                 result = await self._runtime.send(
@@ -1988,7 +2010,11 @@ class SessionServiceApi:
             self._release_inbox_run(session_id, run_id)
             raise
         finally:
-            self._end_inbox_run(session_id, run_id)
+            try:
+                if context_token is not None:
+                    current_run_context.reset(context_token)
+            finally:
+                self._end_inbox_run(session_id, run_id)
         await self._emit(
             "session.message_sent",
             {

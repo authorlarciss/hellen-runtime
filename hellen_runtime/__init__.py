@@ -31,10 +31,15 @@ from hellen_runtime.inbox import InboxError as InboxError
 from hellen_runtime.inbox import InboxInputSource as InboxInputSource
 from hellen_runtime.inbox import InboxItem as InboxItem
 from hellen_runtime.inbox import InboxNotFoundError as InboxNotFoundError
+from hellen_runtime.inbox import InboxRunContext as InboxRunContext
 from hellen_runtime.inbox import InboxRunTracker as InboxRunTracker
 from hellen_runtime.inbox import InboxStatus as InboxStatus
 from hellen_runtime.inbox import InboxStore as InboxStore
 from hellen_runtime.inbox import InboxStoreError as InboxStoreError
+from hellen_runtime.inbox import bind_current_run_context as bind_current_run_context
+from hellen_runtime.inbox import current_run_context as current_run_context
+from hellen_runtime.inbox import get_current_run_context as get_current_run_context
+from hellen_runtime.inbox import reset_current_run_context as reset_current_run_context
 from hellen_runtime.invocations import InvocationRecord as InvocationRecord
 from hellen_runtime.invocations import InvocationStatus as InvocationStatus
 from hellen_runtime.invocations import InvocationStore as InvocationStore
@@ -133,10 +138,15 @@ __all__ = [
     "InboxInputSource",
     "InboxItem",
     "InboxNotFoundError",
+    "InboxRunContext",
     "InboxRunTracker",
     "InboxStatus",
     "InboxStore",
     "InboxStoreError",
+    "bind_current_run_context",
+    "current_run_context",
+    "get_current_run_context",
+    "reset_current_run_context",
     "InvocationRecord",
     "InvocationStatus",
     "InvocationStore",

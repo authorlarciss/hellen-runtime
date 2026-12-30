@@ -32,7 +32,7 @@ from hellen_harness.psi.contracts.alpha import (
 from hellen_harness.psi.core import AgentRuntime
 
 from hellen_runtime.events import RuntimeEventBus
-from hellen_runtime.inbox import InboxRunTracker
+from hellen_runtime.inbox import InboxRunContext, InboxRunTracker, current_run_context
 
 try:  # POSIX advisory file lock for cross-process queue mutations.
     import fcntl
@@ -575,7 +575,9 @@ class ParticipantInvocationService:
             await agent.sessions.session(SessionId(session_id))
         except (SessionNotFoundError, UnknownSessionError) as error:
             return self._reject(invocation, "session_not_found", str(error))
-        context = self._tracker.active_context(session_id)
+        context = current_run_context.get()
+        if context is not None and context.session_id not in {None, session_id}:
+            context = None
         from_id = invocation.from_participant_id or (
             context.participant_id if context is not None else None
         )
@@ -771,6 +773,17 @@ class ParticipantInvocationService:
         marked: InvocationRecord,
         run_id: str,
     ) -> None:
+        task_context = InboxRunContext(
+            run_id=run_id,
+            participant_id=marked.target_participant_id,
+            invocation_id=marked.invocation_id,
+            hop=marked.hop,
+            chain=marked.chain,
+            parent_invocation_id=marked.parent_invocation_id,
+            root_invocation_id=marked.root_invocation_id,
+            session_id=marked.session_id,
+        )
+        context_token = current_run_context.bind(task_context)
         try:
             await self._emit(
                 "session.participant.invocation.started",
@@ -845,6 +858,7 @@ class ParticipantInvocationService:
                 str(code) if isinstance(code, str) and code else "invocation_failed",
             )
         finally:
+            current_run_context.reset(context_token)
             self._tracker.end(marked.session_id, run_id)
             self._notify()
 
