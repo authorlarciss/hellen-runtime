@@ -291,11 +291,19 @@ class InboxRunContext:
 
 
 class InboxRunTracker:
-    """Tracks the single active agent run per session for inbox targeting."""
+    """Tracks active agent runs per session and optional participant lanes.
+
+    ``participant_id=None`` is the default session-level lane. It conflicts
+    with any active participant lane, while different explicit participant
+    lanes may coexist. ``active(session_id)`` / no-arg ``active_context`` and
+    ``active_participant`` preserve legacy default-lane behavior: the default
+    lane wins when active, otherwise the lexicographically first active
+    participant lane is selected deterministically.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: dict[str, InboxRunContext] = {}
+        self._active: dict[str, dict[str | None, InboxRunContext]] = {}
 
     def begin(
         self,
@@ -317,7 +325,16 @@ class InboxRunTracker:
             root_invocation_id=root_invocation_id,
         )
         with self._lock:
-            self._active[session_id] = context
+            lanes = self._active.setdefault(session_id, {})
+            if participant_id is None:
+                # Default lane replaces all lanes to keep default-vs-lane exclusivity.
+                lanes.clear()
+                lanes[None] = context
+            else:
+                # A participant lane replaces the conflicting default lane, but
+                # preserves other participant lanes.
+                lanes.pop(None, None)
+                lanes[participant_id] = context
         return context.run_id
 
     def try_begin(
@@ -340,9 +357,17 @@ class InboxRunTracker:
             root_invocation_id=root_invocation_id,
         )
         with self._lock:
-            if session_id in self._active:
-                return None
-            self._active[session_id] = context
+            lanes = self._active.get(session_id)
+            if lanes:
+                if participant_id is None:
+                    # Default lane conflicts with any active lane.
+                    return None
+                if None in lanes or participant_id in lanes:
+                    # Default lane or the same participant lane is busy.
+                    return None
+                lanes[participant_id] = context
+            else:
+                self._active[session_id] = {participant_id: context}
             return context.run_id
 
     @staticmethod
@@ -370,23 +395,72 @@ class InboxRunTracker:
 
     def end(self, session_id: str, run_id: str) -> None:
         with self._lock:
-            current = self._active.get(session_id)
-            if current is not None and current.run_id == run_id:
+            lanes = self._active.get(session_id)
+            if not lanes:
+                return
+            for lane in list(lanes):
+                if lanes[lane].run_id == run_id:
+                    lanes.pop(lane, None)
+                    break
+            if not lanes:
                 self._active.pop(session_id, None)
+
+    def _selected_context_locked(self, session_id: str) -> InboxRunContext | None:
+        lanes = self._active.get(session_id)
+        if not lanes:
+            return None
+        default = lanes.get(None)
+        if default is not None:
+            return default
+        participant_keys = sorted(key for key in lanes if key is not None)
+        if not participant_keys:
+            return None
+        return lanes.get(participant_keys[0])
 
     def active(self, session_id: str) -> str | None:
         with self._lock:
-            current = self._active.get(session_id)
+            current = self._selected_context_locked(session_id)
             return None if current is None else current.run_id
 
-    def active_participant(self, session_id: str) -> str | None:
+    def active_for(
+        self,
+        session_id: str,
+        participant_id: str | None,
+    ) -> str | None:
         with self._lock:
-            current = self._active.get(session_id)
+            lanes = self._active.get(session_id)
+            if not lanes:
+                return None
+            current = lanes.get(participant_id)
+            return None if current is None else current.run_id
+
+    def active_participant(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+    ) -> str | None:
+        with self._lock:
+            lanes = self._active.get(session_id)
+            if not lanes:
+                return None
+            if participant_id is not None:
+                current = lanes.get(participant_id)
+                return None if current is None else current.participant_id
+            current = self._selected_context_locked(session_id)
             return None if current is None else current.participant_id
 
-    def active_context(self, session_id: str) -> InboxRunContext | None:
+    def active_context(
+        self,
+        session_id: str,
+        participant_id: str | None = None,
+    ) -> InboxRunContext | None:
         with self._lock:
-            return self._active.get(session_id)
+            lanes = self._active.get(session_id)
+            if not lanes:
+                return None
+            if participant_id is not None:
+                return lanes.get(participant_id)
+            return self._selected_context_locked(session_id)
 
 
 class InboxStore:
