@@ -735,7 +735,7 @@ Config fields: `command` (required; string or argv list), `args`, `env`, `cwd`,
 ## Agent invocation (`agent.invoke`)
 
 Runtime wires the harness `agent.invoke` tool to a durable invocation queue and
-sequential scheduler (`ParticipantInvocationService`):
+parallel participant-lane scheduler (`ParticipantInvocationService`):
 
 - invoker validates target participant is an active agent, optional from
   participant is active agent in the same session, and session exists;
@@ -756,10 +756,17 @@ sequential scheduler (`ParticipantInvocationService`):
   before `mark_completed` recovers as completed from existing user/agent
   turns without duplicating shared timeline; a partial exchange (user turn
   only) fails as `invocation_partial_exchange` instead of duplicating;
-- scheduler runs one active run per session at a time, waits for the current
-  run to finish, then starts the target participant run through public
-  harness `AgentRuntime.send`, preserving shared timeline response, and
-  stores invocation/from/target/hop metadata + turn/exchange ids;
+- scheduler tracks active invocation tasks per session/participant lane via
+  `InboxRunTracker`: each queued invocation attempts
+  `try_begin(session_id, target_participant_id)`; different participant lanes
+  run concurrently in separate tasks, the same participant lane is
+  sequential, and default session-level lane (`participant_id=None`) conflicts
+  with any participant lane until released; tasks are not awaited inside the
+  scheduler loop (invocation runs via public harness `AgentRuntime.send`,
+  preserving shared timeline response and storing invocation/from/target/hop
+  metadata + turn/exchange ids); active tasks are tracked and `stop()`
+  cancels/awaits them, marks running invocations failed with
+  `invocation_cancelled`, and always ends the lane run_id in `finally`;
 - `running` items are requeued on Runtime reopen (crash recovery); max hops
   uses separate `Runtime(max_invocation_hops=...)` setting, falling back to
   `max_agent_depth` (default cap 4);

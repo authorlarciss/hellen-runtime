@@ -464,7 +464,7 @@ def _json_safe(value: object, *, depth: int = 0) -> object:
 
 
 class ParticipantInvocationService:
-    """Runtime ParticipantInvoker + sequential target-run scheduler."""
+    """Runtime ParticipantInvoker + parallel participant-lane scheduler."""
 
     def __init__(
         self,
@@ -482,6 +482,7 @@ class ParticipantInvocationService:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._agent: AgentRuntime | None = None
         self._task: asyncio.Task[None] | None = None
+        self._tasks: dict[asyncio.Task[None], tuple[str, str, str]] = {}
         self._wake: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closing = False
@@ -514,6 +515,30 @@ class ParticipantInvocationService:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        active = tuple(self._tasks.items())
+        for active_task, _ in active:
+            if not active_task.done():
+                active_task.cancel()
+        if active:
+            await asyncio.gather(
+                *(active_task for active_task, _ in active),
+                return_exceptions=True,
+            )
+        for active_task, (session_id, run_id, invocation_id) in active:
+            self._tasks.pop(active_task, None)
+            self._tracker.end(session_id, run_id)
+            with contextlib.suppress(Exception):
+                failed = self._store.mark_failed(
+                    invocation_id,
+                    error="invocation cancelled during shutdown",
+                    error_code="invocation_cancelled",
+                )
+                if failed is not None:
+                    await self._emit(
+                        "session.participant.invocation.failed",
+                        invocation_payload(failed),
+                    )
+        self._tasks.clear()
 
     async def list_invocations(
         self,
@@ -691,13 +716,18 @@ class ParticipantInvocationService:
         except asyncio.CancelledError:
             pass
 
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.pop(task, None)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            task.exception()
+        self._notify()
+
     async def _run_next(self) -> bool:
         agent = self._agent
         if agent is None:
             return False
+        scheduled = False
         for queued in self._store.list(status=InvocationStatus.QUEUED):
-            if self._tracker.active(queued.session_id) is not None:
-                continue
             run_id = self._tracker.try_begin(
                 queued.session_id,
                 queued.target_participant_id,
@@ -713,75 +743,110 @@ class ParticipantInvocationService:
             if marked is None:
                 self._tracker.end(queued.session_id, run_id)
                 continue
+            try:
+                task = asyncio.create_task(
+                    self._run_invocation(agent, marked, run_id),
+                    name=f"participant-invocation-{marked.invocation_id}",
+                )
+            except Exception:
+                await self._fail(
+                    marked.invocation_id,
+                    "cannot start invocation task",
+                    "invocation_failed",
+                )
+                self._tracker.end(marked.session_id, run_id)
+                continue
+            self._tasks[task] = (
+                marked.session_id,
+                run_id,
+                marked.invocation_id,
+            )
+            task.add_done_callback(self._on_task_done)
+            scheduled = True
+        return scheduled
+
+    async def _run_invocation(
+        self,
+        agent: AgentRuntime,
+        marked: InvocationRecord,
+        run_id: str,
+    ) -> None:
+        try:
             await self._emit(
                 "session.participant.invocation.started",
                 invocation_payload(marked),
             )
-            try:
-                exchange_key = marked.exchange_id or marked.invocation_id
-                existing_user, existing_agent = await self._exchange_existing(
-                    agent,
-                    marked.session_id,
-                    exchange_key,
-                )
-                if existing_agent is not None:
-                    completed = self._store.mark_completed(
-                        marked.invocation_id,
-                        user_turn_id=(str(existing_user.id) if existing_user is not None else ""),
-                        agent_turn_id=str(existing_agent.id),
-                        exchange_id=exchange_key,
-                        response_text=existing_agent.text,
-                    )
-                    if completed is not None:
-                        await self._emit(
-                            "session.participant.invocation.completed",
-                            invocation_payload(completed),
-                        )
-                    return True
-                if existing_user is not None:
-                    await self._fail(
-                        marked.invocation_id,
-                        "invocation exchange exists with user turn but no agent turn",
-                        "invocation_partial_exchange",
-                    )
-                    return True
-                result = await agent.send(
-                    SessionId(marked.session_id),
-                    marked.message,
-                    participant_id=marked.target_participant_id,
-                    exchange_id=exchange_key,
-                )
+            exchange_key = marked.exchange_id or marked.invocation_id
+            existing_user, existing_agent = await self._exchange_existing(
+                agent,
+                marked.session_id,
+                exchange_key,
+            )
+            if existing_agent is not None:
                 completed = self._store.mark_completed(
                     marked.invocation_id,
-                    user_turn_id=str(result.user_turn.id),
-                    agent_turn_id=str(result.agent_turn.id),
+                    user_turn_id=(str(existing_user.id) if existing_user is not None else ""),
+                    agent_turn_id=str(existing_agent.id),
                     exchange_id=exchange_key,
-                    response_text=result.agent_turn.text,
+                    response_text=existing_agent.text,
                 )
                 if completed is not None:
                     await self._emit(
                         "session.participant.invocation.completed",
                         invocation_payload(completed),
                     )
-            except ParticipantDisabledError as error:
-                await self._fail(marked.invocation_id, str(error), "participant_disabled")
-            except ParticipantNotAgentError as error:
-                await self._fail(marked.invocation_id, str(error), "participant_not_agent")
-            except ParticipantNotFoundError as error:
-                await self._fail(marked.invocation_id, str(error), "participant_not_found")
-            except SessionNotFoundError as error:
-                await self._fail(marked.invocation_id, str(error), "session_not_found")
-            except Exception as error:
-                code = getattr(error, "code", None)
+                return
+            if existing_user is not None:
                 await self._fail(
                     marked.invocation_id,
-                    str(error),
-                    str(code) if isinstance(code, str) and code else "invocation_failed",
+                    "invocation exchange exists with user turn but no agent turn",
+                    "invocation_partial_exchange",
                 )
-            finally:
-                self._tracker.end(marked.session_id, run_id)
-            return True
-        return False
+                return
+            result = await agent.send(
+                SessionId(marked.session_id),
+                marked.message,
+                participant_id=marked.target_participant_id,
+                exchange_id=exchange_key,
+            )
+            completed = self._store.mark_completed(
+                marked.invocation_id,
+                user_turn_id=str(result.user_turn.id),
+                agent_turn_id=str(result.agent_turn.id),
+                exchange_id=exchange_key,
+                response_text=result.agent_turn.text,
+            )
+            if completed is not None:
+                await self._emit(
+                    "session.participant.invocation.completed",
+                    invocation_payload(completed),
+                )
+        except asyncio.CancelledError:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._fail(
+                    marked.invocation_id,
+                    "invocation cancelled during shutdown",
+                    "invocation_cancelled",
+                )
+            raise
+        except ParticipantDisabledError as error:
+            await self._fail(marked.invocation_id, str(error), "participant_disabled")
+        except ParticipantNotAgentError as error:
+            await self._fail(marked.invocation_id, str(error), "participant_not_agent")
+        except ParticipantNotFoundError as error:
+            await self._fail(marked.invocation_id, str(error), "participant_not_found")
+        except SessionNotFoundError as error:
+            await self._fail(marked.invocation_id, str(error), "session_not_found")
+        except Exception as error:
+            code = getattr(error, "code", None)
+            await self._fail(
+                marked.invocation_id,
+                str(error),
+                str(code) if isinstance(code, str) and code else "invocation_failed",
+            )
+        finally:
+            self._tracker.end(marked.session_id, run_id)
+            self._notify()
 
     @staticmethod
     async def _exchange_existing(
