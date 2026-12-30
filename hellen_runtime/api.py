@@ -2160,7 +2160,11 @@ class RuntimeApi:
             return 404, {"code": "not_found"}
         read_only_action = (
             (len(parts) == 4 and parts[3] == "query")
-            or (len(parts) == 6 and parts[4] in {"search", "query"} and parts[5] == "text")
+            or (
+                len(parts) == 6
+                and parts[4] in {"search", "query"}
+                and parts[5] in {"text", "hybrid"}
+            )
             or (len(parts) == 5 and parts[4] in {"similar", "similarity"})
             or (len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"})
         )
@@ -2254,6 +2258,13 @@ class RuntimeApi:
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}
                 return 200, await service.search_text(
+                    parts[3],
+                    _json_body(body) if body else {},
+                )
+            if len(parts) == 6 and parts[4] in {"search", "query"} and parts[5] == "hybrid":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.hybrid_search(
                     parts[3],
                     _json_body(body) if body else {},
                 )

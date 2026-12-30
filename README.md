@@ -572,6 +572,32 @@ PUT    /api/v1/archives/{archive_id}/stats
   `POST /api/v1/text-index/rebuild` (scope `settings.write`; non-POST 405;
   disabled 409; rebuild failure 503 `text_index_unavailable`) rebuilds index
   live from storage and updates shared `text_index` metadata;
+- hybrid FTS+vector search:
+  `POST /api/v1/archives/{archive_id}/search/hybrid` (alias `/query/hybrid`;
+  scope `archive.read` even though POST; allowlist/reserved/missing archive
+  validation preserved; non-POST 405); body required non-empty `query`
+  (FTS text), optional `text_mode=unicode|trigram` (`mode` alias), `axes`,
+  `limit`/`k` positive int aliases (default 10, conflict 400, capped at 100),
+  `snippet` bool; optional vector side either `vector` + `model` or
+  `entity_id` (entity-bound embedding, optional `model` match,
+  `exclude_source` default true), optional `min_score`; `rrf_k` non-negative
+  int (default 60) and `weight` (scalar global multiplier or
+  `{"text": n, "vector": n}` mapping, plus `text_weight`/`vector_weight`) —
+  fixed semantics documented in payload echoes; explicit 409 when text or
+  vector index is disabled (`text_index_disabled` checked before
+  `vector_index_disabled`), no text-only fallback for missing index; invalid
+  payload 400; reuses visible/tombstone-filtered text search and visible
+  vector similarity for the same archive, filters final hits against visible
+  entities, combines by `(archive_id, entity_id)` with weighted RRF
+  `1/(rrf_k + rank)`, 1-based source ranks, best contribution per source,
+  deterministic sort `(-score, archive_id, id)` and limit after fusion;
+  response `archive_id/query/mode/axes/limit/k/snippet/rrf_k/text_weight/
+  vector_weight/weights/hits/count`, hit fields only
+  `id/archive_id/score/text_score/vector_score/sources/snippet` where
+  `text_score`/`vector_score` are weighted RRF contributions (`0.0` if source
+  absent), `score = text_score + vector_score`, `sources` ordered
+  `["text","vector"]` subset, snippet from text hit or null; text-only hybrid
+  allowed when both indexes are enabled;
 - live vector index rebuild:
   `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
   archive.write/read/sessions → 403; non-POST 405); rebuilds the configured

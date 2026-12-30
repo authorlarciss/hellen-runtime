@@ -121,6 +121,7 @@ MAX_SIMILAR_K = 100
 MAX_QUERY_LIMIT = 200
 MAX_TEXT_SEARCH_LIMIT = 100
 MAX_TEXT_SEARCH_CANDIDATES = 10_000
+MAX_HYBRID_LIMIT = 100
 EMBEDDING_MEDIA_TYPE_PREFIX = "application/vnd.hellen.axis.embedding+"
 
 
@@ -542,6 +543,323 @@ class ArchiveCatalogService:
             "axes": list(axes) if axes is not None else None,
             "limit": limit,
             "snippet": snippet,
+            "hits": hits,
+            "count": len(hits),
+        }
+
+    async def hybrid_search(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        allowed = {
+            "query",
+            "text_mode",
+            "mode",
+            "axes",
+            "limit",
+            "k",
+            "snippet",
+            "rrf_k",
+            "weight",
+            "text_weight",
+            "vector_weight",
+            "entity_id",
+            "vector",
+            "model",
+            "exclude_source",
+            "min_score",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive hybrid search fields: {sorted(unknown)}")
+        raw_query = payload.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise ArchiveCatalogApiError("query must be a non-empty string")
+        query = raw_query
+        has_text_mode = "text_mode" in payload
+        has_mode_alias = "mode" in payload
+        if has_text_mode and has_mode_alias:
+            raw_text_mode = payload["text_mode"]
+            raw_mode_alias = payload["mode"]
+            if not isinstance(raw_text_mode, str) or not isinstance(raw_mode_alias, str):
+                raise ArchiveCatalogApiError("text_mode must be 'unicode' or 'trigram'")
+            if raw_text_mode.strip().lower() != raw_mode_alias.strip().lower():
+                raise ArchiveCatalogApiError("text_mode and mode disagree")
+        raw_mode = payload.get(
+            "text_mode",
+            payload.get("mode", "unicode"),
+        )
+        if not isinstance(raw_mode, str):
+            raise ArchiveCatalogApiError("text_mode must be 'unicode' or 'trigram'")
+        text_mode = raw_mode.strip().lower()
+        if text_mode not in {"unicode", "trigram"}:
+            raise ArchiveCatalogApiError("text_mode must be 'unicode' or 'trigram'")
+        raw_axes = payload.get("axes")
+        axes: tuple[str, ...] | None = None
+        if raw_axes is not None:
+            if not isinstance(raw_axes, list):
+                raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+            normalized_axes: list[str] = []
+            for item in raw_axes:
+                if not isinstance(item, str) or not item.strip():
+                    raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+                if item not in normalized_axes:
+                    normalized_axes.append(item)
+            axes = tuple(normalized_axes)
+        if "limit" in payload and "k" in payload:
+            raw_limit_candidate = payload["limit"]
+            raw_k_candidate = payload["k"]
+            if raw_limit_candidate != raw_k_candidate:
+                raise ArchiveCatalogApiError("limit and k disagree")
+        raw_limit = payload.get("limit", payload.get("k", 10))
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ArchiveCatalogApiError("limit must be a positive integer")
+        limit = min(raw_limit, MAX_HYBRID_LIMIT)
+        raw_snippet = payload.get("snippet", False)
+        if not isinstance(raw_snippet, bool):
+            raise ArchiveCatalogApiError("snippet must be a boolean")
+        snippet = raw_snippet
+        raw_rrf_k = payload.get("rrf_k", 60)
+        if isinstance(raw_rrf_k, bool) or not isinstance(raw_rrf_k, int) or raw_rrf_k < 0:
+            raise ArchiveCatalogApiError("rrf_k must be a non-negative integer")
+        rrf_k = raw_rrf_k
+
+        def parse_weight(value: object, name: str) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ArchiveCatalogApiError(f"{name} must be a non-negative finite number")
+            numeric = float(value)
+            if not math.isfinite(numeric) or numeric < 0:
+                raise ArchiveCatalogApiError(f"{name} must be a non-negative finite number")
+            return numeric
+
+        global_weight = 1.0
+        text_weight = 1.0
+        vector_weight = 1.0
+        if "weight" in payload:
+            raw_weight = payload["weight"]
+            if isinstance(raw_weight, Mapping):
+                weight_unknown = set(raw_weight) - {"text", "vector"}
+                if weight_unknown:
+                    raise ArchiveCatalogApiError(
+                        f"unknown weight fields: {sorted(str(key) for key in weight_unknown)}"
+                    )
+                if "text" in raw_weight:
+                    text_weight = parse_weight(raw_weight["text"], "weight.text")
+                if "vector" in raw_weight:
+                    vector_weight = parse_weight(raw_weight["vector"], "weight.vector")
+            else:
+                global_weight = parse_weight(raw_weight, "weight")
+        if "text_weight" in payload:
+            text_weight = parse_weight(payload["text_weight"], "text_weight")
+        if "vector_weight" in payload:
+            vector_weight = parse_weight(payload["vector_weight"], "vector_weight")
+        effective_text_weight = global_weight * text_weight
+        effective_vector_weight = global_weight * vector_weight
+
+        has_entity = "entity_id" in payload
+        has_vector = "vector" in payload
+        if has_entity and has_vector:
+            raise ArchiveCatalogApiError("pass either entity_id or vector, not both")
+        text_index = self._text_index
+        if text_index is None:
+            raise ArchiveCatalogApiError(
+                "text index is not enabled",
+                code="text_index_disabled",
+                status=409,
+            )
+        vector_index = self._vector_index
+        if vector_index is None:
+            raise ArchiveCatalogApiError(
+                "vector index is not enabled",
+                code="vector_index_disabled",
+                status=409,
+            )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            all_entities = await scoped.list(include_deleted=True)
+            if not all_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        visible_ids = {str(entity.id) for entity in all_entities if entity.deleted_at is None}
+        candidate_limit = MAX_HYBRID_LIMIT
+        text_payload: dict[str, object] = {
+            "query": query,
+            "mode": text_mode,
+            "limit": candidate_limit,
+            "snippet": snippet,
+        }
+        if axes is not None:
+            text_payload["axes"] = list(axes)
+        text_result = await self.search_text(archive_id, text_payload)
+        raw_text_hits = text_result["hits"]
+        assert isinstance(raw_text_hits, list)
+        text_hits = [
+            hit
+            for hit in raw_text_hits
+            if isinstance(hit, dict)
+            and str(hit.get("id")) in visible_ids
+            and hit.get("archive_id") == scope
+        ]
+        vector_hits: list[dict[str, object]] = []
+        if has_entity or has_vector:
+            vector_payload: dict[str, object] = {"k": candidate_limit}
+            if has_entity:
+                vector_payload["entity_id"] = payload.get("entity_id")
+                if "model" in payload:
+                    vector_payload["model"] = payload["model"]
+                raw_exclude = payload.get("exclude_source", True)
+                if not isinstance(raw_exclude, bool):
+                    raise ArchiveCatalogApiError("exclude_source must be a boolean")
+                vector_payload["exclude_source"] = raw_exclude
+            else:
+                vector_payload["vector"] = payload.get("vector")
+                if "model" in payload:
+                    vector_payload["model"] = payload["model"]
+            if "min_score" in payload:
+                vector_payload["min_score"] = payload["min_score"]
+            vector_result = await self.similar_archive(archive_id, vector_payload)
+            raw_vector_hits = vector_result["hits"]
+            assert isinstance(raw_vector_hits, list)
+            vector_hits = [
+                hit
+                for hit in raw_vector_hits
+                if isinstance(hit, dict)
+                and str(hit.get("id")) in visible_ids
+                and hit.get("archive_id") == scope
+            ]
+        fused: dict[tuple[str, str], dict[str, object]] = {}
+        for rank, hit in enumerate(text_hits, start=1):
+            entity_id = str(hit["id"])
+            archive = str(hit["archive_id"])
+            contribution = effective_text_weight / (rrf_k + rank)
+            key = (archive, entity_id)
+            entry = fused.setdefault(
+                key,
+                {
+                    "id": entity_id,
+                    "archive_id": archive,
+                    "text_score": 0.0,
+                    "vector_score": 0.0,
+                    "sources": [],
+                    "snippet": hit.get("snippet"),
+                },
+            )
+            current_text_score = entry["text_score"]
+            assert isinstance(current_text_score, (int, float)) and not isinstance(
+                current_text_score, bool
+            )
+            entry["text_score"] = float(current_text_score) + contribution
+            sources = entry["sources"]
+            assert isinstance(sources, list)
+            if "text" not in sources:
+                sources.append("text")
+        for rank, hit in enumerate(vector_hits, start=1):
+            entity_id = str(hit["id"])
+            archive = str(hit["archive_id"])
+            contribution = effective_vector_weight / (rrf_k + rank)
+            key = (archive, entity_id)
+            entry = fused.setdefault(
+                key,
+                {
+                    "id": entity_id,
+                    "archive_id": archive,
+                    "text_score": 0.0,
+                    "vector_score": 0.0,
+                    "sources": [],
+                    "snippet": None,
+                },
+            )
+            current_vector_score = entry["vector_score"]
+            assert isinstance(current_vector_score, (int, float)) and not isinstance(
+                current_vector_score, bool
+            )
+            entry["vector_score"] = float(current_vector_score) + contribution
+            sources = entry["sources"]
+            assert isinstance(sources, list)
+            if "vector" not in sources:
+                sources.append("vector")
+        combined: list[dict[str, object]] = []
+        for entry in fused.values():
+            raw_text_score = entry["text_score"]
+            raw_vector_score = entry["vector_score"]
+            assert isinstance(raw_text_score, (int, float)) and not isinstance(raw_text_score, bool)
+            assert isinstance(raw_vector_score, (int, float)) and not isinstance(
+                raw_vector_score, bool
+            )
+            text_score = float(raw_text_score)
+            vector_score = float(raw_vector_score)
+            combined.append(
+                {
+                    "id": entry["id"],
+                    "archive_id": entry["archive_id"],
+                    "score": text_score + vector_score,
+                    "text_score": text_score,
+                    "vector_score": vector_score,
+                    "sources": list(entry["sources"]) if isinstance(entry["sources"], list) else [],
+                    "snippet": entry["snippet"],
+                }
+            )
+
+        def combined_sort_key(item: dict[str, object]) -> tuple[float, str, str]:
+            raw_score = item["score"]
+            assert isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+            return (-float(raw_score), str(item["archive_id"]), str(item["id"]))
+
+        combined.sort(key=combined_sort_key)
+        hits = combined[:limit]
+        return {
+            "archive_id": scope,
+            "query": query,
+            "mode": text_mode,
+            "axes": list(axes) if axes is not None else None,
+            "limit": limit,
+            "k": limit,
+            "snippet": snippet,
+            "rrf_k": rrf_k,
+            "text_weight": effective_text_weight,
+            "vector_weight": effective_vector_weight,
+            "weights": {
+                "text": effective_text_weight,
+                "vector": effective_vector_weight,
+            },
             "hits": hits,
             "count": len(hits),
         }
