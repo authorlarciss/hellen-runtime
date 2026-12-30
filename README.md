@@ -501,6 +501,29 @@ PUT    /api/v1/archives/{archive_id}/stats
   updated_at` + `entity` alias + `status="deleted"`, no provenance); tombstone
   hidden from default entities list, visible with `include_deleted=true`,
   isolated per archive and persists across reopen;
+- entity embedding generation:
+  `POST /api/v1/archives/{archive_id}/entities/{entity_id}/embed` (scope
+  `archive.write`; non-POST 405; allowlist preserved; reserved/missing
+  archive → 404 `archive_not_found`, missing entity → 404 `entity_not_found`,
+  tombstone → 409 `entity_conflict`); body optional `model_key` (default
+  `hellen.hash@1`), `axes` (optional searchable text axes subset), `text`
+  (optional explicit text; if omitted/`null`, gathers non-empty string values
+  from entity facets of searchable axes in current storage schema, joined
+  deterministically, empty → 409 `text_missing`), optional body/query
+  `expected_rev` CAS (stale → 409 `entity_conflict`); resolves embedding
+  provider via `EmbeddingProviderRegistry` (HashEmbeddingProvider default,
+  optional Runtime `embedding_registry` / writable property; unknown model or
+  provider/result model mismatch → 409 `model_mismatch`);
+  `Derivation(plugin=provider_id, version=<model_key suffix>, at=now)` so
+  `model_key(derived_by)` equals requested model key; stores artifact via raw
+  runtime `storage.put_artifact` with media_type
+  `application/vnd.hellen.axis.embedding+float32`; updates entity artifact
+  role `embedding` via scoped `ArchiveEngine.put(..., ArchiveScope.WRITE,
+  expected_rev=current/expected)`; response safe entity payload + `ref`/
+  `embedding`/top-level `content_hash/media_type/size/provider_id/model_id/
+  model_key/dimension/role/rev` (no bytes/vector/provenance); generated
+  embeddings visible to `/vector-index/rebuild` + `/similar` and persist
+  across reopen;
 - entity tombstone restore:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/restore`
   (scope `archive.write`; optional body/query `expected_rev` CAS); uses a

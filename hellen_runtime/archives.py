@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote
@@ -32,7 +33,20 @@ from hellen_agora.psi.contracts.beta import (
     ArchiveId,
     is_reserved_archive_id,
 )
-from hellen_axis.psi.contracts.alpha import EntityId, ReferenceValue
+from hellen_axis.psi.contracts.alpha import (
+    ArtifactRef,
+    Derivation,
+    EntityId,
+    ReferenceValue,
+)
+from hellen_harness.psi.contracts.alpha import (
+    HASH_MODEL_KEY,
+    EmbeddingModelMismatchError,
+    EmbeddingProviderNotFoundError,
+    EmbeddingProviderRegistry,
+    EmbeddingResult,
+    EmbeddingValidationError,
+)
 from hellen_storage.psi.contracts.alpha import (
     ISimilarityIndex,
     IStorageEngine,
@@ -52,6 +66,7 @@ from hellen_storage.psi.contracts.iota import (
     EMBEDDING_MEDIA_TYPE,
     decode_embedding,
     facet_to_data,
+    make_embedding_artifact,
     model_key,
 )
 
@@ -295,12 +310,16 @@ class ArchiveCatalogService:
         storage: IStorageEngine | None = None,
         vector_index: IVectorIndex | None = None,
         text_index: ITextSearchIndex | None = None,
+        embedding_registry: EmbeddingProviderRegistry | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
         self._storage = storage
         self._vector_index = vector_index
         self._text_index = text_index
+        self._embedding_registry = (
+            embedding_registry if embedding_registry is not None else EmbeddingProviderRegistry()
+        )
 
     @property
     def catalog(self) -> ArchiveCatalog:
@@ -313,6 +332,10 @@ class ArchiveCatalogService:
     @property
     def text_index(self) -> ITextSearchIndex | None:
         return self._text_index
+
+    @property
+    def embedding_registry(self) -> EmbeddingProviderRegistry:
+        return self._embedding_registry
 
     async def rebuild_text_index(self) -> tuple[dict[str, object], dict[str, object]]:
         index = self._text_index
@@ -545,6 +568,318 @@ class ArchiveCatalogService:
             "snippet": snippet,
             "hits": hits,
             "count": len(hits),
+        }
+
+    async def embed_entity(
+        self,
+        archive_id: str,
+        entity_id: str,
+        payload: Mapping[str, object] | None = None,
+        *,
+        expected_rev_query: str | None = None,
+    ) -> dict[str, object]:
+        archive_id = unquote(archive_id)
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        resolved_entity_id = self._validate_entity_id(entity_id)
+        body = payload or {}
+        if not isinstance(body, Mapping):
+            raise ArchiveCatalogApiError("request body must be a JSON object")
+        unknown = set(body) - {"model_key", "axes", "text", "expected_rev"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown entity embed fields: {sorted(unknown)}")
+        expected_rev = _parse_expected_rev(
+            _merge_expected_rev(body, expected_rev_query),
+        )
+        raw_model_key = body.get("model_key", HASH_MODEL_KEY)
+        if not isinstance(raw_model_key, str) or not raw_model_key.strip():
+            raise ArchiveCatalogApiError("model_key must be a non-empty string")
+        model_key_value = raw_model_key
+        raw_axes = body.get("axes")
+        axes_requested: tuple[str, ...] | None = None
+        if raw_axes is not None:
+            if not isinstance(raw_axes, list):
+                raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+            normalized_axes: list[str] = []
+            for item in raw_axes:
+                if not isinstance(item, str) or not item.strip():
+                    raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+                if item != item.strip():
+                    raise ArchiveCatalogApiError("axes must not have surrounding whitespace")
+                if item not in normalized_axes:
+                    normalized_axes.append(item)
+            axes_requested = tuple(normalized_axes)
+        raw_text = body.get("text")
+        explicit_text: str | None = None
+        if raw_text is not None:
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise ArchiveCatalogApiError("text must be a non-empty string")
+            explicit_text = raw_text
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        context = CommandContext(
+            actor=ArchiveActor.USER,
+            scopes=frozenset({ArchiveScope.WRITE}),
+        )
+        try:
+            await scoped.sync_manifests()
+            all_entities = await scoped.list(include_deleted=True)
+            if not all_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+            matching = [entity for entity in all_entities if str(entity.id) == resolved_entity_id]
+            if not matching:
+                raise ArchiveCatalogApiError(
+                    f"entity {resolved_entity_id!r} not found in archive {scope!r}",
+                    code="entity_not_found",
+                    status=404,
+                )
+            target = matching[0]
+            if target.deleted_at is not None:
+                raise ArchiveCatalogApiError(
+                    f"entity {resolved_entity_id!r} is a tombstone",
+                    code="entity_conflict",
+                    status=409,
+                )
+            if expected_rev is not None and target.rev != expected_rev:
+                raise ArchiveCatalogApiError(
+                    f"rev conflict for entity {resolved_entity_id!r}: "
+                    f"expected {expected_rev}, current {target.rev}",
+                    code="entity_conflict",
+                    status=409,
+                )
+            schema = await storage.get_schema()
+            searchable_axes = tuple(axis.name for axis in schema.axes if axis.searchable)
+            if axes_requested is not None:
+                unknown_axes = [axis for axis in axes_requested if axis not in set(searchable_axes)]
+                if unknown_axes:
+                    raise ArchiveCatalogApiError(
+                        f"axes must be searchable text axes: {unknown_axes}"
+                    )
+            if explicit_text is None:
+                gather_axes = axes_requested if axes_requested is not None else searchable_axes
+                chunks: list[str] = []
+                for axis in gather_axes:
+                    for value in target.facets.get(axis, ()):
+                        raw_value = getattr(value, "value", None)
+                        if (
+                            isinstance(raw_value, str)
+                            and raw_value.strip()
+                            and raw_value not in chunks
+                        ):
+                            chunks.append(raw_value)
+                if not chunks:
+                    raise ArchiveCatalogApiError(
+                        f"entity {resolved_entity_id!r} has no searchable text; "
+                        "pass text or add searchable facets",
+                        code="text_missing",
+                        status=409,
+                    )
+                embed_text = "\n".join(chunks)
+            else:
+                embed_text = explicit_text
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        registry = self._embedding_registry
+        try:
+            provider = registry.get(model_key_value)
+        except EmbeddingProviderNotFoundError as error:
+            raise ArchiveCatalogApiError(
+                f"embedding model mismatch: {error}",
+                code="model_mismatch",
+                status=409,
+            ) from error
+        except EmbeddingValidationError as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        try:
+            result = await provider.embed([embed_text], model_key=model_key_value)
+        except EmbeddingModelMismatchError as error:
+            raise ArchiveCatalogApiError(
+                str(error),
+                code="model_mismatch",
+                status=409,
+            ) from error
+        except EmbeddingValidationError as error:
+            raise ArchiveCatalogApiError(
+                str(error),
+                code="invalid_embedding",
+                status=400,
+            ) from error
+        except Exception as error:
+            raise ArchiveCatalogApiError(
+                f"embedding failed: {error}",
+                code="embedding_unavailable",
+                status=503,
+            ) from error
+        if not isinstance(result, EmbeddingResult):
+            raise ArchiveCatalogApiError(
+                "embedding provider returned an invalid result",
+                code="invalid_embedding",
+                status=400,
+            )
+        if result.model_key != model_key_value:
+            raise ArchiveCatalogApiError(
+                f"embedding result model {result.model_key!r} does not match "
+                f"requested model {model_key_value!r}",
+                code="model_mismatch",
+                status=409,
+            )
+        vector = result.vector
+        if vector is None or result.dimension != len(vector) or not vector:
+            raise ArchiveCatalogApiError(
+                "embedding provider returned an invalid vector",
+                code="invalid_embedding",
+                status=400,
+            )
+        if not any(float(value) != 0.0 for value in vector):
+            raise ArchiveCatalogApiError(
+                "embedding vector must be non-zero",
+                code="invalid_embedding",
+                status=400,
+            )
+        provider_spec = getattr(provider, "spec", None)
+        provider_id = result.provider_id or getattr(provider_spec, "provider_id", "")
+        model_id = result.model_id or getattr(provider_spec, "model_id", "")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ArchiveCatalogApiError(
+                "embedding provider did not expose provider_id",
+                code="invalid_embedding",
+                status=400,
+            )
+        provider_id = provider_id.strip()
+        if "@" in model_key_value:
+            prefix, version = model_key_value.rsplit("@", 1)
+            if prefix != provider_id or not version.strip():
+                raise ArchiveCatalogApiError(
+                    f"embedding provider {provider_id!r} does not match model "
+                    f"key {model_key_value!r}",
+                    code="model_mismatch",
+                    status=409,
+                )
+            derived_version = version
+        else:
+            derived_version = (
+                str(model_id).strip() if isinstance(model_id, str) and model_id.strip() else "1"
+            )
+        derivation = Derivation(
+            plugin=provider_id,
+            version=derived_version,
+            at=datetime.now(UTC),
+        )
+        artifact = make_embedding_artifact(vector)
+        try:
+            artifact_errors = await storage.put_artifact(artifact)
+        except Exception as error:
+            raise ArchiveCatalogApiError(
+                f"cannot store embedding artifact: {error}",
+                code="embedding_store_failed",
+                status=503,
+            ) from error
+        if artifact_errors:
+            raise ArchiveCatalogApiError(
+                "cannot store embedding artifact",
+                code="embedding_store_failed",
+                status=503,
+            )
+        reference = ArtifactRef(
+            content_hash=artifact.content_hash,
+            media_type=artifact.media_type,
+            size=artifact.size,
+            derived_by=derivation,
+        )
+        updated_entity = replace(
+            target,
+            artifacts={**target.artifacts, "embedding": reference},
+        )
+        cas_expected = expected_rev if expected_rev is not None else target.rev
+        try:
+            put_errors = await scoped.put(
+                updated_entity,
+                context,
+                expected_rev=cas_expected,
+            )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except Exception as error:
+            raise ArchiveCatalogApiError(
+                f"cannot update entity embedding: {error}",
+                code="entity_conflict",
+                status=409,
+            ) from error
+        if put_errors:
+            detail = "; ".join(str(getattr(error, "detail", error)) for error in put_errors)
+            raise ArchiveCatalogApiError(
+                detail or "cannot update entity embedding",
+                code="entity_conflict",
+                status=409,
+            )
+        updated = await scoped.get(EntityId(resolved_entity_id))
+        if updated is None:
+            raise ArchiveCatalogApiError(
+                f"entity {resolved_entity_id!r} not found after embed update",
+                code="entity_conflict",
+                status=409,
+            )
+        dimension = len(vector)
+        ref_payload: dict[str, object] = {
+            "content_hash": reference.content_hash,
+            "media_type": reference.media_type,
+            "size": reference.size,
+            "provider_id": provider_id,
+            "model_id": str(model_id) if model_id else None,
+            "model_key": model_key_value,
+            "dimension": dimension,
+        }
+        return {
+            "archive_id": scope,
+            "id": resolved_entity_id,
+            "entity_id": resolved_entity_id,
+            "kind": str(updated.kind),
+            "rev": updated.rev,
+            "role": "embedding",
+            "content_hash": reference.content_hash,
+            "media_type": reference.media_type,
+            "size": reference.size,
+            "provider_id": provider_id,
+            "model_id": str(model_id) if model_id else None,
+            "model_key": model_key_value,
+            "dimension": dimension,
+            "entity": self._entity_payload(updated),
+            "ref": ref_payload,
+            "embedding": {**ref_payload, "role": "embedding"},
         }
 
     async def hybrid_search(

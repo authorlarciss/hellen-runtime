@@ -34,6 +34,7 @@ from hellen_harness.alpha.public.roles import RoleSpec
 from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import (
     DynSummaryGenerator,
+    EmbeddingProviderRegistry,
     ImageBackend,
     IModelProvider,
     SessionId,
@@ -1588,6 +1589,7 @@ class Runtime:
         archive_id: str | ArchiveId | None | _Unset = _UNSET,
         vector_index_path: Path | str | None | _Unset = _UNSET,
         text_index_path: Path | str | None | _Unset = _UNSET,
+        embedding_registry: EmbeddingProviderRegistry | None = None,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1680,6 +1682,9 @@ class Runtime:
             "path": None if self._text_index_path is None else str(self._text_index_path),
             "entries": 0,
         }
+        self._embedding_registry = (
+            embedding_registry if embedding_registry is not None else EmbeddingProviderRegistry()
+        )
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
@@ -2463,6 +2468,7 @@ class Runtime:
                 vector_index_metadata=self._vector_index_metadata,
                 text_index=self._text_index,
                 text_index_metadata=self._text_index_metadata,
+                embedding_registry=self._embedding_registry,
                 archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -2791,6 +2797,10 @@ class Runtime:
     @property
     def text_index_metadata(self) -> dict[str, object]:
         return dict(self._text_index_metadata)
+
+    @property
+    def embedding_registry(self) -> EmbeddingProviderRegistry:
+        return self._embedding_registry
 
     @property
     def archive_storage(self) -> IStorageEngine | None:

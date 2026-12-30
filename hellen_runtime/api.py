@@ -22,6 +22,7 @@ from hellen_harness.psi.contracts.alpha import (
     AgentError,
     ApprovalRequiredError,
     BudgetExceededError,
+    EmbeddingProviderRegistry,
     LeaseMismatchError,
     ParticipantDisabledError,
     ParticipantNotAgentError,
@@ -143,6 +144,7 @@ class RuntimeApi:
         vector_index_metadata: Mapping[str, object] | None = None,
         text_index: ITextSearchIndex | None = None,
         text_index_metadata: Mapping[str, object] | None = None,
+        embedding_registry: EmbeddingProviderRegistry | None = None,
         archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
@@ -270,6 +272,7 @@ class RuntimeApi:
                 storage=archive_storage,
                 vector_index=vector_index,
                 text_index=text_index,
+                embedding_registry=embedding_registry,
             )
             if archive_catalog is not None
             else None
@@ -2294,6 +2297,16 @@ class RuntimeApi:
                     parts[3],
                     parts[5],
                     allowed_archive_ids=principal.archive_ids,
+                )
+            if len(parts) == 7 and parts[4] == "entities" and parts[6] == "embed":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await service.embed_entity(
+                    parts[3],
+                    parts[5],
+                    payload,
+                    expected_rev_query=expected_rev_query,
                 )
             if len(parts) == 7 and parts[4] == "entities" and parts[6] == "purge":
                 if method != "DELETE":
