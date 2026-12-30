@@ -561,7 +561,14 @@ PUT    /api/v1/archives/{archive_id}/stats
   `text_index_disabled`; response `archive_id/query/mode/axes/limit/snippet/
   hits/count`, hit fields only `id/archive_id/axis/text/score/snippet` (no
   internal fields); supports BM25 ranking, Cyrillic/unicode, trigram substring
-  search, archive scope, axes filter, snippet; optional
+  search, archive scope, axes filter, snippet; before returning, hits are
+  filtered against visible (non-tombstone, existing) entities via scoped
+  `ArchiveEngine` visible list and against the searchable-axes schema snapshot
+  (stale FTS rows for tombstones/missing/non-searchable axes are skipped),
+  deduped per entity (best score, deterministic tie) and only then capped by
+  `limit` (candidate expansion up to `MAX_TEXT_SEARCH_CANDIDATES`); bootstrap
+  and rebuild pass explicit searchable-axes snapshot to
+  `TextSearchIndexBuilder`, and rebuild excludes tombstones/missing; optional
   `POST /api/v1/text-index/rebuild` (scope `settings.write`; non-POST 405;
   disabled 409; rebuild failure 503 `text_index_unavailable`) rebuilds index
   live from storage and updates shared `text_index` metadata;

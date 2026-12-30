@@ -38,6 +38,7 @@ from hellen_storage.psi.contracts.alpha import (
     IStorageEngine,
     ITextSearchIndex,
     IVectorIndex,
+    TextSearchHit,
     TextSearchMode,
     TextSearchQuery,
     validate_model_key,
@@ -119,6 +120,7 @@ _FILTERS = ("owner", "status", "favorite", "type", "title")
 MAX_SIMILAR_K = 100
 MAX_QUERY_LIMIT = 200
 MAX_TEXT_SEARCH_LIMIT = 100
+MAX_TEXT_SEARCH_CANDIDATES = 10_000
 EMBEDDING_MEDIA_TYPE_PREFIX = "application/vnd.hellen.axis.embedding+"
 
 
@@ -333,9 +335,12 @@ class ArchiveCatalogService:
                 status=503,
             )
         try:
+            schema = await storage.get_schema()
+            searchable_axes = tuple(axis.name for axis in schema.axes if axis.searchable)
             await TextSearchIndexBuilder(storage).build_into(
                 index,
                 archive_id=None,
+                axes=searchable_axes,
             )
             stats = index.stats(archive_id=None)
         except Exception as error:
@@ -434,8 +439,8 @@ class ArchiveCatalogService:
         )
         try:
             await scoped.sync_manifests()
-            existing_entities = await scoped.list(include_deleted=True)
-            if not existing_entities:
+            all_entities = await scoped.list(include_deleted=True)
+            if not all_entities:
                 card_entry = await self._catalog.get_with_rev(scope)
                 if card_entry is None:
                     raise ArchiveCatalogApiError(
@@ -443,28 +448,82 @@ class ArchiveCatalogService:
                         code="archive_not_found",
                         status=404,
                     )
+            visible_entities = [entity for entity in all_entities if entity.deleted_at is None]
+            schema = await storage.get_schema()
         except ArchiveCatalogApiError:
             raise
         except ArchiveCatalogError as error:
             raise _map_catalog_error(error) from error
         except (TypeError, ValueError) as error:
             raise ArchiveCatalogApiError(str(error)) from error
-        plan = TextSearchQuery(
-            query=query,
-            archive_id=scope,
-            limit=limit,
-            axes=axes,
-            mode=TextSearchMode(mode),
-            snippet=snippet,
-        )
-        try:
-            raw_hits = index.search(plan)
-        except (TypeError, ValueError) as error:
+        except Exception as error:
             raise ArchiveCatalogApiError(
-                f"text search failed: {error}",
-                code="text_index_unavailable",
+                f"text search storage unavailable: {error}",
+                code="archives_unavailable",
                 status=503,
             ) from error
+        visible_ids = {str(entity.id) for entity in visible_entities}
+        searchable_axes = {axis.name for axis in schema.axes if axis.searchable}
+        candidate_limit = max(limit, 50)
+        best_hits: dict[tuple[str, str], tuple[float, TextSearchHit]] = {}
+        while True:
+            plan = TextSearchQuery(
+                query=query,
+                archive_id=scope,
+                limit=candidate_limit,
+                axes=axes,
+                mode=TextSearchMode(mode),
+                snippet=snippet,
+            )
+            try:
+                raw_hits = index.search(plan)
+            except (TypeError, ValueError) as error:
+                raise ArchiveCatalogApiError(
+                    f"text search failed: {error}",
+                    code="text_index_unavailable",
+                    status=503,
+                ) from error
+            best_hits = {}
+            for hit in raw_hits:
+                entity_id = str(hit.entity_id)
+                if hit.archive_id != scope:
+                    continue
+                if entity_id not in visible_ids:
+                    continue
+                if hit.axis not in searchable_axes:
+                    continue
+                score = float(hit.score)
+                key = (hit.archive_id, entity_id)
+                existing = best_hits.get(key)
+                if (
+                    existing is None
+                    or score > existing[0]
+                    or (
+                        score == existing[0]
+                        and (hit.axis, hit.text) < (existing[1].axis, existing[1].text)
+                    )
+                ):
+                    best_hits[key] = (score, hit)
+            if (
+                len(best_hits) >= limit
+                or len(raw_hits) < candidate_limit
+                or candidate_limit >= MAX_TEXT_SEARCH_CANDIDATES
+            ):
+                break
+            candidate_limit = min(
+                candidate_limit * 4,
+                MAX_TEXT_SEARCH_CANDIDATES,
+            )
+        ordered = sorted(
+            best_hits.values(),
+            key=lambda item: (
+                -item[0],
+                item[1].archive_id,
+                str(item[1].entity_id),
+                item[1].axis,
+                item[1].text,
+            ),
+        )
         hits = [
             {
                 "id": str(hit.entity_id),
@@ -474,8 +533,7 @@ class ArchiveCatalogService:
                 "score": float(hit.score),
                 "snippet": hit.snippet,
             }
-            for hit in raw_hits
-            if hit.archive_id == scope
+            for _, hit in ordered[:limit]
         ]
         return {
             "archive_id": scope,

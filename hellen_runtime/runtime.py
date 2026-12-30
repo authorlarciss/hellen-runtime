@@ -2147,10 +2147,13 @@ class Runtime:
             return
         index: SqliteFtsIndex | None = None
         try:
+            schema = await storage.get_schema()
+            searchable_axes = tuple(axis.name for axis in schema.axes if axis.searchable)
             index = SqliteFtsIndex(path)
             await TextSearchIndexBuilder(storage).build_into(
                 index,
                 archive_id=None,
+                axes=searchable_axes,
             )
             stats = index.stats(archive_id=None)
         except Exception as error:
