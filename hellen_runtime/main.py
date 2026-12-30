@@ -74,6 +74,15 @@ def _parse_vector_index_cli(raw: str) -> Path | None:
     return Path(text).expanduser()
 
 
+def _parse_text_index_cli(raw: str) -> Path | None:
+    text = raw.strip()
+    if text.lower() in {"none", "null", "off"}:
+        return None
+    if not text:
+        raise argparse.ArgumentTypeError("text-index must be a path or 'none'")
+    return Path(text).expanduser()
+
+
 def _parse_max_result_tokens_cli(raw: str) -> int | None:
     text = raw.strip()
     if text.lower() in {"none", "null", "off"}:
@@ -108,6 +117,14 @@ def _parser() -> argparse.ArgumentParser:
         default=_CLI_UNSET,
         metavar="PATH|none",
         help="optional persistent SQLite vector index path (default none)",
+    )
+    parser.add_argument(
+        "--text-index",
+        dest="text_index_path",
+        type=_parse_text_index_cli,
+        default=_CLI_UNSET,
+        metavar="PATH|none",
+        help="optional persistent SQLite FTS text index path (default none)",
     )
     parser.add_argument(
         "--description-model",
@@ -287,6 +304,7 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "archives": dict(info.archives),
         "archive_catalog": dict(info.archive_catalog),
         "vector_index": dict(info.vector_index),
+        "text_index": dict(info.text_index),
         "tool_audit": dict(info.tool_audit),
         "audit": dict(info.audit),
         "tool_audit_log": info.tool_audit_log,
@@ -325,6 +343,9 @@ async def _run(namespace: argparse.Namespace) -> int:
     vector_index_path = getattr(namespace, "vector_index_path", _CLI_UNSET)
     if vector_index_path is not _CLI_UNSET:
         runtime_kwargs["vector_index_path"] = vector_index_path
+    text_index_path = getattr(namespace, "text_index_path", _CLI_UNSET)
+    if text_index_path is not _CLI_UNSET:
+        runtime_kwargs["text_index_path"] = text_index_path
     shell_sandbox = getattr(namespace, "shell_sandbox", _CLI_UNSET)
     if shell_sandbox is None or isinstance(shell_sandbox, str):
         runtime_kwargs["shell_sandbox"] = shell_sandbox

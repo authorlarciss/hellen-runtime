@@ -42,7 +42,12 @@ from hellen_harness.psi.contracts.beta import (
     JobManager,
 )
 from hellen_harness.psi.core import AgentRuntime
-from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine, IVectorIndex
+from hellen_storage.psi.contracts.alpha import (
+    IBlobStore,
+    IStorageEngine,
+    ITextSearchIndex,
+    IVectorIndex,
+)
 
 from hellen_runtime.agents import (
     AgentApiError,
@@ -136,6 +141,8 @@ class RuntimeApi:
         archive_storage: IStorageEngine | None = None,
         vector_index: IVectorIndex | None = None,
         vector_index_metadata: Mapping[str, object] | None = None,
+        text_index: ITextSearchIndex | None = None,
+        text_index_metadata: Mapping[str, object] | None = None,
         archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
@@ -262,6 +269,7 @@ class RuntimeApi:
                 self._events,
                 storage=archive_storage,
                 vector_index=vector_index,
+                text_index=text_index,
             )
             if archive_catalog is not None
             else None
@@ -278,6 +286,12 @@ class RuntimeApi:
             vector_index_metadata
             if isinstance(vector_index_metadata, dict)
             else dict(vector_index_metadata or {})
+        )
+        self._text_index = text_index
+        self._text_index_metadata = (
+            text_index_metadata
+            if isinstance(text_index_metadata, dict)
+            else dict(text_index_metadata or {})
         )
         self._archive_storage = archive_storage
         self._server: asyncio.Server | None = None
@@ -599,6 +613,7 @@ class RuntimeApi:
                 "archives": dict(self._archives),
                 "archive_catalog": dict(self._archives),
                 "vector_index": dict(self._vector_index_metadata),
+                "text_index": dict(self._text_index_metadata),
                 "mcp_servers": mcp_servers,
                 "tool_audit": dict(self._tool_audit),
                 "audit": dict(self._tool_audit),
@@ -644,6 +659,7 @@ class RuntimeApi:
                     "archives": dict(self._archives),
                     "archive_catalog": dict(self._archives),
                     "vector_index": dict(self._vector_index_metadata),
+                    "text_index": dict(self._text_index_metadata),
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),
@@ -822,6 +838,37 @@ class RuntimeApi:
                 "rebuild": dict(counters),
             }
             return 200, response
+
+        if path == "/api/v1/text-index/rebuild":
+            if method != "POST":
+                return 405, {"code": "method_not_allowed"}
+            scope_error = self._require_scope(auth, SCOPE_SETTINGS_WRITE)
+            if scope_error is not None:
+                return scope_error
+            if self._text_index is None:
+                return 409, {
+                    "code": "text_index_disabled",
+                    "message": "text index is not enabled",
+                }
+            archive_service = self._archives_service
+            if archive_service is None:
+                return 503, {
+                    "code": "archives_unavailable",
+                    "message": "archive catalog is not configured",
+                }
+            try:
+                metadata, counters = await archive_service.rebuild_text_index()
+            except ArchiveCatalogApiError as error:
+                return error.http_status, error.to_problem()
+            metadata["path"] = self._text_index_metadata.get("path")
+            self._text_index_metadata.clear()
+            self._text_index_metadata.update(metadata)
+            text_response: dict[str, object] = {
+                **metadata,
+                **counters,
+                "rebuild": dict(counters),
+            }
+            return 200, text_response
 
         if path == "/api/v1/invocations":
             if method != "GET":
@@ -2113,6 +2160,7 @@ class RuntimeApi:
             return 404, {"code": "not_found"}
         read_only_action = (
             (len(parts) == 4 and parts[3] == "query")
+            or (len(parts) == 6 and parts[4] in {"search", "query"} and parts[5] == "text")
             or (len(parts) == 5 and parts[4] in {"similar", "similarity"})
             or (len(parts) == 7 and parts[4] == "entities" and parts[6] in {"parents", "graph"})
         )
@@ -2202,6 +2250,13 @@ class RuntimeApi:
                         expected_rev_query=expected_rev_query,
                     )
                 return 405, {"code": "method_not_allowed"}
+            if len(parts) == 6 and parts[4] in {"search", "query"} and parts[5] == "text":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.search_text(
+                    parts[3],
+                    _json_body(body) if body else {},
+                )
             if len(parts) == 6 and parts[4] == "stats" and parts[5] == "refresh":
                 if method != "POST":
                     return 405, {"code": "method_not_allowed"}

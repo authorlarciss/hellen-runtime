@@ -543,6 +543,28 @@ PUT    /api/v1/archives/{archive_id}/stats
   kept_hashes` (no artifact bytes, no failed error internals); invalid
   payload/query/min_age 400; storage unavailable 503 `archives_unavailable`;
   reopen works on persisted storage;
+- archive text search + optional persistent FTS index:
+  `text_index_path` Runtime arg / env `HELLEN_TEXT_INDEX_PATH` / CLI
+  `--text-index PATH|none` (default none = disabled, no fallback); when
+  configured Runtime opens `SqliteFtsIndex` and rebuilds at bootstrap via
+  `TextSearchIndexBuilder.build_into(index, archive_id=None)` from storage
+  searchable axes (workspace storage schema), persists in SQLite across
+  reopen, closes on stop, and fails fast with `ValueError` for invalid paths;
+  metadata `text_index` (`enabled/path/entries/entities/archives/axes/
+  backend`) exposed in RuntimeInfo/ready payload/capabilities + config;
+  capabilities `text_index`/`archives.text_index` only when enabled;
+  `POST /api/v1/archives/{archive_id}/search/text` (alias `/query/text`;
+  scope `archive.read` even though POST; allowlist/reserved/missing archive
+  validation preserved); body `query` (required non-empty string), optional
+  `mode=unicode|trigram` (default unicode), `axes` list of axis names,
+  `limit` positive int capped at 100, `snippet` bool; disabled index → 409
+  `text_index_disabled`; response `archive_id/query/mode/axes/limit/snippet/
+  hits/count`, hit fields only `id/archive_id/axis/text/score/snippet` (no
+  internal fields); supports BM25 ranking, Cyrillic/unicode, trigram substring
+  search, archive scope, axes filter, snippet; optional
+  `POST /api/v1/text-index/rebuild` (scope `settings.write`; non-POST 405;
+  disabled 409; rebuild failure 503 `text_index_unavailable`) rebuilds index
+  live from storage and updates shared `text_index` metadata;
 - live vector index rebuild:
   `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
   archive.write/read/sessions → 403; non-POST 405); rebuilds the configured

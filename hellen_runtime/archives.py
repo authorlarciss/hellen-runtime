@@ -36,10 +36,17 @@ from hellen_axis.psi.contracts.alpha import EntityId, ReferenceValue
 from hellen_storage.psi.contracts.alpha import (
     ISimilarityIndex,
     IStorageEngine,
+    ITextSearchIndex,
     IVectorIndex,
+    TextSearchMode,
+    TextSearchQuery,
     validate_model_key,
 )
-from hellen_storage.psi.contracts.beta import ArtifactVectorIndexBuilder
+from hellen_storage.psi.contracts.beta import (
+    ArtifactVectorIndexBuilder,
+    SqliteFtsIndex,
+    TextSearchIndexBuilder,
+)
 from hellen_storage.psi.contracts.iota import (
     EMBEDDING_MEDIA_TYPE,
     decode_embedding,
@@ -111,6 +118,7 @@ _SORT_FIELDS = (
 _FILTERS = ("owner", "status", "favorite", "type", "title")
 MAX_SIMILAR_K = 100
 MAX_QUERY_LIMIT = 200
+MAX_TEXT_SEARCH_LIMIT = 100
 EMBEDDING_MEDIA_TYPE_PREFIX = "application/vnd.hellen.axis.embedding+"
 
 
@@ -283,11 +291,13 @@ class ArchiveCatalogService:
         *,
         storage: IStorageEngine | None = None,
         vector_index: IVectorIndex | None = None,
+        text_index: ITextSearchIndex | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
         self._storage = storage
         self._vector_index = vector_index
+        self._text_index = text_index
 
     @property
     def catalog(self) -> ArchiveCatalog:
@@ -296,6 +306,187 @@ class ArchiveCatalogService:
     @property
     def vector_index(self) -> IVectorIndex | None:
         return self._vector_index
+
+    @property
+    def text_index(self) -> ITextSearchIndex | None:
+        return self._text_index
+
+    async def rebuild_text_index(self) -> tuple[dict[str, object], dict[str, object]]:
+        index = self._text_index
+        if index is None:
+            raise ArchiveCatalogApiError(
+                "text index is not enabled",
+                code="text_index_disabled",
+                status=409,
+            )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        if not isinstance(index, SqliteFtsIndex):
+            raise ArchiveCatalogApiError(
+                "text index backend does not support rebuild",
+                code="text_index_unavailable",
+                status=503,
+            )
+        try:
+            await TextSearchIndexBuilder(storage).build_into(
+                index,
+                archive_id=None,
+            )
+            stats = index.stats(archive_id=None)
+        except Exception as error:
+            raise ArchiveCatalogApiError(
+                f"text index rebuild failed: {error}",
+                code="text_index_unavailable",
+                status=503,
+            ) from error
+        metadata: dict[str, object] = {
+            "enabled": True,
+            "entries": int(stats.count),
+            "entities": int(stats.entities),
+            "archives": list(stats.archives),
+            "axes": list(stats.axes),
+            "backend": "sqlite",
+        }
+        counters: dict[str, object] = {
+            "rebuilt": True,
+            "entries": int(stats.count),
+            "entities": int(stats.entities),
+            "archives_count": len(stats.archives),
+            "axes_count": len(stats.axes),
+        }
+        return metadata, counters
+
+    async def search_text(
+        self,
+        archive_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        try:
+            parsed_archive = ArchiveId.parse(archive_id)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(f"invalid archive_id: {error}") from error
+        scope = str(parsed_archive)
+        if is_reserved_archive_id(parsed_archive):
+            raise ArchiveCatalogApiError(
+                f"archive {scope!r} is reserved for the system catalog; "
+                "use /api/v1/archives for cards",
+                code="archive_not_found",
+                status=404,
+            )
+        unknown = set(payload) - {"query", "mode", "axes", "limit", "snippet"}
+        if unknown:
+            raise ArchiveCatalogApiError(f"unknown archive text search fields: {sorted(unknown)}")
+        raw_query = payload.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise ArchiveCatalogApiError("query must be a non-empty string")
+        query = raw_query
+        raw_mode = payload.get("mode", "unicode")
+        if not isinstance(raw_mode, str):
+            raise ArchiveCatalogApiError("mode must be 'unicode' or 'trigram'")
+        mode = raw_mode.strip().lower()
+        if mode not in {"unicode", "trigram"}:
+            raise ArchiveCatalogApiError("mode must be 'unicode' or 'trigram'")
+        raw_axes = payload.get("axes")
+        axes: tuple[str, ...] | None = None
+        if raw_axes is not None:
+            if not isinstance(raw_axes, list):
+                raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+            normalized: list[str] = []
+            for item in raw_axes:
+                if not isinstance(item, str) or not item.strip():
+                    raise ArchiveCatalogApiError("axes must be a list of non-empty axis names")
+                if item not in normalized:
+                    normalized.append(item)
+            axes = tuple(normalized)
+        raw_limit = payload.get("limit", 50)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ArchiveCatalogApiError("limit must be a positive integer")
+        limit = min(raw_limit, MAX_TEXT_SEARCH_LIMIT)
+        raw_snippet = payload.get("snippet", False)
+        if not isinstance(raw_snippet, bool):
+            raise ArchiveCatalogApiError("snippet must be a boolean")
+        snippet = raw_snippet
+        index = self._text_index
+        if index is None:
+            raise ArchiveCatalogApiError(
+                "text index is not enabled",
+                code="text_index_disabled",
+                status=409,
+            )
+        storage = self._storage
+        if storage is None:
+            raise ArchiveCatalogApiError(
+                "archive storage is not configured",
+                code="archives_unavailable",
+                status=503,
+            )
+        catalog_engine = self._catalog.engine
+        scoped = ArchiveEngine(
+            catalog_engine.registry,
+            catalog_engine.storage,
+            clock=catalog_engine.clock,
+            archive_id=scope,
+        )
+        try:
+            await scoped.sync_manifests()
+            existing_entities = await scoped.list(include_deleted=True)
+            if not existing_entities:
+                card_entry = await self._catalog.get_with_rev(scope)
+                if card_entry is None:
+                    raise ArchiveCatalogApiError(
+                        f"archive {scope!r} not found",
+                        code="archive_not_found",
+                        status=404,
+                    )
+        except ArchiveCatalogApiError:
+            raise
+        except ArchiveCatalogError as error:
+            raise _map_catalog_error(error) from error
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(str(error)) from error
+        plan = TextSearchQuery(
+            query=query,
+            archive_id=scope,
+            limit=limit,
+            axes=axes,
+            mode=TextSearchMode(mode),
+            snippet=snippet,
+        )
+        try:
+            raw_hits = index.search(plan)
+        except (TypeError, ValueError) as error:
+            raise ArchiveCatalogApiError(
+                f"text search failed: {error}",
+                code="text_index_unavailable",
+                status=503,
+            ) from error
+        hits = [
+            {
+                "id": str(hit.entity_id),
+                "archive_id": hit.archive_id,
+                "axis": hit.axis,
+                "text": hit.text,
+                "score": float(hit.score),
+                "snippet": hit.snippet,
+            }
+            for hit in raw_hits
+            if hit.archive_id == scope
+        ]
+        return {
+            "archive_id": scope,
+            "query": query,
+            "mode": mode,
+            "axes": list(axes) if axes is not None else None,
+            "limit": limit,
+            "snippet": snippet,
+            "hits": hits,
+            "count": len(hits),
+        }
 
     async def rebuild_vector_index(self) -> tuple[dict[str, object], dict[str, object]]:
         index = self._vector_index

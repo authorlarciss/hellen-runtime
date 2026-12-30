@@ -70,8 +70,17 @@ from hellen_harness.psi.contracts.beta import (
 from hellen_harness.psi.contracts.delta import IResponder
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.delta.public.blob_store import FileBlobStore
-from hellen_storage.psi.contracts.alpha import IBlobStore, IStorageEngine, IVectorIndex
-from hellen_storage.psi.contracts.beta import ArtifactVectorIndexBuilder
+from hellen_storage.psi.contracts.alpha import (
+    IBlobStore,
+    IStorageEngine,
+    ITextSearchIndex,
+    IVectorIndex,
+)
+from hellen_storage.psi.contracts.beta import (
+    ArtifactVectorIndexBuilder,
+    SqliteFtsIndex,
+    TextSearchIndexBuilder,
+)
 from hellen_storage.psi.contracts.delta import StorageResolver
 from hellen_ui.gamma.public.app import build_app
 from hellen_ui.gamma.public.server import serve as serve_ui
@@ -1453,6 +1462,37 @@ def _resolve_vector_index_path(value: object, *, env: Mapping[str, str]) -> Path
     return path
 
 
+def _resolve_text_index_path(value: object, *, env: Mapping[str, str]) -> Path | None:
+    if value is _UNSET:
+        env_raw = env.get("HELLEN_TEXT_INDEX_PATH")
+        if env_raw is None or not env_raw.strip():
+            return None
+        raw: object = env_raw
+    elif value is None:
+        return None
+    else:
+        raw = value
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("text_index_path must be a non-empty path or None")
+        path = Path(text).expanduser()
+    else:
+        raise ValueError("text_index_path must be a filesystem path or None")
+    try:
+        if path.exists() and path.is_dir():
+            raise ValueError(f"text_index_path {str(path)!r} must be a file, not a directory")
+        if path.exists() and not path.is_file():
+            raise ValueError(f"text_index_path {str(path)!r} must be a regular file path")
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"text_index_path parent {str(path.parent)!r} is not a directory")
+    except OSError as error:
+        raise ValueError(f"text_index_path is invalid: {error}") from error
+    return path
+
+
 def _resolve_archive_id(value: object, *, env: Mapping[str, str]) -> str:
     if value is not _UNSET and value is not None:
         raw: object = value
@@ -1530,6 +1570,7 @@ class RuntimeInfo:
     archives: dict[str, object] = field(default_factory=dict)
     archive_catalog: dict[str, object] = field(default_factory=dict)
     vector_index: dict[str, object] = field(default_factory=dict)
+    text_index: dict[str, object] = field(default_factory=dict)
     tool_audit: dict[str, object] = field(default_factory=dict)
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
@@ -1546,6 +1587,7 @@ class Runtime:
         *,
         archive_id: str | ArchiveId | None | _Unset = _UNSET,
         vector_index_path: Path | str | None | _Unset = _UNSET,
+        text_index_path: Path | str | None | _Unset = _UNSET,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1626,6 +1668,16 @@ class Runtime:
         self._vector_index_metadata: dict[str, object] = {
             "enabled": False,
             "path": None if self._vector_index_path is None else str(self._vector_index_path),
+            "entries": 0,
+        }
+        self._text_index_path = _resolve_text_index_path(
+            text_index_path,
+            env=os.environ,
+        )
+        self._text_index: ITextSearchIndex | None = None
+        self._text_index_metadata: dict[str, object] = {
+            "enabled": False,
+            "path": None if self._text_index_path is None else str(self._text_index_path),
             "entries": 0,
         }
         self._responder = responder
@@ -2017,6 +2069,9 @@ class Runtime:
         if self._vector_index_path is not None:
             capabilities.append("vector_index")
             capabilities.append("archives.vector_index")
+        if self._text_index_path is not None:
+            capabilities.append("text_index")
+            capabilities.append("archives.text_index")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -2086,6 +2141,44 @@ class Runtime:
             if callable(close):
                 close()
 
+    async def _init_text_index(self, storage: IStorageEngine) -> None:
+        path = self._text_index_path
+        if path is None:
+            return
+        index: SqliteFtsIndex | None = None
+        try:
+            index = SqliteFtsIndex(path)
+            await TextSearchIndexBuilder(storage).build_into(
+                index,
+                archive_id=None,
+            )
+            stats = index.stats(archive_id=None)
+        except Exception as error:
+            if index is not None:
+                close = getattr(index, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+            raise ValueError(f"cannot initialize text index at {str(path)!r}: {error}") from error
+        self._text_index = index
+        self._text_index_metadata = {
+            "enabled": True,
+            "path": str(path),
+            "entries": int(stats.count),
+            "entities": int(stats.entities),
+            "archives": list(stats.archives),
+            "axes": list(stats.axes),
+            "backend": "sqlite",
+        }
+
+    async def _close_text_index(self) -> None:
+        index = self._text_index
+        self._text_index = None
+        if index is not None:
+            close = getattr(index, "close", None)
+            if callable(close):
+                close()
+
     async def _bootstrap(
         self,
         ledger_root: Path,
@@ -2117,6 +2210,7 @@ class Runtime:
         self._session_engine = session_engine
         self._catalog_engine = catalog_engine
         await self._init_vector_index(session_storage)
+        await self._init_text_index(session_storage)
         archive_engine = session_engine
         runtime_blob_store = self._blob_store if self._runtime_blob_store_available() else None
         active_spill_sink = (
@@ -2364,6 +2458,8 @@ class Runtime:
                 archive_storage=self._archive_storage,
                 vector_index=self._vector_index,
                 vector_index_metadata=self._vector_index_metadata,
+                text_index=self._text_index,
+                text_index_metadata=self._text_index_metadata,
                 archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -2380,6 +2476,15 @@ class Runtime:
                         with contextlib.suppress(Exception):
                             close()
                     self._vector_index = None
+            if self._text_index is not None:
+                with contextlib.suppress(Exception):
+                    self._worker.submit(self._close_text_index()).result(timeout=5)
+                if self._text_index is not None:
+                    close = getattr(self._text_index, "close", None)
+                    if callable(close):
+                        with contextlib.suppress(Exception):
+                            close()
+                    self._text_index = None
             self._worker.stop()
             self._worker = None
             self._leases = None
@@ -2488,6 +2593,7 @@ class Runtime:
             archives=dict(self._archives_metadata),
             archive_catalog=dict(self._archives_metadata),
             vector_index=self._vector_index_metadata,
+            text_index=dict(self._text_index_metadata),
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(
@@ -2672,6 +2778,18 @@ class Runtime:
         return dict(self._vector_index_metadata)
 
     @property
+    def text_index(self) -> ITextSearchIndex | None:
+        return self._text_index
+
+    @property
+    def text_index_path(self) -> Path | None:
+        return self._text_index_path
+
+    @property
+    def text_index_metadata(self) -> dict[str, object]:
+        return dict(self._text_index_metadata)
+
+    @property
     def archive_storage(self) -> IStorageEngine | None:
         return self._archive_storage
 
@@ -2810,6 +2928,16 @@ class Runtime:
                     with contextlib.suppress(Exception):
                         close()
                 self._vector_index = None
+        if self._text_index is not None:
+            if self._worker is not None:
+                with contextlib.suppress(Exception):
+                    self._worker.submit(self._close_text_index()).result(timeout=5)
+            if self._text_index is not None:
+                close = getattr(self._text_index, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+                self._text_index = None
         self._api = None
         if self._worker is not None:
             self._worker.stop()
