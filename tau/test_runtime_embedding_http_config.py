@@ -326,6 +326,7 @@ async def test_embedding_http_config_env_explicit_precedence_metadata_and_invali
     ):
         monkeypatch.delenv(env_name, raising=False)
     invalid_cases: tuple[dict[str, Any], ...] = (
+        {"embedding_url": "", "embedding_model": "m"},
         {"embedding_url": "ftp://127.0.0.1/embeddings", "embedding_model": "m"},
         {
             "embedding_url": "http://user:pass@127.0.0.1/embeddings",
@@ -347,6 +348,11 @@ async def test_embedding_http_config_env_explicit_precedence_metadata_and_invali
             "embedding_url": "http://127.0.0.1/embeddings",
             "embedding_model": "m",
             "embedding_model_key": "bad key",
+        },
+        {
+            "embedding_url": "http://127.0.0.1/embeddings",
+            "embedding_model": "m",
+            "embedding_model_key": "",
         },
         {
             "embedding_url": "http://127.0.0.1/embeddings",

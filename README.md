@@ -525,6 +525,32 @@ PUT    /api/v1/archives/{archive_id}/stats
   capabilities `embedding`/`embedding.http` added when HTTP provider
   configured; API key is redacted from repr/metadata/responses; HTTP failures
   map to safe embedding errors; hash default/provider remain available;
+- local embedding provider config:
+  optional lazy `sentence_transformers` provider registered alongside hash
+  (and optional HTTP provider) via Runtime args `embedding_local_model`,
+  `embedding_local_model_key`, `embedding_local_dimension`,
+  `embedding_local_normalized`, `embedding_local_device`,
+  `embedding_local_batch`, injectable `embedding_local_loader` (tests/custom
+  loaders), and env `HELLEN_EMBEDDING_LOCAL_MODEL` plus
+  `HELLEN_EMBEDDING_LOCAL_MODEL_KEY`, `HELLEN_EMBEDDING_LOCAL_DIMENSION`,
+  `HELLEN_EMBEDDING_LOCAL_NORMALIZED`, `HELLEN_EMBEDDING_LOCAL_DEVICE`,
+  `HELLEN_EMBEDDING_LOCAL_BATCH`; explicit args override env, explicit
+  `embedding_local_model=None` disables env model; constructs
+  `LocalEmbeddingConfig`/`LocalSentenceTransformerProvider` (model_name,
+  model_id defaults model_name, model_key defaults `local@<model_id>`,
+  provider_id `local`, optional dimension, normalized true, device cpu/None,
+  batch, dtype float32); dependency/model load stays lazy (with or without
+  explicit dimension; placeholder spec used only for registry key and cleared
+  before first use) and injectable loader is not called at startup; invalid
+  local configs fail fast `ValueError`; local and HTTP providers are
+  independent and both can be registered together with hash default;
+  metadata `embedding` extended safely with `providers` (sorted provider ids),
+  `provider_details`, nested `http`/`local` details, flattened
+  `local_model/local_model_key/local_dimension/local_normalized/
+  local_device/local_batch`, model_keys, no secrets; capabilities add
+  `embedding` and `embedding.local` when local configured (plus
+  `embedding.http` independently); `/entities/{id}/embed` works with local
+  `model_key`, updates vector index live, persists/reopens;
 - entity embedding generation:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/embed` (scope
   `archive.write`; non-POST 405; allowlist preserved; reserved/missing

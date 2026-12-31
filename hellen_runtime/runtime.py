@@ -36,8 +36,11 @@ from hellen_harness.psi.contracts.alpha import (
     DynSummaryGenerator,
     EmbeddingProviderRegistry,
     EmbeddingValidationError,
+    HashEmbeddingProvider,
+    HttpEmbeddingProvider,
     ImageBackend,
     IModelProvider,
+    LocalSentenceTransformerProvider,
     SessionId,
     Step,
     Turn,
@@ -107,7 +110,11 @@ from hellen_runtime.dyn_summary import (
     RuntimeDynSummaryGenerator,
     fallback_dyn_summary_registry,
 )
-from hellen_runtime.embedding_config import EmbeddingConfig
+from hellen_runtime.embedding_config import (
+    EmbeddingConfig,
+    LocalEmbeddingProviderConfig,
+    register_local_embedding_provider,
+)
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.image_config import ImageConfig
@@ -1602,6 +1609,13 @@ class Runtime:
         embedding_timeout: float | None | _Unset = _UNSET,
         embedding_normalized: bool | None | _Unset = _UNSET,
         embedding_batch: int | None | _Unset = _UNSET,
+        embedding_local_model: str | None | _Unset = _UNSET,
+        embedding_local_model_key: str | None | _Unset = _UNSET,
+        embedding_local_dimension: int | None | _Unset = _UNSET,
+        embedding_local_normalized: bool | None | _Unset = _UNSET,
+        embedding_local_device: str | None | _Unset = _UNSET,
+        embedding_local_batch: int | None | _Unset = _UNSET,
+        embedding_local_loader: Callable[..., Any] | None = None,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1721,8 +1735,101 @@ class Runtime:
                 self._embedding_registry.register(http_embedding_provider)
             except EmbeddingValidationError as error:
                 raise ValueError(f"invalid HTTP embedding provider config: {error}") from error
-        self._embedding_metadata = self._embedding_config.metadata()
-        self._embedding_metadata["model_keys"] = list(self._embedding_registry.model_keys)
+        local_embedding_kwargs: dict[str, object] = {}
+        for embedding_arg_name, embedding_arg_value in (
+            ("embedding_local_model", embedding_local_model),
+            ("embedding_local_model_key", embedding_local_model_key),
+            ("embedding_local_dimension", embedding_local_dimension),
+            ("embedding_local_normalized", embedding_local_normalized),
+            ("embedding_local_device", embedding_local_device),
+            ("embedding_local_batch", embedding_local_batch),
+        ):
+            if embedding_arg_value is not _UNSET:
+                local_embedding_kwargs[embedding_arg_name] = embedding_arg_value
+        self._local_embedding_config = LocalEmbeddingProviderConfig.from_sources(
+            os.environ,
+            embedding_local_loader=embedding_local_loader,
+            **local_embedding_kwargs,
+        )
+        register_local_embedding_provider(
+            self._embedding_registry,
+            self._local_embedding_config,
+            loader=embedding_local_loader,
+        )
+        http_embedding_metadata = self._embedding_config.metadata()
+        local_embedding_metadata = self._local_embedding_config.metadata()
+        provider_ids: list[str] = []
+        provider_details: list[dict[str, object]] = []
+        for provider in self._embedding_registry.providers:
+            if isinstance(provider, LocalSentenceTransformerProvider):
+                local_config_meta = provider.config
+                provider_id = local_config_meta.provider_id
+                model_key_text = local_config_meta.model_key
+                model_id_text = local_config_meta.model_id or local_config_meta.model_name
+                dimension_value = local_config_meta.dimension
+                dtype_value = local_config_meta.dtype
+                normalized_value = local_config_meta.normalized
+                kind = "local"
+            elif isinstance(provider, HttpEmbeddingProvider):
+                http_config_meta = provider.config
+                provider_id = http_config_meta.provider_id
+                model_key_text = http_config_meta.model_key
+                model_id_text = http_config_meta.model
+                dimension_value = http_config_meta.dimension
+                dtype_value = http_config_meta.dtype
+                normalized_value = http_config_meta.normalized
+                kind = "http"
+            elif isinstance(provider, HashEmbeddingProvider):
+                spec = provider.spec
+                provider_id = spec.provider_id
+                model_key_text = spec.model_key
+                model_id_text = spec.model_id
+                dimension_value = spec.dimension
+                dtype_value = spec.dtype
+                normalized_value = spec.normalized
+                kind = "hash"
+            else:
+                try:
+                    spec = provider.spec
+                except Exception:
+                    continue
+                provider_id = spec.provider_id
+                model_key_text = spec.model_key
+                model_id_text = spec.model_id
+                dimension_value = spec.dimension
+                dtype_value = spec.dtype
+                normalized_value = spec.normalized
+                kind = "custom"
+            if provider_id not in provider_ids:
+                provider_ids.append(provider_id)
+            provider_details.append(
+                {
+                    "provider_id": provider_id,
+                    "model_key": model_key_text,
+                    "model_id": model_id_text,
+                    "dimension": dimension_value,
+                    "dtype": dtype_value,
+                    "normalized": normalized_value,
+                    "kind": kind,
+                }
+            )
+        self._embedding_metadata = {
+            **http_embedding_metadata,
+            "enabled": bool(
+                http_embedding_metadata["enabled"] or local_embedding_metadata["enabled"]
+            ),
+            "http": dict(http_embedding_metadata),
+            "local": dict(local_embedding_metadata),
+            "providers": sorted(provider_ids),
+            "provider_details": provider_details,
+            "model_keys": list(self._embedding_registry.model_keys),
+            "local_model": local_embedding_metadata["model_name"],
+            "local_model_key": local_embedding_metadata["model_key"],
+            "local_dimension": local_embedding_metadata["dimension"],
+            "local_normalized": local_embedding_metadata["normalized"],
+            "local_device": local_embedding_metadata["device"],
+            "local_batch": local_embedding_metadata["batch"],
+        }
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
@@ -2115,9 +2222,12 @@ class Runtime:
         if self._text_index_path is not None:
             capabilities.append("text_index")
             capabilities.append("archives.text_index")
-        if self._embedding_config.configured:
+        if self._embedding_config.configured or self._local_embedding_config.configured:
             capabilities.append("embedding")
+        if self._embedding_config.configured:
             capabilities.append("embedding.http")
+        if self._local_embedding_config.configured:
+            capabilities.append("embedding.local")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -2848,6 +2958,10 @@ class Runtime:
     @property
     def embedding_config(self) -> EmbeddingConfig:
         return self._embedding_config
+
+    @property
+    def local_embedding_config(self) -> LocalEmbeddingProviderConfig:
+        return self._local_embedding_config
 
     @property
     def embedding_metadata(self) -> dict[str, object]:
