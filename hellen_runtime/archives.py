@@ -1268,13 +1268,22 @@ class ArchiveCatalogService:
                 code="vector_index_unavailable",
                 status=503,
             ) from error
+        backend = "sqlite"
+        if self._vector_index_metadata is not None:
+            configured_backend = self._vector_index_metadata.get("backend")
+            if isinstance(configured_backend, str) and configured_backend:
+                backend = configured_backend
+            elif "Hnsw" in type(index).__name__:
+                backend = "hnsw"
+        elif "Hnsw" in type(index).__name__:
+            backend = "hnsw"
         metadata: dict[str, object] = {
             "enabled": True,
             "entries": int(stats.count),
             "models": int(stats.models),
             "model_keys": list(stats.model_keys),
             "archives": list(stats.archives),
-            "backend": "sqlite",
+            "backend": backend,
         }
         counters: dict[str, object] = {
             "rebuilt": True,

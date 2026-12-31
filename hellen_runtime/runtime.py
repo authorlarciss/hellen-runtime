@@ -83,6 +83,8 @@ from hellen_storage.psi.contracts.alpha import (
 )
 from hellen_storage.psi.contracts.beta import (
     ArtifactVectorIndexBuilder,
+    HnswUnavailableError,
+    HnswVectorIndex,
     SqliteFtsIndex,
     TextSearchIndexBuilder,
 )
@@ -1472,6 +1474,35 @@ def _resolve_vector_index_path(value: object, *, env: Mapping[str, str]) -> Path
     return path
 
 
+def _resolve_hnsw_index_path(value: object, *, env: Mapping[str, str]) -> Path | None:
+    if value is _UNSET:
+        env_raw = env.get("HELLEN_HNSW_INDEX_PATH")
+        if env_raw is None or not env_raw.strip():
+            return None
+        raw: object = env_raw
+    elif value is None:
+        return None
+    else:
+        raw = value
+    if isinstance(raw, Path):
+        path = raw.expanduser()
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("hnsw_index_path must be a non-empty path or None")
+        path = Path(text).expanduser()
+    else:
+        raise ValueError("hnsw_index_path must be a filesystem path or None")
+    try:
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"hnsw_index_path {str(path)!r} must be a directory path")
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"hnsw_index_path parent {str(path.parent)!r} is not a directory")
+    except OSError as error:
+        raise ValueError(f"hnsw_index_path is invalid: {error}") from error
+    return path
+
+
 def _resolve_text_index_path(value: object, *, env: Mapping[str, str]) -> Path | None:
     if value is _UNSET:
         env_raw = env.get("HELLEN_TEXT_INDEX_PATH")
@@ -1598,6 +1629,7 @@ class Runtime:
         *,
         archive_id: str | ArchiveId | None | _Unset = _UNSET,
         vector_index_path: Path | str | None | _Unset = _UNSET,
+        hnsw_index_path: Path | str | None | _Unset = _UNSET,
         text_index_path: Path | str | None | _Unset = _UNSET,
         embedding_registry: EmbeddingProviderRegistry | None = None,
         embedding_url: str | None | _Unset = _UNSET,
@@ -1692,10 +1724,26 @@ class Runtime:
             vector_index_path,
             env=os.environ,
         )
+        self._hnsw_index_path = _resolve_hnsw_index_path(
+            hnsw_index_path,
+            env=os.environ,
+        )
+        if self._vector_index_path is not None and self._hnsw_index_path is not None:
+            raise ValueError("vector_index_path and hnsw_index_path are mutually exclusive")
+        active_vector_path = (
+            self._hnsw_index_path if self._hnsw_index_path is not None else self._vector_index_path
+        )
+        self._vector_index_backend: str | None = (
+            "hnsw"
+            if self._hnsw_index_path is not None
+            else "sqlite"
+            if self._vector_index_path is not None
+            else None
+        )
         self._vector_index: IVectorIndex | None = None
         self._vector_index_metadata: dict[str, object] = {
             "enabled": False,
-            "path": None if self._vector_index_path is None else str(self._vector_index_path),
+            "path": None if active_vector_path is None else str(active_vector_path),
             "entries": 0,
         }
         self._text_index_path = _resolve_text_index_path(
@@ -2217,7 +2265,7 @@ class Runtime:
         capabilities.append("workspace")
         capabilities.append("workspace.read")
         capabilities.append("workspace.write")
-        if self._vector_index_path is not None:
+        if self._vector_index_backend is not None:
             capabilities.append("vector_index")
             capabilities.append("archives.vector_index")
         if self._text_index_path is not None:
@@ -2257,13 +2305,20 @@ class Runtime:
         )
 
     async def _init_vector_index(self, storage: IStorageEngine) -> None:
-        path = self._vector_index_path
+        hnsw_path = self._hnsw_index_path
+        sqlite_path = self._vector_index_path
+        path = hnsw_path if hnsw_path is not None else sqlite_path
         if path is None:
             return
+        backend = "hnsw" if hnsw_path is not None else "sqlite"
         resolver = StorageResolver()
         index: IVectorIndex | None = None
         try:
-            index = resolver.make_sqlite_vector_index(path)
+            if hnsw_path is not None:
+                index = HnswVectorIndex(hnsw_path)
+            else:
+                assert sqlite_path is not None
+                index = resolver.make_sqlite_vector_index(sqlite_path)
             result = await ArtifactVectorIndexBuilder(
                 storage,
                 on_error="skip",
@@ -2272,6 +2327,10 @@ class Runtime:
                 archive_id=None,
             )
             stats = result.stats
+        except HnswUnavailableError as error:
+            raise ValueError(
+                f"cannot initialize HNSW vector index at {str(path)!r}: {error}"
+            ) from error
         except Exception as error:
             if index is not None:
                 close = getattr(index, "close", None)
@@ -2287,7 +2346,7 @@ class Runtime:
             "models": int(stats.models),
             "model_keys": list(stats.model_keys),
             "archives": list(stats.archives),
-            "backend": "sqlite",
+            "backend": backend,
         }
 
     async def _close_vector_index(self) -> None:
@@ -2935,6 +2994,14 @@ class Runtime:
     @property
     def vector_index_path(self) -> Path | None:
         return self._vector_index_path
+
+    @property
+    def hnsw_index_path(self) -> Path | None:
+        return self._hnsw_index_path
+
+    @property
+    def vector_index_backend(self) -> str | None:
+        return self._vector_index_backend
 
     @property
     def vector_index_metadata(self) -> dict[str, object]:

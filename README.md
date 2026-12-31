@@ -678,6 +678,22 @@ PUT    /api/v1/archives/{archive_id}/stats
   absent), `score = text_score + vector_score`, `sources` ordered
   `["text","vector"]` subset, snippet from text hit or null; text-only hybrid
   allowed when both indexes are enabled;
+- optional HNSW vector index backend:
+  `hnsw_index_path` Runtime arg / env `HELLEN_HNSW_INDEX_PATH` / CLI
+  `--hnsw-index PATH|none` (directory path) selects `HnswVectorIndex` instead
+  of `SqliteVectorIndex`; `vector_index_path` and `hnsw_index_path` are
+  strictly mutually exclusive (both explicit/env configured → fail-fast
+  `ValueError` in Runtime constructor; explicit `None` disables its env side);
+  path must be a directory or absent with directory parent (file/parent-file/
+  empty → fail-fast `ValueError`); `HnswVectorIndex` is instantiated at
+  startup, so missing optional `hnswlib` fails fast with clear `ValueError`
+  mentioning `hnswlib` (no silent fallback); bootstrap and
+  `/vector-index/rebuild` use `ArtifactVectorIndexBuilder.build_into(...,
+  archive_id=None)` as with SQLite; metadata `vector_index.backend` is
+  `hnsw` (SQLite remains `sqlite`, disabled default metadata unchanged),
+  `Runtime.vector_index_backend`/`hnsw_index_path` exposed, capabilities
+  `vector_index`/`archives.vector_index` follow active backend, rebuild keeps
+  `backend`/directory `path`; HNSW persists in directory and reopens;
 - live vector index rebuild:
   `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
   archive.write/read/sessions → 403; non-POST 405); rebuilds the configured
