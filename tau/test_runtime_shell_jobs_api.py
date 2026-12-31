@@ -116,7 +116,13 @@ async def test_shell_jobs_http_list_get_output_owner_session_isolation(
         assert api_meta["scopes"] == {
             "read": SCOPE_SESSIONS_READ,
             "kill": SCOPE_SESSIONS_WRITE,
+            "input": SCOPE_SESSIONS_WRITE,
         }
+        endpoints = api_meta["endpoints"]
+        assert isinstance(endpoints, dict)
+        assert endpoints["input"] == (
+            "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/input"
+        )
         assert api_meta["owner_default"] == "shared"
         assert json.dumps(api_meta).find("secret") == -1
         assert ready_payload(info)["shell_jobs_api"] == api_meta

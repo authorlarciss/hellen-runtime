@@ -8,9 +8,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from hellen_harness.psi.contracts.alpha import DynOwner
-from hellen_harness.psi.contracts.beta import JobManager, ShellJobStatus
+from hellen_harness.psi.contracts.beta import (
+    MAX_STDIN_BYTES,
+    JobManager,
+    ShellJobStatus,
+    validate_sandbox_stdin,
+)
 
 SHELL_JOB_STATUSES = tuple(item.value for item in ShellJobStatus)
+MAX_SHELL_JOB_INPUT_BYTES = MAX_STDIN_BYTES
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9_.:-]+")
 
 
@@ -41,8 +47,13 @@ def shell_jobs_api_metadata(*, enabled: bool) -> dict[str, object]:
                 "GET /api/v1/sessions/{session_id}/shell-jobs/{job_id}/output?offset=&limit="
             ),
             "kill": "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/kill",
+            "input": ("POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/input"),
         },
-        "scopes": {"read": "sessions.read", "kill": "sessions.write"},
+        "scopes": {
+            "read": "sessions.read",
+            "kill": "sessions.write",
+            "input": "sessions.write",
+        },
         "owner_default": "shared",
         "owner_queries": ["owner", "participant_id"],
         "payload_fields": [
@@ -190,6 +201,127 @@ class ShellJobService:
         )
         return payload
 
+    async def input(
+        self,
+        session_id: str,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        owner = self.parse_owner(query)
+        key = _validate_job_id(job_id)
+        body = payload if payload is not None else {}
+        if not isinstance(body, Mapping):
+            raise ShellJobApiError("request body must be a JSON object")
+        unknown = set(body) - {"data", "eof"}
+        if unknown:
+            raise ShellJobApiError(f"unknown shell job input fields: {sorted(unknown)}")
+        if "data" not in body and "eof" not in body:
+            raise ShellJobApiError("data or eof is required")
+        data_value = ""
+        if "data" in body:
+            raw_data = body["data"]
+            if not isinstance(raw_data, str):
+                raise ShellJobApiError("data must be a UTF-8 string")
+            try:
+                validated = validate_sandbox_stdin(raw_data)
+            except ValueError as error:
+                raise ShellJobApiError(str(error)) from error
+            data_value = validated if validated is not None else ""
+        raw_eof = body.get("eof", False)
+        if not isinstance(raw_eof, bool):
+            raise ShellJobApiError("eof must be a boolean")
+        eof = raw_eof
+        current = self._manager.get(session_id, owner, key)
+        if current is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        status = _status_value(_field(current, "status", "running"))
+        if status != ShellJobStatus.RUNNING.value:
+            raise ShellJobApiError(
+                f"shell job {key!r} is not running (status={status})",
+                code="shell_job_not_running",
+                status=409,
+            )
+        if not bool(_field(current, "has_stdin", False)) or not bool(
+            _field(current, "stdin_open", False)
+        ):
+            raise ShellJobApiError(
+                f"shell job {key!r} stdin is closed",
+                code="shell_job_stdin_closed",
+                status=409,
+            )
+        try:
+            raw_result = self._manager.input(
+                session_id,
+                owner,
+                key,
+                data_value,
+                eof=eof,
+            )
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
+        except ValueError as error:
+            message = str(error)
+            if "not running" in message:
+                raise ShellJobApiError(
+                    message,
+                    code="shell_job_not_running",
+                    status=409,
+                ) from error
+            if "stdin is not open" in message:
+                raise ShellJobApiError(
+                    message,
+                    code="shell_job_stdin_closed",
+                    status=409,
+                ) from error
+            raise ShellJobApiError(message) from error
+        if result is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        return _safe_job_payload(result, session_id=session_id, owner=owner)
+
+    async def input_by_job_id(
+        self,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        key = _validate_job_id(job_id)
+        self.parse_owner(query)
+        match: Any | None = None
+        for job in self._manager.jobs:
+            raw_id = _field(job, "id", _field(job, "job_id", ""))
+            if str(raw_id) == key:
+                match = job
+                break
+        if match is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        session_id = str(_field(match, "session_id", ""))
+        if not session_id:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        return await self.input(
+            session_id,
+            query,
+            job_id=key,
+            payload=payload,
+        )
+
     async def kill(
         self,
         session_id: str,
@@ -336,6 +468,7 @@ def _safe_job_payload(
 
 
 __all__ = [
+    "MAX_SHELL_JOB_INPUT_BYTES",
     "SHELL_JOB_STATUSES",
     "ShellJobApiError",
     "ShellJobService",

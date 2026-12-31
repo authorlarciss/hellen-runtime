@@ -1293,7 +1293,21 @@ session-scoped endpoints:
 - `GET /api/v1/sessions/{id}/shell-jobs?status=&owner=&participant_id=`;
 - `GET /api/v1/sessions/{id}/shell-jobs/{job_id}`;
 - `GET /api/v1/sessions/{id}/shell-jobs/{job_id}/output?offset=&limit=`;
-- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/kill`.
+- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/kill`;
+- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/input` (global alias
+  `POST /api/v1/shell/jobs/{job_id}/input`): body `{data?: str, eof?: bool}`
+  (at least one of `data`/`eof`; unknown fields 400; `data` valid UTF-8 and
+  <=1 MiB decoded bytes (`MAX_SHELL_JOB_INPUT_BYTES`, request body limit
+  extended for JSON escaping); `eof` strict bool); forwards to
+  `JobManager.input(session_id, owner, job_id, data, eof=...)` with
+  session/owner/participant context from HTTP path/query; requires
+  `sessions.write` scope like kill (readers/blobs -> 403; session archive
+  allowlist preserved on both path variants); owner/session isolation via
+  `owner`/`participant_id` query (foreign/wrong owner/job/session -> 404
+  `not_found`); non-running job -> 409 `shell_job_not_running`;
+  non-interactive/closed stdin -> 409 `shell_job_stdin_closed`; wrong method
+  -> 405; response is safe job payload (`has_stdin/stdin_open/pty/status/...`,
+  no stdin/stdout/stderr/input data).
 
 Isolation and auth:
 
@@ -1305,7 +1319,8 @@ Isolation and auth:
   `sessions.write` (master/admin token works for both);
 - invalid status/owner/job_id/offset/limit → 400 `bad_request`; unknown job →
   404 `not_found`; killing non-running job → 409 `shell_job_not_running`;
-  wrong method → 405; shell sandbox off → 503 `shell_jobs_unavailable`.
+  wrong method → 405; shell sandbox off → 503 `shell_jobs_unavailable`;
+  input metadata endpoint/scopes included in `shell_jobs_api`.
 
 Safe payload:
 

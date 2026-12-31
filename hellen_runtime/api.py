@@ -84,6 +84,7 @@ from hellen_runtime.sessions import (
     parse_message_participant_selection,
 )
 from hellen_runtime.shell_jobs import (
+    MAX_SHELL_JOB_INPUT_BYTES,
     ShellJobApiError,
     ShellJobService,
 )
@@ -458,6 +459,11 @@ class RuntimeApi:
             )
         elif parsed.path == "/api/v1/archives/import":
             limit = max(MAX_REQUEST_BYTES, MAX_ARCHIVE_IMPORT_BYTES)
+        elif "/shell-jobs/" in parsed.path and parsed.path.endswith("/input"):
+            limit = max(
+                MAX_REQUEST_BYTES,
+                MAX_SHELL_JOB_INPUT_BYTES * 6 + 16384,
+            )
         else:
             limit = MAX_REQUEST_BYTES
         if length < 0:
@@ -946,6 +952,15 @@ class RuntimeApi:
 
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
             return await self._route_sessions(method, path, query, body, auth)
+
+        if path.startswith("/api/v1/shell/jobs/"):
+            return await self._route_shell_job_input_global(
+                method,
+                path,
+                query,
+                body,
+                auth,
+            )
 
         return 404, {"code": "not_found"}
 
@@ -2122,6 +2137,7 @@ class RuntimeApi:
                     session_id,
                     tail[1:],
                     query,
+                    body,
                     service,
                 )
             return 404, {"code": "not_found"}
@@ -2442,6 +2458,7 @@ class RuntimeApi:
         session_id: str,
         tail: list[str],
         query: dict[str, list[str]],
+        body: bytes,
         session_service: SessionServiceApi,
     ) -> tuple[int, dict[str, object]]:
         if self._shell_job_service is None:
@@ -2489,9 +2506,59 @@ class RuntimeApi:
                     query,
                     job_id=tail[0],
                 )
+            if len(tail) == 2 and tail[1] == "input":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await self._shell_job_service.input(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                    payload=payload,
+                )
             return 404, {"code": "not_found"}
         except ShellJobApiError as error:
             return error.http_status, error.to_problem()
+
+    async def _route_shell_job_input_global(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        parts = [part for part in path.split("/") if part]
+        if len(parts) != 6 or parts[:4] != ["api", "v1", "shell", "jobs"] or parts[5] != "input":
+            return 404, {"code": "not_found"}
+        if method != "POST":
+            return 405, {"code": "method_not_allowed"}
+        scope_error = self._require_scope(principal, SCOPE_SESSIONS_WRITE)
+        if scope_error is not None:
+            return scope_error
+        if self._shell_job_service is None:
+            return 503, {
+                "code": "shell_jobs_unavailable",
+                "message": "shell jobs are not configured",
+            }
+        session_archive = (
+            self._archive_engine.archive_id if self._archive_engine is not None else None
+        )
+        if session_archive is not None:
+            archive_error = self._forbidden_archive(principal, session_archive)
+            if archive_error is not None:
+                return archive_error
+        try:
+            payload = _json_body(body) if body else {}
+            return 200, await self._shell_job_service.input_by_job_id(
+                query,
+                job_id=parts[4],
+                payload=payload,
+            )
+        except ShellJobApiError as error:
+            return error.http_status, error.to_problem()
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
 
     async def _route_lease(
         self,
