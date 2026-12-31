@@ -848,7 +848,17 @@ class RuntimeApi:
                 metadata, counters = await archive_service.rebuild_vector_index()
             except ArchiveCatalogApiError as error:
                 return error.http_status, error.to_problem()
-            metadata["path"] = self._vector_index_metadata.get("path")
+            previous_metadata = dict(self._vector_index_metadata)
+            metadata["path"] = previous_metadata.get("path")
+            for tuning_key in (
+                "hnsw",
+                "hnsw_m",
+                "hnsw_ef_construction",
+                "hnsw_ef_search",
+                "hnsw_exact_scan_threshold",
+            ):
+                if tuning_key in previous_metadata:
+                    metadata[tuning_key] = previous_metadata[tuning_key]
             self._vector_index_metadata.clear()
             self._vector_index_metadata.update(metadata)
             response: dict[str, object] = {

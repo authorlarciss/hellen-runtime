@@ -1503,6 +1503,34 @@ def _resolve_hnsw_index_path(value: object, *, env: Mapping[str, str]) -> Path |
     return path
 
 
+def _resolve_hnsw_int_option(
+    value: object,
+    *,
+    env: Mapping[str, str],
+    env_name: str,
+    arg_name: str,
+    default: int,
+    minimum: int,
+) -> tuple[int, bool]:
+    if value is not _UNSET:
+        if value is None:
+            return default, False
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{arg_name} must be an integer >= {minimum}")
+        number = value
+    else:
+        env_raw = env.get(env_name)
+        if env_raw is None or not env_raw.strip():
+            return default, False
+        try:
+            number = int(env_raw.strip())
+        except ValueError as error:
+            raise ValueError(f"{arg_name} must be an integer >= {minimum}") from error
+    if number < minimum:
+        raise ValueError(f"{arg_name} must be an integer >= {minimum}")
+    return number, True
+
+
 def _resolve_text_index_path(value: object, *, env: Mapping[str, str]) -> Path | None:
     if value is _UNSET:
         env_raw = env.get("HELLEN_TEXT_INDEX_PATH")
@@ -1630,6 +1658,10 @@ class Runtime:
         archive_id: str | ArchiveId | None | _Unset = _UNSET,
         vector_index_path: Path | str | None | _Unset = _UNSET,
         hnsw_index_path: Path | str | None | _Unset = _UNSET,
+        hnsw_m: int | None | _Unset = _UNSET,
+        hnsw_ef_construction: int | None | _Unset = _UNSET,
+        hnsw_ef_search: int | None | _Unset = _UNSET,
+        hnsw_exact_scan_threshold: int | None | _Unset = _UNSET,
         text_index_path: Path | str | None | _Unset = _UNSET,
         embedding_registry: EmbeddingProviderRegistry | None = None,
         embedding_url: str | None | _Unset = _UNSET,
@@ -1740,6 +1772,51 @@ class Runtime:
             if self._vector_index_path is not None
             else None
         )
+        hnsw_m_value, hnsw_m_set = _resolve_hnsw_int_option(
+            hnsw_m,
+            env=os.environ,
+            env_name="HELLEN_HNSW_M",
+            arg_name="hnsw_m",
+            default=16,
+            minimum=2,
+        )
+        hnsw_ef_construction_value, hnsw_ef_construction_set = _resolve_hnsw_int_option(
+            hnsw_ef_construction,
+            env=os.environ,
+            env_name="HELLEN_HNSW_EF_CONSTRUCTION",
+            arg_name="hnsw_ef_construction",
+            default=200,
+            minimum=1,
+        )
+        hnsw_ef_search_value, hnsw_ef_search_set = _resolve_hnsw_int_option(
+            hnsw_ef_search,
+            env=os.environ,
+            env_name="HELLEN_HNSW_EF_SEARCH",
+            arg_name="hnsw_ef_search",
+            default=50,
+            minimum=1,
+        )
+        hnsw_exact_scan_threshold_value, hnsw_exact_scan_threshold_set = _resolve_hnsw_int_option(
+            hnsw_exact_scan_threshold,
+            env=os.environ,
+            env_name="HELLEN_HNSW_EXACT_SCAN_THRESHOLD",
+            arg_name="hnsw_exact_scan_threshold",
+            default=256,
+            minimum=0,
+        )
+        if (
+            hnsw_m_set
+            or hnsw_ef_construction_set
+            or hnsw_ef_search_set
+            or hnsw_exact_scan_threshold_set
+        ) and self._hnsw_index_path is None:
+            raise ValueError("HNSW tuning options require hnsw_index_path")
+        self._hnsw_tuning: dict[str, int] = {
+            "m": hnsw_m_value,
+            "ef_construction": hnsw_ef_construction_value,
+            "ef_search": hnsw_ef_search_value,
+            "exact_scan_threshold": hnsw_exact_scan_threshold_value,
+        }
         self._vector_index: IVectorIndex | None = None
         self._vector_index_metadata: dict[str, object] = {
             "enabled": False,
@@ -2268,6 +2345,8 @@ class Runtime:
         if self._vector_index_backend is not None:
             capabilities.append("vector_index")
             capabilities.append("archives.vector_index")
+        if self._vector_index_backend == "hnsw":
+            capabilities.append("vector_index.hnsw")
         if self._text_index_path is not None:
             capabilities.append("text_index")
             capabilities.append("archives.text_index")
@@ -2315,7 +2394,13 @@ class Runtime:
         index: IVectorIndex | None = None
         try:
             if hnsw_path is not None:
-                index = HnswVectorIndex(hnsw_path)
+                index = HnswVectorIndex(
+                    hnsw_path,
+                    M=self._hnsw_tuning["m"],
+                    ef_construction=self._hnsw_tuning["ef_construction"],
+                    ef_search=self._hnsw_tuning["ef_search"],
+                    exact_scan_threshold=self._hnsw_tuning["exact_scan_threshold"],
+                )
             else:
                 assert sqlite_path is not None
                 index = resolver.make_sqlite_vector_index(sqlite_path)
@@ -2348,6 +2433,15 @@ class Runtime:
             "archives": list(stats.archives),
             "backend": backend,
         }
+        if backend == "hnsw":
+            tuning = dict(self._hnsw_tuning)
+            self._vector_index_metadata["hnsw"] = tuning
+            self._vector_index_metadata["hnsw_m"] = tuning["m"]
+            self._vector_index_metadata["hnsw_ef_construction"] = tuning["ef_construction"]
+            self._vector_index_metadata["hnsw_ef_search"] = tuning["ef_search"]
+            self._vector_index_metadata["hnsw_exact_scan_threshold"] = tuning[
+                "exact_scan_threshold"
+            ]
 
     async def _close_vector_index(self) -> None:
         index = self._vector_index
@@ -3002,6 +3096,10 @@ class Runtime:
     @property
     def vector_index_backend(self) -> str | None:
         return self._vector_index_backend
+
+    @property
+    def hnsw_tuning(self) -> dict[str, int]:
+        return dict(self._hnsw_tuning)
 
     @property
     def vector_index_metadata(self) -> dict[str, object]:

@@ -693,7 +693,19 @@ PUT    /api/v1/archives/{archive_id}/stats
   `hnsw` (SQLite remains `sqlite`, disabled default metadata unchanged),
   `Runtime.vector_index_backend`/`hnsw_index_path` exposed, capabilities
   `vector_index`/`archives.vector_index` follow active backend, rebuild keeps
-  `backend`/directory `path`; HNSW persists in directory and reopens;
+  `backend`/directory `path`; HNSW persists in directory and reopens; HNSW
+  tuning args/env `hnsw_m`/`HELLEN_HNSW_M` (default 16, min 2),
+  `hnsw_ef_construction`/`HELLEN_HNSW_EF_CONSTRUCTION` (default 200, min 1),
+  `hnsw_ef_search`/`HELLEN_HNSW_EF_SEARCH` (default 50, min 1),
+  `hnsw_exact_scan_threshold`/`HELLEN_HNSW_EXACT_SCAN_THRESHOLD` (default
+  256, min 0) validated at Runtime init (explicit args require int, env
+  strings parsed) and passed to `HnswVectorIndex(...)`; tuning without
+  `hnsw_index_path` fails fast `ValueError` (explicit `None` clears env
+  setting); metadata `vector_index` for HNSW includes flattened
+  `hnsw_m/hnsw_ef_construction/hnsw_ef_search/hnsw_exact_scan_threshold` and
+  nested `hnsw` defaults/effective values, preserved across rebuild/live
+  updates; capability `vector_index.hnsw` when active; default SQLite/disabled
+  metadata unchanged;
 - live vector index rebuild:
   `POST /api/v1/vector-index/rebuild` (scope `settings.write` — fixed choice;
   archive.write/read/sessions → 403; non-POST 405); rebuilds the configured

@@ -48,6 +48,10 @@ def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "HELLEN_ARCHIVE_ID",
         "HELLEN_VECTOR_INDEX_PATH",
         "HELLEN_HNSW_INDEX_PATH",
+        "HELLEN_HNSW_M",
+        "HELLEN_HNSW_EF_CONSTRUCTION",
+        "HELLEN_HNSW_EF_SEARCH",
+        "HELLEN_HNSW_EXACT_SCAN_THRESHOLD",
         "HELLEN_TEXT_INDEX_PATH",
         "HELLEN_MODEL_API_KEY",
         "HELLEN_MODEL_URL",
@@ -512,3 +516,227 @@ async def test_real_hnswlib_runtime_startup_smoke(tmp_path: Path) -> None:
         assert info.vector_index["entries"] == 0
     finally:
         runtime.stop()
+
+
+async def test_hnsw_tuning_defaults_overrides_env_invalid_and_without_backend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setitem(sys.modules, "hnswlib", fake_hnswlib())
+    reader = "reader"
+    settings_writer = "settings-writer"
+    client_tokens = {
+        reader: ClientToken("r", "user:r", frozenset({SCOPE_ARCHIVE_READ})),
+        settings_writer: ClientToken(
+            "sw",
+            "user:sw",
+            frozenset({SCOPE_SETTINGS_WRITE}),
+        ),
+    }
+    data_dir = tmp_path / "data"
+
+    # Default tuning values.
+    default_dir = tmp_path / "hnsw-defaults"
+    default_runtime = Runtime(
+        data_dir,
+        hnsw_index_path=default_dir,
+        client_tokens=client_tokens,
+    )
+    default_info = await default_runtime.start()
+    try:
+        tuning = {
+            "m": 16,
+            "ef_construction": 200,
+            "ef_search": 50,
+            "exact_scan_threshold": 256,
+        }
+        assert default_info.vector_index["hnsw"] == tuning
+        assert default_info.vector_index["hnsw_m"] == 16
+        assert default_info.vector_index["hnsw_ef_construction"] == 200
+        assert default_info.vector_index["hnsw_ef_search"] == 50
+        assert default_info.vector_index["hnsw_exact_scan_threshold"] == 256
+        assert default_runtime.hnsw_tuning == tuning
+        index: Any = default_runtime.vector_index
+        assert index is not None
+        assert index._M == 16
+        assert index._ef_construction == 200
+        assert index._ef_search == 50
+        assert index._exact_scan_threshold == 256
+        assert "vector_index.hnsw" in default_info.capabilities
+        status, caps = _request(
+            default_info.api_url + "/api/v1/capabilities",
+            token=reader,
+        )
+        assert status == 200
+        assert caps["vector_index"]["hnsw"] == tuning
+        ready_vector = ready_payload(default_info)["vector_index"]
+        assert isinstance(ready_vector, dict)
+        assert ready_vector["hnsw"] == tuning
+    finally:
+        default_runtime.stop()
+
+    # Env tuning values.
+    monkeypatch.setenv("HELLEN_HNSW_M", "24")
+    monkeypatch.setenv("HELLEN_HNSW_EF_CONSTRUCTION", "300")
+    monkeypatch.setenv("HELLEN_HNSW_EF_SEARCH", "75")
+    monkeypatch.setenv("HELLEN_HNSW_EXACT_SCAN_THRESHOLD", "512")
+    env_runtime = Runtime(
+        data_dir,
+        hnsw_index_path=tmp_path / "hnsw-env",
+        client_tokens=client_tokens,
+    )
+    env_info = await env_runtime.start()
+    try:
+        env_tuning = {
+            "m": 24,
+            "ef_construction": 300,
+            "ef_search": 75,
+            "exact_scan_threshold": 512,
+        }
+        assert env_info.vector_index["hnsw"] == env_tuning
+        assert env_info.vector_index["hnsw_m"] == 24
+        assert env_info.vector_index["hnsw_ef_construction"] == 300
+        assert env_info.vector_index["hnsw_ef_search"] == 75
+        assert env_info.vector_index["hnsw_exact_scan_threshold"] == 512
+        env_index: Any = env_runtime.vector_index
+        assert env_index is not None
+        assert env_index._M == 24
+        assert env_index._ef_construction == 300
+        assert env_index._ef_search == 75
+        assert env_index._exact_scan_threshold == 512
+    finally:
+        env_runtime.stop()
+
+    # Explicit args override env; rebuild preserves tuning metadata.
+    explicit_runtime = Runtime(
+        data_dir,
+        hnsw_index_path=tmp_path / "hnsw-explicit",
+        client_tokens=client_tokens,
+        hnsw_m=32,
+        hnsw_ef_construction=400,
+        hnsw_ef_search=90,
+        hnsw_exact_scan_threshold=128,
+    )
+    explicit_info = await explicit_runtime.start()
+    try:
+        explicit_tuning = {
+            "m": 32,
+            "ef_construction": 400,
+            "ef_search": 90,
+            "exact_scan_threshold": 128,
+        }
+        assert explicit_info.vector_index["hnsw"] == explicit_tuning
+        assert explicit_info.vector_index["hnsw_m"] == 32
+        explicit_index: Any = explicit_runtime.vector_index
+        assert explicit_index is not None
+        assert explicit_index._M == 32
+        assert explicit_index._ef_construction == 400
+        assert explicit_index._ef_search == 90
+        assert explicit_index._exact_scan_threshold == 128
+        status, rebuilt = _request(
+            explicit_info.api_url + "/api/v1/vector-index/rebuild",
+            method="POST",
+            token=settings_writer,
+            payload={},
+        )
+        assert status == 200
+        assert rebuilt["backend"] == "hnsw"
+        assert rebuilt["hnsw"] == explicit_tuning
+        assert rebuilt["hnsw_m"] == 32
+        assert rebuilt["hnsw_ef_construction"] == 400
+        assert rebuilt["hnsw_ef_search"] == 90
+        assert rebuilt["hnsw_exact_scan_threshold"] == 128
+        status, caps = _request(
+            explicit_info.api_url + "/api/v1/capabilities",
+            token=reader,
+        )
+        assert status == 200
+        assert caps["vector_index"]["hnsw"] == explicit_tuning
+    finally:
+        explicit_runtime.stop()
+
+    # exact_scan_threshold=0 is valid; explicit None clears env tuning.
+    monkeypatch.delenv("HELLEN_HNSW_M", raising=False)
+    monkeypatch.delenv("HELLEN_HNSW_EF_CONSTRUCTION", raising=False)
+    monkeypatch.delenv("HELLEN_HNSW_EF_SEARCH", raising=False)
+    monkeypatch.setenv("HELLEN_HNSW_EXACT_SCAN_THRESHOLD", "512")
+    zero_runtime = Runtime(
+        data_dir,
+        hnsw_index_path=tmp_path / "hnsw-zero",
+        hnsw_m=16,
+        hnsw_ef_construction=200,
+        hnsw_ef_search=50,
+        hnsw_exact_scan_threshold=0,
+    )
+    zero_info = await zero_runtime.start()
+    try:
+        assert zero_info.vector_index["hnsw_exact_scan_threshold"] == 0
+        zero_index: Any = zero_runtime.vector_index
+        assert zero_index is not None
+        assert zero_index._exact_scan_threshold == 0
+    finally:
+        zero_runtime.stop()
+
+    # Tuning options without hnsw_index_path fail fast; explicit None clears env.
+    monkeypatch.delenv("HELLEN_HNSW_EXACT_SCAN_THRESHOLD", raising=False)
+    for kwargs in (
+        {"hnsw_m": 32},
+        {"hnsw_ef_construction": 300},
+        {"hnsw_ef_search": 75},
+        {"hnsw_exact_scan_threshold": 128},
+        {"vector_index_path": tmp_path / "vectors.sqlite", "hnsw_m": 32},
+    ):
+        with pytest.raises(ValueError, match="require hnsw_index_path"):
+            Runtime(data_dir, **kwargs)
+    monkeypatch.setenv("HELLEN_HNSW_M", "24")
+    with pytest.raises(ValueError, match="require hnsw_index_path"):
+        Runtime(data_dir)
+    clear_runtime = Runtime(data_dir, hnsw_m=None)
+    clear_info = await clear_runtime.start()
+    try:
+        assert clear_info.vector_index == {
+            "enabled": False,
+            "path": None,
+            "entries": 0,
+        }
+        assert clear_runtime.hnsw_tuning == {
+            "m": 16,
+            "ef_construction": 200,
+            "ef_search": 50,
+            "exact_scan_threshold": 256,
+        }
+    finally:
+        clear_runtime.stop()
+    monkeypatch.delenv("HELLEN_HNSW_M", raising=False)
+
+    # Invalid tuning values fail fast with or without an HNSW path.
+    invalid_cases: tuple[dict[str, Any], ...] = (
+        {"hnsw_m": 0},
+        {"hnsw_m": 1},
+        {"hnsw_m": True},
+        {"hnsw_m": "16"},
+        {"hnsw_m": 16.0},
+        {"hnsw_ef_construction": 0},
+        {"hnsw_ef_construction": -1},
+        {"hnsw_ef_construction": True},
+        {"hnsw_ef_construction": "200"},
+        {"hnsw_ef_search": 0},
+        {"hnsw_ef_search": -1},
+        {"hnsw_ef_search": True},
+        {"hnsw_ef_search": "50"},
+        {"hnsw_exact_scan_threshold": -1},
+        {"hnsw_exact_scan_threshold": True},
+        {"hnsw_exact_scan_threshold": "256"},
+    )
+    for kwargs in invalid_cases:
+        with pytest.raises(ValueError):
+            Runtime(data_dir, hnsw_index_path=tmp_path / "hnsw-invalid", **kwargs)
+    monkeypatch.setenv("HELLEN_HNSW_M", "1")
+    with pytest.raises(ValueError):
+        Runtime(data_dir, hnsw_index_path=tmp_path / "hnsw-invalid-env")
+    monkeypatch.delenv("HELLEN_HNSW_M", raising=False)
+    monkeypatch.setenv("HELLEN_HNSW_EF_SEARCH", "0")
+    with pytest.raises(ValueError):
+        Runtime(data_dir, hnsw_index_path=tmp_path / "hnsw-invalid-env2")
+    monkeypatch.delenv("HELLEN_HNSW_EF_SEARCH", raising=False)
