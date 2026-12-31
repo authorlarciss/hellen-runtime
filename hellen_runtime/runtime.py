@@ -2176,6 +2176,7 @@ class Runtime:
                     "shell.jobs.api",
                     "shell.job_start",
                     "shell.job_status",
+                    "shell.job_input",
                     "shell.job_output",
                     "shell.job_kill",
                     "shell.job_list",
