@@ -225,6 +225,12 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
         await _seed_entity(
             seed_runtime,
             archive_id="legacy",
+            entity_id="doc-c",
+            title="gamma searchable text",
+        )
+        await _seed_entity(
+            seed_runtime,
+            archive_id="legacy",
             entity_id="no-text",
             title=None,
         )
@@ -292,6 +298,12 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
         assert embedded["embedding"]["content_hash"] == embedded["content_hash"]
         assert embedded["entity"]["id"] == "doc-a"
         assert embedded["entity"]["rev"] == embedded["rev"]
+        assert embedded["indexed"] is True
+        assert embedded["warning"] is None
+        assert runtime.vector_index_metadata["entries"] == 1
+        status, caps = _request(base + "/api/v1/capabilities", token=reader)
+        assert status == 200
+        assert caps["vector_index"]["entries"] == 1
         serialized = json.dumps(embedded)
         assert secret not in serialized
         assert "provenance" not in serialized
@@ -373,7 +385,7 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
             assert status == 400, payload
             assert problem["code"] == "bad_request"
 
-        # Embed second entity, then rebuild vector index and search.
+        # Multiple embeddings update the live index immediately (no rebuild).
         status, embedded_b = _request(
             base + "/api/v1/archives/legacy/entities/doc-b/embed",
             method="POST",
@@ -381,6 +393,15 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
             payload={},
         )
         assert status == 200
+        assert embedded_b["indexed"] is True
+        status, embedded_c = _request(
+            base + "/api/v1/archives/legacy/entities/doc-c/embed",
+            method="POST",
+            token=writer,
+            payload={},
+        )
+        assert status == 200
+        assert embedded_c["indexed"] is True
         status, arc_embedded = _request(
             base + "/api/v1/archives/arc-a/entities/arc-doc/embed",
             method="POST",
@@ -389,17 +410,10 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
         )
         assert status == 200
         assert arc_embedded["archive_id"] == "arc-a"
-        status, rebuilt = _request(
-            base + "/api/v1/vector-index/rebuild",
-            method="POST",
-            token=settings_writer,
-            payload={},
-        )
-        assert status == 200
-        assert rebuilt["entries"] >= 3
-        assert "hellen.hash@1" in rebuilt["model_keys"]
-        assert "legacy" in rebuilt["archives"]
-        assert "arc-a" in rebuilt["archives"]
+        assert arc_embedded["indexed"] is True
+        live_entries = _int_value(runtime.vector_index_metadata["entries"])
+        assert live_entries == 5
+        # Similarity works immediately after embed without rebuild.
         status, similar = _request(
             base + "/api/v1/archives/legacy/similar",
             method="POST",
@@ -409,8 +423,55 @@ async def test_embed_entity_generation_cas_axes_reopen_vector_search_and_errors(
         assert status == 200
         similar_ids = [hit["id"] for hit in similar["hits"]]
         assert "doc-b" in similar_ids
+        assert "doc-c" in similar_ids
         assert "doc-a" not in similar_ids
         assert similar["model"] == "hellen.hash@1"
+        # Use the actual embedding vector for doc-a through entity mode artifact.
+        doc_a_entity = await storage.get(EntityId("doc-a"), archive_id="legacy")
+        assert doc_a_entity is not None
+        doc_a_artifact = await storage.get_artifact(
+            doc_a_entity.artifacts["embedding"].content_hash
+        )
+        assert doc_a_artifact is not None
+        doc_a_vector = list(decode_embedding(doc_a_artifact.data))
+        status, vector_mode = _request(
+            base + "/api/v1/archives/legacy/similar",
+            method="POST",
+            token=reader,
+            payload={"vector": doc_a_vector, "model": "hellen.hash@1", "k": 10},
+        )
+        assert status == 200
+        vector_mode_ids = [hit["id"] for hit in vector_mode["hits"]]
+        assert "doc-a" in vector_mode_ids
+        assert "doc-b" in vector_mode_ids
+        assert "doc-c" in vector_mode_ids
+        # Tombstone embedded entity is filtered from similarity despite stale entry.
+        doc_c_entity = await storage.get(EntityId("doc-c"), archive_id="legacy")
+        assert doc_c_entity is not None
+        errors = await storage.upsert(replace(doc_c_entity, deleted_at=NOW))
+        assert not errors, errors
+        status, similar_after_tombstone = _request(
+            base + "/api/v1/archives/legacy/similar",
+            method="POST",
+            token=reader,
+            payload={"entity_id": "doc-a", "k": 10},
+        )
+        assert status == 200
+        after_tombstone_ids = [hit["id"] for hit in similar_after_tombstone["hits"]]
+        assert "doc-b" in after_tombstone_ids
+        assert "doc-c" not in after_tombstone_ids
+        # Rebuild remains available and preserves live metadata parity.
+        status, rebuilt = _request(
+            base + "/api/v1/vector-index/rebuild",
+            method="POST",
+            token=settings_writer,
+            payload={},
+        )
+        assert status == 200
+        assert rebuilt["entries"] == 4
+        assert "hellen.hash@1" in rebuilt["model_keys"]
+        assert "legacy" in rebuilt["archives"]
+        assert "arc-a" in rebuilt["archives"]
 
         # CAS stale/current expected_rev and invalid payloads.
         current = await storage.get(EntityId("doc-a"), archive_id="legacy")
@@ -623,6 +684,8 @@ async def test_embed_custom_provider_registry_and_result_mismatch(
         assert embedded["dimension"] == 4
         assert embedded["media_type"] == EMBEDDING_MEDIA_TYPE
         assert embedded["size"] == 4 * 4
+        assert embedded["indexed"] is True
+        assert embedded["warning"] is None
         storage: Any = runtime.archive_storage
         assert storage is not None
         entity = await storage.get(EntityId("custom-doc"), archive_id="legacy")
@@ -664,3 +727,100 @@ async def test_embed_custom_provider_registry_and_result_mismatch(
         assert [hit["id"] for hit in similar["hits"]] == ["custom-doc"]
     finally:
         runtime.stop()
+
+
+class BrokenVectorIndex:
+    def upsert(self, ref: Any, vector: Any) -> None:
+        raise RuntimeError("boom")
+
+    def stats(self, archive_id: Any = None) -> Any:
+        raise RuntimeError("boom")
+
+
+async def test_embed_vector_index_disabled_and_error_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    reader = "reader"
+    writer = "writer"
+    client_tokens = {
+        reader: ClientToken("r", "user:r", frozenset({SCOPE_ARCHIVE_READ})),
+        writer: ClientToken("w", "user:w", frozenset({SCOPE_ARCHIVE_WRITE})),
+    }
+    data_dir = tmp_path / "data"
+    seed_runtime = Runtime(data_dir, client_tokens=client_tokens)
+    await seed_runtime.start()
+    try:
+        await _seed_entity(
+            seed_runtime,
+            archive_id="legacy",
+            entity_id="doc",
+            title="fallback searchable text",
+        )
+    finally:
+        seed_runtime.stop()
+
+    # Index disabled: embedding/entity still succeed with indexed=false warning.
+    disabled_runtime = Runtime(data_dir, client_tokens=client_tokens)
+    disabled_info = await disabled_runtime.start()
+    try:
+        assert disabled_info.vector_index["enabled"] is False
+        status, disabled_embed = _request(
+            disabled_info.api_url + "/api/v1/archives/legacy/entities/doc/embed",
+            method="POST",
+            token=writer,
+            payload={},
+        )
+        assert status == 200
+        assert disabled_embed["indexed"] is False
+        assert disabled_embed["warning"] == "vector_index_disabled"
+        storage: Any = disabled_runtime.archive_storage
+        assert storage is not None
+        stored = await storage.get(EntityId("doc"), archive_id="legacy")
+        assert stored is not None
+        assert stored.artifacts["embedding"].content_hash == disabled_embed["content_hash"]
+        assert disabled_runtime.vector_index_metadata == {
+            "enabled": False,
+            "path": None,
+            "entries": 0,
+        }
+    finally:
+        disabled_runtime.stop()
+
+    # Index error: upsert failure is reported as warning; entity/artifact persist.
+    error_runtime = Runtime(
+        data_dir,
+        vector_index_path=tmp_path / "vectors.sqlite",
+        client_tokens=client_tokens,
+    )
+    error_info = await error_runtime.start()
+    try:
+        api = error_runtime._api
+        assert api is not None
+        service = api._archives_service
+        assert service is not None
+        original_index = service._vector_index
+        service._vector_index = BrokenVectorIndex()  # type: ignore[assignment]
+        try:
+            status, error_embed = _request(
+                error_info.api_url + "/api/v1/archives/legacy/entities/doc/embed",
+                method="POST",
+                token=writer,
+                payload={"text": "broken index fallback"},
+            )
+        finally:
+            service._vector_index = original_index
+        assert status == 200
+        assert error_embed["indexed"] is False
+        assert error_embed["warning"] is not None
+        assert error_embed["warning"].startswith("vector_index_update_failed")
+        assert "boom" not in error_embed["warning"]
+        storage = error_runtime.archive_storage
+        assert storage is not None
+        stored = await storage.get(EntityId("doc"), archive_id="legacy")
+        assert stored is not None
+        assert stored.artifacts["embedding"].content_hash == error_embed["content_hash"]
+        assert stored.rev == error_embed["rev"]
+    finally:
+        error_runtime.stop()

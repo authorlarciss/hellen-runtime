@@ -48,6 +48,7 @@ from hellen_harness.psi.contracts.alpha import (
     EmbeddingValidationError,
 )
 from hellen_storage.psi.contracts.alpha import (
+    EmbeddingRef,
     ISimilarityIndex,
     IStorageEngine,
     ITextSearchIndex,
@@ -311,6 +312,7 @@ class ArchiveCatalogService:
         vector_index: IVectorIndex | None = None,
         text_index: ITextSearchIndex | None = None,
         embedding_registry: EmbeddingProviderRegistry | None = None,
+        vector_index_metadata: dict[str, object] | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
@@ -320,6 +322,7 @@ class ArchiveCatalogService:
         self._embedding_registry = (
             embedding_registry if embedding_registry is not None else EmbeddingProviderRegistry()
         )
+        self._vector_index_metadata = vector_index_metadata
 
     @property
     def catalog(self) -> ArchiveCatalog:
@@ -336,6 +339,21 @@ class ArchiveCatalogService:
     @property
     def embedding_registry(self) -> EmbeddingProviderRegistry:
         return self._embedding_registry
+
+    def _refresh_vector_index_metadata(self) -> None:
+        metadata = self._vector_index_metadata
+        index = self._vector_index
+        if metadata is None or index is None:
+            return
+        try:
+            stats = index.stats(archive_id=None)
+        except Exception:
+            return
+        metadata["enabled"] = True
+        metadata["entries"] = int(stats.count)
+        metadata["models"] = int(stats.models)
+        metadata["model_keys"] = list(stats.model_keys)
+        metadata["archives"] = list(stats.archives)
 
     async def rebuild_text_index(self) -> tuple[dict[str, object], dict[str, object]]:
         index = self._text_index
@@ -853,6 +871,27 @@ class ArchiveCatalogService:
                 code="entity_conflict",
                 status=409,
             )
+        indexed = False
+        warning: str | None = None
+        index = self._vector_index
+        if index is None:
+            warning = "vector_index_disabled"
+        else:
+            try:
+                embedding_ref = EmbeddingRef.from_artifact(
+                    artifact,
+                    derivation,
+                    archive_id=scope,
+                    object_id=resolved_entity_id,
+                    object_kind=str(updated.kind),
+                    provider_id=provider_id,
+                    normalized=bool(getattr(result, "normalized", False)),
+                )
+                index.upsert(embedding_ref, vector)
+                indexed = True
+                self._refresh_vector_index_metadata()
+            except Exception as error:
+                warning = f"vector_index_update_failed: {type(error).__name__}"
         dimension = len(vector)
         ref_payload: dict[str, object] = {
             "content_hash": reference.content_hash,
@@ -880,6 +919,8 @@ class ArchiveCatalogService:
             "entity": self._entity_payload(updated),
             "ref": ref_payload,
             "embedding": {**ref_payload, "role": "embedding"},
+            "indexed": indexed,
+            "warning": warning,
         }
 
     async def hybrid_search(

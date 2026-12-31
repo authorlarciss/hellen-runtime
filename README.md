@@ -521,9 +521,16 @@ PUT    /api/v1/archives/{archive_id}/stats
   role `embedding` via scoped `ArchiveEngine.put(..., ArchiveScope.WRITE,
   expected_rev=current/expected)`; response safe entity payload + `ref`/
   `embedding`/top-level `content_hash/media_type/size/provider_id/model_id/
-  model_key/dimension/role/rev` (no bytes/vector/provenance); generated
-  embeddings visible to `/vector-index/rebuild` + `/similar` and persist
-  across reopen;
+  model_key/dimension/role/rev`, plus `indexed` bool and `warning`
+  (`null` on success; `"vector_index_disabled"` when no vector index is
+  configured; `"vector_index_update_failed: <ErrorType>"` on index error —
+  embedding/entity/artifact remain committed and successful) (no
+  bytes/vector/provenance); after entity update, configured runtime
+  `vector_index` is upserted immediately with `EmbeddingRef.from_artifact(...)`
+  metadata + archive/object/provider binding and the vector (no rebuild
+  needed for new embedding; shared `vector_index` metadata entries updated),
+  so `/similar` works immediately; generated embeddings persist and are
+  indexed on reopen; tombstoned entities are filtered from similarity;
 - entity tombstone restore:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/restore`
   (scope `archive.write`; optional body/query `expected_rev` CAS); uses a
