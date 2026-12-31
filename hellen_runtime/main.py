@@ -305,6 +305,7 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "archive_catalog": dict(info.archive_catalog),
         "vector_index": dict(info.vector_index),
         "text_index": dict(info.text_index),
+        "embedding": dict(info.embedding),
         "tool_audit": dict(info.tool_audit),
         "audit": dict(info.audit),
         "tool_audit_log": info.tool_audit_log,

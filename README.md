@@ -501,6 +501,30 @@ PUT    /api/v1/archives/{archive_id}/stats
   updated_at` + `entity` alias + `status="deleted"`, no provenance); tombstone
   hidden from default entities list, visible with `include_deleted=true`,
   isolated per archive and persists across reopen;
+- HTTP embedding provider config:
+  optional HTTP provider registered alongside default hash provider
+  (`hellen.hash@1` remains registered/default) via Runtime args
+  `embedding_url`, `embedding_model`, `embedding_model_key`,
+  `embedding_provider_id` (default `http`), `embedding_api_key` (secret),
+  `embedding_dimension` (default 64), `embedding_timeout`,
+  `embedding_normalized` (default true), `embedding_batch`, and env
+  `HELLEN_EMBEDDING_URL`, `HELLEN_EMBEDDING_MODEL`,
+  `HELLEN_EMBEDDING_MODEL_KEY`, `HELLEN_EMBEDDING_PROVIDER_ID`,
+  `HELLEN_EMBEDDING_API_KEY`, `HELLEN_EMBEDDING_DIMENSION`,
+  `HELLEN_EMBEDDING_TIMEOUT`, `HELLEN_EMBEDDING_NORMALIZED`,
+  `HELLEN_EMBEDDING_BATCH`; explicit Runtime args override env, explicit
+  `embedding_url=None` disables env URL; when URL set constructs
+  `HttpEmbeddingConfig`/`HttpEmbeddingProvider` (URL/model validation,
+  positive finite timeout, positive int dimension/batch, bool normalized,
+  non-empty api_key) and registers it in runtime `embedding_registry`
+  (`Runtime.embedding_registry`) so `/entities/{id}/embed` works with
+  `model_key`; invalid configs fail fast `ValueError`; metadata `embedding`
+  (`enabled/url/model/model_key/provider_id/dimension/dtype/normalized/
+  timeout/batch/api_key_set/model_keys`, no api_key/secret; headers not
+  configured) exposed in RuntimeInfo/ready payload/capabilities+config;
+  capabilities `embedding`/`embedding.http` added when HTTP provider
+  configured; API key is redacted from repr/metadata/responses; HTTP failures
+  map to safe embedding errors; hash default/provider remain available;
 - entity embedding generation:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/embed` (scope
   `archive.write`; non-POST 405; allowlist preserved; reserved/missing

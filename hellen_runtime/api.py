@@ -145,6 +145,7 @@ class RuntimeApi:
         text_index: ITextSearchIndex | None = None,
         text_index_metadata: Mapping[str, object] | None = None,
         embedding_registry: EmbeddingProviderRegistry | None = None,
+        embedding_metadata: Mapping[str, object] | None = None,
         archives: Mapping[str, object] | None = None,
         token_registry: RuntimeTokenRegistry | None = None,
         model_settings_store: ModelSettingsStore | None = None,
@@ -297,6 +298,11 @@ class RuntimeApi:
             text_index_metadata
             if isinstance(text_index_metadata, dict)
             else dict(text_index_metadata or {})
+        )
+        self._embedding_metadata = (
+            embedding_metadata
+            if isinstance(embedding_metadata, dict)
+            else dict(embedding_metadata or {})
         )
         self._archive_storage = archive_storage
         self._server: asyncio.Server | None = None
@@ -619,6 +625,7 @@ class RuntimeApi:
                 "archive_catalog": dict(self._archives),
                 "vector_index": dict(self._vector_index_metadata),
                 "text_index": dict(self._text_index_metadata),
+                "embedding": dict(self._embedding_metadata),
                 "mcp_servers": mcp_servers,
                 "tool_audit": dict(self._tool_audit),
                 "audit": dict(self._tool_audit),
@@ -665,6 +672,7 @@ class RuntimeApi:
                     "archive_catalog": dict(self._archives),
                     "vector_index": dict(self._vector_index_metadata),
                     "text_index": dict(self._text_index_metadata),
+                    "embedding": dict(self._embedding_metadata),
                     "tool_audit": dict(self._tool_audit),
                     "audit": dict(self._tool_audit),
                     "description_generator": dict(self._description_generator),

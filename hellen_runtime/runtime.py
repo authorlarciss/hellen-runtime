@@ -35,6 +35,7 @@ from hellen_harness.psi.bootstrap import build_runtime
 from hellen_harness.psi.contracts.alpha import (
     DynSummaryGenerator,
     EmbeddingProviderRegistry,
+    EmbeddingValidationError,
     ImageBackend,
     IModelProvider,
     SessionId,
@@ -106,6 +107,7 @@ from hellen_runtime.dyn_summary import (
     RuntimeDynSummaryGenerator,
     fallback_dyn_summary_registry,
 )
+from hellen_runtime.embedding_config import EmbeddingConfig
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
 from hellen_runtime.image_config import ImageConfig
@@ -1572,6 +1574,7 @@ class RuntimeInfo:
     archive_catalog: dict[str, object] = field(default_factory=dict)
     vector_index: dict[str, object] = field(default_factory=dict)
     text_index: dict[str, object] = field(default_factory=dict)
+    embedding: dict[str, object] = field(default_factory=dict)
     tool_audit: dict[str, object] = field(default_factory=dict)
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
@@ -1590,6 +1593,15 @@ class Runtime:
         vector_index_path: Path | str | None | _Unset = _UNSET,
         text_index_path: Path | str | None | _Unset = _UNSET,
         embedding_registry: EmbeddingProviderRegistry | None = None,
+        embedding_url: str | None | _Unset = _UNSET,
+        embedding_model: str | None | _Unset = _UNSET,
+        embedding_model_key: str | None | _Unset = _UNSET,
+        embedding_provider_id: str | None | _Unset = _UNSET,
+        embedding_api_key: str | None | _Unset = _UNSET,
+        embedding_dimension: int | None | _Unset = _UNSET,
+        embedding_timeout: float | None | _Unset = _UNSET,
+        embedding_normalized: bool | None | _Unset = _UNSET,
+        embedding_batch: int | None | _Unset = _UNSET,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1682,9 +1694,35 @@ class Runtime:
             "path": None if self._text_index_path is None else str(self._text_index_path),
             "entries": 0,
         }
+        embedding_kwargs: dict[str, object] = {}
+        for embedding_arg_name, embedding_arg_value in (
+            ("embedding_url", embedding_url),
+            ("embedding_model", embedding_model),
+            ("embedding_model_key", embedding_model_key),
+            ("embedding_provider_id", embedding_provider_id),
+            ("embedding_api_key", embedding_api_key),
+            ("embedding_dimension", embedding_dimension),
+            ("embedding_timeout", embedding_timeout),
+            ("embedding_normalized", embedding_normalized),
+            ("embedding_batch", embedding_batch),
+        ):
+            if embedding_arg_value is not _UNSET:
+                embedding_kwargs[embedding_arg_name] = embedding_arg_value
+        self._embedding_config = EmbeddingConfig.from_sources(
+            os.environ,
+            **embedding_kwargs,
+        )
         self._embedding_registry = (
             embedding_registry if embedding_registry is not None else EmbeddingProviderRegistry()
         )
+        http_embedding_provider = self._embedding_config.make_provider()
+        if http_embedding_provider is not None:
+            try:
+                self._embedding_registry.register(http_embedding_provider)
+            except EmbeddingValidationError as error:
+                raise ValueError(f"invalid HTTP embedding provider config: {error}") from error
+        self._embedding_metadata = self._embedding_config.metadata()
+        self._embedding_metadata["model_keys"] = list(self._embedding_registry.model_keys)
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
         self._max_agent_depth = _resolve_max_agent_depth(max_agent_depth)
@@ -2077,6 +2115,9 @@ class Runtime:
         if self._text_index_path is not None:
             capabilities.append("text_index")
             capabilities.append("archives.text_index")
+        if self._embedding_config.configured:
+            capabilities.append("embedding")
+            capabilities.append("embedding.http")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -2469,6 +2510,7 @@ class Runtime:
                 text_index=self._text_index,
                 text_index_metadata=self._text_index_metadata,
                 embedding_registry=self._embedding_registry,
+                embedding_metadata=self._embedding_metadata,
                 archives=self._archives_metadata,
                 events=self._events,
                 sse_heartbeat_s=self._sse_heartbeat_s,
@@ -2603,6 +2645,7 @@ class Runtime:
             archive_catalog=dict(self._archives_metadata),
             vector_index=self._vector_index_metadata,
             text_index=dict(self._text_index_metadata),
+            embedding=dict(self._embedding_metadata),
             tool_audit=dict(self._tool_audit_metadata),
             audit=dict(self._tool_audit_metadata),
             tool_audit_log=(
@@ -2801,6 +2844,14 @@ class Runtime:
     @property
     def embedding_registry(self) -> EmbeddingProviderRegistry:
         return self._embedding_registry
+
+    @property
+    def embedding_config(self) -> EmbeddingConfig:
+        return self._embedding_config
+
+    @property
+    def embedding_metadata(self) -> dict[str, object]:
+        return dict(self._embedding_metadata)
 
     @property
     def archive_storage(self) -> IStorageEngine | None:
