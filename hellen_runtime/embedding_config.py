@@ -494,7 +494,7 @@ def register_local_embedding_provider(
     except (TypeError, ValueError) as error:
         raise ValueError(f"invalid local embedding provider: {error}") from error
     if local_config.dimension is None:
-        placeholder = EmbeddingModelSpec(
+        registration_spec = EmbeddingModelSpec(
             provider_id=local_config.provider_id,
             model_id=local_config.model_id or local_config.model_name,
             model_key=local_config.model_key
@@ -506,7 +506,7 @@ def register_local_embedding_provider(
             max_tokens=local_config.max_tokens,
             batch=local_config.batch,
         )
-        object.__setattr__(provider, "_spec", placeholder)
+        object.__setattr__(provider, "_spec", registration_spec)
         try:
             registry.register(provider)
         except Exception as error:
@@ -811,7 +811,7 @@ def register_onnx_embedding_provider(
     except (TypeError, ValueError) as error:
         raise ValueError(f"invalid ONNX embedding provider: {error}") from error
     if onnx_config.dimension is None:
-        placeholder = EmbeddingModelSpec(
+        registration_spec = EmbeddingModelSpec(
             provider_id=onnx_config.provider_id,
             model_id=onnx_config.model_id or onnx_config.model_path,
             model_key=onnx_config.model_key
@@ -823,7 +823,7 @@ def register_onnx_embedding_provider(
             max_tokens=onnx_config.max_tokens,
             batch=onnx_config.batch,
         )
-        object.__setattr__(provider, "_spec", placeholder)
+        object.__setattr__(provider, "_spec", registration_spec)
         try:
             registry.register(provider)
         except Exception as error:
