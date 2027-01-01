@@ -272,6 +272,11 @@ class RuntimeApi:
             if isinstance(vector_index_metadata, dict)
             else dict(vector_index_metadata or {})
         )
+        text_metadata = (
+            text_index_metadata
+            if isinstance(text_index_metadata, dict)
+            else dict(text_index_metadata or {})
+        )
         self._archives_service = (
             ArchiveCatalogService(
                 archive_catalog,
@@ -281,6 +286,7 @@ class RuntimeApi:
                 text_index=text_index,
                 embedding_registry=embedding_registry,
                 vector_index_metadata=vector_metadata,
+                text_index_metadata=text_metadata,
             )
             if archive_catalog is not None
             else None
@@ -295,11 +301,7 @@ class RuntimeApi:
         self._vector_index = vector_index
         self._vector_index_metadata = vector_metadata
         self._text_index = text_index
-        self._text_index_metadata = (
-            text_index_metadata
-            if isinstance(text_index_metadata, dict)
-            else dict(text_index_metadata or {})
-        )
+        self._text_index_metadata = text_metadata
         self._embedding_metadata = (
             embedding_metadata
             if isinstance(embedding_metadata, dict)

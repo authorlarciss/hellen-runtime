@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 from hellen_agora.psi.contracts.alpha import (
@@ -313,6 +314,7 @@ class ArchiveCatalogService:
         text_index: ITextSearchIndex | None = None,
         embedding_registry: EmbeddingProviderRegistry | None = None,
         vector_index_metadata: dict[str, object] | None = None,
+        text_index_metadata: dict[str, object] | None = None,
     ) -> None:
         self._catalog = catalog
         self._events = event_bus
@@ -323,6 +325,7 @@ class ArchiveCatalogService:
             embedding_registry if embedding_registry is not None else EmbeddingProviderRegistry()
         )
         self._vector_index_metadata = vector_index_metadata
+        self._text_index_metadata = text_index_metadata
 
     @property
     def catalog(self) -> ArchiveCatalog:
@@ -354,6 +357,131 @@ class ArchiveCatalogService:
         metadata["models"] = int(stats.models)
         metadata["model_keys"] = list(stats.model_keys)
         metadata["archives"] = list(stats.archives)
+
+    @staticmethod
+    async def _maybe_await_text_index(value: Any) -> Any:
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    def _refresh_text_index_metadata(self) -> dict[str, object]:
+        metadata = self._text_index_metadata
+        index = self._text_index
+        if metadata is None or index is None:
+            return {}
+        stats = index.stats(archive_id=None)
+        entries = int(stats.count)
+        entities = int(stats.entities)
+        archives = list(stats.archives)
+        axes = list(stats.axes)
+        metadata["enabled"] = True
+        metadata["entries"] = entries
+        metadata["entities"] = entities
+        metadata["archives"] = archives
+        metadata["axes"] = axes
+        metadata.pop("warning", None)
+        return {
+            "entries": entries,
+            "entities": entities,
+            "archives": archives,
+            "axes": axes,
+        }
+
+    def _text_index_sync_success(self, info: dict[str, object]) -> dict[str, object]:
+        return {
+            "enabled": True,
+            "synced": True,
+            "warning": None,
+            "entries": info.get("entries"),
+            "entities": info.get("entities"),
+        }
+
+    def _text_index_sync_failure(self, error: Exception) -> dict[str, object]:
+        warning = f"text_index_sync_failed: {type(error).__name__}"
+        metadata = self._text_index_metadata
+        entries: object | None = None
+        entities: object | None = None
+        if metadata is not None:
+            metadata["warning"] = warning
+            entries = metadata.get("entries")
+            entities = metadata.get("entities")
+        return {
+            "enabled": True,
+            "synced": False,
+            "warning": warning,
+            "entries": entries,
+            "entities": entities,
+        }
+
+    @staticmethod
+    def _attach_text_index_ack(
+        response: dict[str, object],
+        ack: dict[str, object] | None,
+    ) -> dict[str, object]:
+        if ack is None:
+            return response
+        response["text_index"] = ack
+        response["warning"] = ack.get("warning")
+        return response
+
+    async def _sync_text_index_delete(
+        self,
+        archive_id: str,
+        entity_id: str,
+    ) -> dict[str, object] | None:
+        index = self._text_index
+        if index is None:
+            return None
+        try:
+            await self._maybe_await_text_index(index.delete(entity_id, archive_id))
+            return self._text_index_sync_success(self._refresh_text_index_metadata())
+        except Exception as error:  # noqa: BLE001 - index sync is best-effort
+            return self._text_index_sync_failure(error)
+
+    async def _sync_text_index_restore(
+        self,
+        archive_id: str,
+        entity_id: str,
+        storage: IStorageEngine,
+    ) -> dict[str, object] | None:
+        index = self._text_index
+        if index is None:
+            return None
+        try:
+            live = await storage.get(EntityId(entity_id), archive_id=archive_id)
+            if live is None or live.deleted_at is not None:
+                raise ValueError("restored entity is not live")
+            schema = await storage.get_schema()
+            axes = tuple(axis.name for axis in schema.axes if axis.searchable)
+            await self._maybe_await_text_index(index.upsert(live, axes=axes))
+            return self._text_index_sync_success(self._refresh_text_index_metadata())
+        except Exception as error:  # noqa: BLE001 - index sync is best-effort
+            return self._text_index_sync_failure(error)
+
+    async def _sync_text_index_import(
+        self,
+        storage: IStorageEngine,
+        target: str,
+        entities: Sequence[Any],
+    ) -> dict[str, object] | None:
+        index = self._text_index
+        if index is None:
+            return None
+        try:
+            schema = await storage.get_schema()
+            axes = tuple(axis.name for axis in schema.axes if axis.searchable)
+            for imported in entities:
+                live = await storage.get(imported.id, archive_id=target)
+                current = live if live is not None else imported
+                if str(current.archive_id) != target:
+                    continue
+                if current.deleted_at is not None:
+                    await self._maybe_await_text_index(index.delete(str(current.id), target))
+                else:
+                    await self._maybe_await_text_index(index.upsert(current, axes=axes))
+            return self._text_index_sync_success(self._refresh_text_index_metadata())
+        except Exception as error:  # noqa: BLE001 - index sync is best-effort
+            return self._text_index_sync_failure(error)
 
     async def rebuild_text_index(self) -> tuple[dict[str, object], dict[str, object]]:
         index = self._text_index
@@ -2374,7 +2502,18 @@ class ArchiveCatalogService:
                 status=409,
             )
         entity_payload = self._entity_payload(result)
-        return {**entity_payload, "entity": entity_payload}
+        response: dict[str, object] = {**entity_payload, "entity": entity_payload}
+        storage = (
+            self._storage
+            if self._storage is not None
+            else cast(IStorageEngine, catalog_engine.storage)
+        )
+        text_ack = await self._sync_text_index_restore(
+            scope,
+            resolved_entity_id,
+            storage,
+        )
+        return self._attach_text_index_ack(response, text_ack)
 
     async def delete_entity(
         self,
@@ -2487,11 +2626,13 @@ class ArchiveCatalogService:
                 status=409,
             )
         entity_payload = self._entity_payload(deleted_entity)
-        return {
+        response: dict[str, object] = {
             **entity_payload,
             "entity": entity_payload,
             "status": "deleted",
         }
+        text_ack = await self._sync_text_index_delete(scope, resolved_entity_id)
+        return self._attach_text_index_ack(response, text_ack)
 
     async def refresh_stats(
         self,
@@ -2772,11 +2913,17 @@ class ArchiveCatalogService:
             raise ArchiveCatalogApiError(f"archive card creation failed: {error}") from error
         await self._emit_card_event("archive.card.created", card, rev)
         summary = result.to_dict()
-        return {
+        response: dict[str, object] = {
             **summary,
             "target_archive_id": result.archive_id,
             "card": self._card_payload(card, rev),
         }
+        text_ack = await self._sync_text_index_import(
+            storage,
+            target,
+            result.entities,
+        )
+        return self._attach_text_index_ack(response, text_ack)
 
     @staticmethod
     def _import_card_fields(
@@ -3162,11 +3309,13 @@ class ArchiveCatalogService:
                 code="entity_conflict",
                 status=409,
             )
-        return {
+        response: dict[str, object] = {
             "archive_id": scope,
             "entity_id": resolved_entity_id,
             "purged": True,
         }
+        text_ack = await self._sync_text_index_delete(scope, resolved_entity_id)
+        return self._attach_text_index_ack(response, text_ack)
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)

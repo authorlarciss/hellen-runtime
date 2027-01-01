@@ -680,6 +680,22 @@ PUT    /api/v1/archives/{archive_id}/stats
   `POST /api/v1/text-index/rebuild` (scope `settings.write`; non-POST 405;
   disabled 409; rebuild failure 503 `text_index_unavailable`) rebuilds index
   live from storage and updates shared `text_index` metadata;
+- text index lifecycle sync (best-effort, no entity rollback):
+  when text index enabled, successful entity lifecycle operations stay live:
+  `delete_entity` → `future_index.delete(entity_id, archive_id)`;
+  `restore_entity` → fetch live restored entity and `upsert` with current
+  searchable-axes snapshot (replaces stale rows); `purge_entity` → `delete`;
+  `import_archive` → syncs imported entities per target archive (live upsert
+  with searchable axes, tombstones delete) after card creation/event; safe
+  shared `text_index` metadata refreshed (`entries/entities/archives/axes`,
+  path/backend preserved) and surfaced in `/api/v1/capabilities`/config;
+  operation responses include only when text index enabled safe
+  `text_index: {enabled, synced, warning, entries, entities}` + top-level
+  `warning` (null on success); index sync failure is fail-safe: entity/archive
+  operation remains committed (no rollback), `synced=false`,
+  `warning="text_index_sync_failed: <ErrorType>"` (no error internals),
+  shared metadata gets safe warning; stale/tombstone search filtering remains
+  in place; disabled text index is exact no-op with unchanged responses;
 - hybrid FTS+vector search:
   `POST /api/v1/archives/{archive_id}/search/hybrid` (alias `/query/hybrid`;
   scope `archive.read` even though POST; allowlist/reserved/missing archive
