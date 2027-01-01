@@ -14,12 +14,14 @@ dependencies = [
     "hellen-harness==0.1.0",
     "hellen-agora==0.1.0",
     "hellen-storage==0.1.0",
+    "hellen-notes==0.1.0",
     "hellen-ui==0.4.19",
 ]
 
 [tool.uv.sources]
 hellen-harness = { path = "../hellen-harness", editable = true }
 hellen-storage = { path = "../hellen-storage", editable = true }
+hellen-notes = { path = "../hellen-notes", editable = true }
 hellen-ui = { path = "../hellen-ui", editable = true }
 
 [project.optional-dependencies]
@@ -54,4 +56,4 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-agora", "../hellen-storage", "../hellen-ui"]
+mypy_path = [".", "../hellen-harness", "../hellen-alphabet", "../hellen-axis", "../hellen-agora", "../hellen-storage", "../hellen-notes", "../hellen-ui"]

@@ -1108,6 +1108,37 @@ active (default discovery or configured plugin/tool components), so harness
   plugin components keeps `tool_loop=None` (archive-type map is not passed to
   avoid switching legacy path into plugin mode);
 
+## First-party hellen-notes plugin (archive type + tools)
+
+`hellen-notes` is wired as a runtime dependency (`hellen-notes==0.1.0`,
+editable uv source `../hellen-notes`), so a normal `uv sync` installs its
+`hellen.archive.type` (`hellen.notes` → `hellen_notes:manifest`) and
+`hellen.tool` (`hellen.notes.tools` → `hellen_notes.tools:PLUGIN`) entry
+points:
+
+- Agora `ArchiveTypeRegistry` discovers `hellen.notes` manifest (version `1`)
+  and registers its `hellen.notes.template/note/link` kinds/axes in the
+  runtime archive engine; `available_archive_types` includes
+  `hellen.notes: "1"` alongside `hellen.session: "1"`;
+- harness `ToolRegistry` discovers `hellen.notes.tools`; archive-type gating
+  passes (`hellen.notes>=1,<2`) and registers `notes.find`, `notes.read`,
+  `notes.list_templates`, `notes.create`, `notes.update` in runtime
+  `tools`, `tool_plugins.available` (`{name: "hellen.notes.tools", tools:
+  [...]}`), ready payload and `/api/v1/capabilities`;
+- tools are callable through runtime registry handlers when provided
+  `archive_engine`/`archive_storage` in `ToolContext.metadata` (or a bound
+  `NotesTools` engine); notes entities live in the session archive;
+- if the package is not installed (optional test environments), notes tests
+  skip; runtime itself still starts with builtin archive type/tools;
+- packaged onefile sidecar: `hellen-runtime.spec` and
+  `scripts/build-sidecar.sh` include `hellen_notes` (`--collect-all
+  hellen_notes`, `--paths ../hellen-notes`) and PyInstaller metadata
+  (`copy_metadata('hellen-notes')` / `--copy-metadata hellen-notes`), so
+  frozen runtime discovers both entry points; optional packaged smoke test
+  asserts `available_archive_types` has `hellen.notes`, `notes.*` tools are
+  listed, and `tool_plugins` shows `hellen.notes.tools` as available (skips
+  when `dist/hellen-runtime` has not been built).
+
 ## Mixed tool and user-input steps
 
 Runtime API serializes archive steps polymorphically:
