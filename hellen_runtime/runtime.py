@@ -138,6 +138,7 @@ from hellen_runtime.model_config import ModelConfig
 from hellen_runtime.model_settings import ModelSettings, ModelSettingsStore
 from hellen_runtime.shell_jobs import shell_jobs_api_metadata
 from hellen_runtime.spill import RuntimeSpillSink, spill_metadata
+from hellen_runtime.text_index_sync import TextIndexSyncStorage
 from hellen_runtime.tokens import ClientToken, RuntimeTokenRegistry
 from hellen_runtime.web_fetch import (
     DEFAULT_WEB_MAX_BYTES,
@@ -2552,15 +2553,18 @@ class Runtime:
                         close()
             raise ValueError(f"cannot initialize text index at {str(path)!r}: {error}") from error
         self._text_index = index
-        self._text_index_metadata = {
-            "enabled": True,
-            "path": str(path),
-            "entries": int(stats.count),
-            "entities": int(stats.entities),
-            "archives": list(stats.archives),
-            "axes": list(stats.axes),
-            "backend": "sqlite",
-        }
+        self._text_index_metadata.clear()
+        self._text_index_metadata.update(
+            {
+                "enabled": True,
+                "path": str(path),
+                "entries": int(stats.count),
+                "entities": int(stats.entities),
+                "archives": list(stats.archives),
+                "axes": list(stats.axes),
+                "backend": "sqlite",
+            }
+        )
 
     async def _close_text_index(self) -> None:
         index = self._text_index
@@ -2578,7 +2582,13 @@ class Runtime:
     ) -> tuple[AgentRuntime, SessionLeaseManager, ArchiveEngine, AgentStore]:
         leases = SessionLeaseManager()
         lease_backend = RuntimeLeaseBackend(leases, worker)
-        session_storage = StorageResolver().make_json_storage(ledger_root)
+        raw_session_storage = StorageResolver().make_json_storage(ledger_root)
+        session_storage = TextIndexSyncStorage(
+            raw_session_storage,
+            text_index=lambda: self._text_index,
+            metadata=self._text_index_metadata,
+            run_on_loop=worker.run,
+        )
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
         axis_storage = StorageAdapter(session_storage)
         archive_engine_base = ArchiveEngine(archive_registry, axis_storage)

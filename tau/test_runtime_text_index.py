@@ -558,7 +558,7 @@ async def test_text_index_disabled_rebuild_reopen_env_and_cli(
     info = await runtime.start()
     try:
         assert info.text_index["enabled"] is True
-        # Seed after bootstrap: not visible until rebuild.
+        # Direct storage writes are synchronized live by the storage decorator.
         await _seed_text_entity(
             runtime,
             archive_id="legacy",
@@ -574,7 +574,7 @@ async def test_text_index_disabled_rebuild_reopen_env_and_cli(
             payload={"query": "brandnew"},
         )
         assert status == 200
-        assert before["hits"] == []
+        assert [hit["id"] for hit in before["hits"]] == ["new-doc"]
 
         rebuild_url = base + "/api/v1/text-index/rebuild"
         for token in (writer, reader, sessions_reader):

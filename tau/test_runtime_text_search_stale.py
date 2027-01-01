@@ -87,6 +87,19 @@ async def _inject_non_searchable_entry(
     await runtime._call_on_loop(call())
 
 
+async def _inject_index_entry(
+    runtime: Runtime,
+    entity: Entity,
+    axis: str,
+) -> None:
+    async def call() -> None:
+        index = runtime.text_index
+        assert index is not None
+        index.upsert(entity, axes=(axis,))
+
+    await runtime._call_on_loop(call())
+
+
 async def _template_entity(runtime: Runtime) -> Entity:
     assert runtime.session_engine is not None
     for entity in await runtime.session_engine.list(include_deleted=True):
@@ -210,12 +223,25 @@ async def test_search_filters_stale_tombstone_missing_dedup_limit_and_rebuild(
         assert await _direct_search(runtime, "hiddenunique")
 
         # Tombstone one indexed entity and hard-delete another after bootstrap:
-        # FTS index still has stale rows until rebuild.
+        # the storage decorator removes their FTS rows; inject stale FTS rows
+        # directly to prove endpoint stale filtering and rebuild cleanup.
         stale_tomb = await storage.get(EntityId("stale-tomb"), archive_id="legacy")
+        stale_missing = await storage.get(EntityId("stale-missing"), archive_id="legacy")
         assert stale_tomb is not None
+        assert stale_missing is not None
         errors = await storage.upsert(replace(stale_tomb, deleted_at=NOW))
         assert not errors, errors
         await storage.delete(EntityId("stale-missing"), archive_id="legacy")
+        await _inject_index_entry(
+            runtime,
+            stale_tomb,
+            "hellen.session.session_title",
+        )
+        await _inject_index_entry(
+            runtime,
+            stale_missing,
+            "hellen.session.session_title",
+        )
         direct_shared = await _direct_search(runtime, "shared")
         direct_ids = {str(hit.entity_id) for hit in direct_shared}
         assert {"stale-tomb", "stale-missing"}.issubset(direct_ids)

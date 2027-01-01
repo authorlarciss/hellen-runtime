@@ -698,6 +698,25 @@ PUT    /api/v1/archives/{archive_id}/stats
   `POST /api/v1/text-index/rebuild` (scope `settings.write`; non-POST 405;
   disabled 409; rebuild failure 503 `text_index_unavailable`) rebuilds index
   live from storage and updates shared `text_index` metadata;
+- runtime text-index storage decorator:
+  Runtime wraps its session/archive `IStorageEngine` backend in
+  `TextIndexSyncStorage` before `StorageAdapter`/`ArchiveEngine`/catalog/
+  session store/`AgentStore` construction, so all storage writes (including
+  internal session/participant/archive writes and direct
+  `runtime.archive_storage` mutations) synchronize the text index live:
+  successful `upsert`/`bulk_upsert` live entity → `upsert(entity,
+  axes=current searchable axes)`; tombstone (`deleted_at` set) or successful
+  `delete` → `delete(entity_id, archive_id)`; archive scope preserved and
+  updates replace rows (idempotent, no duplicates); failed storage writes
+  (`errors`/`False`) do not sync; disabled index is exact no-op with no schema
+  reads; bootstrap/rebuild builders only read through the proxy (no
+  recursion); index sync is best-effort: storage op remains committed,
+  sync failures set safe shared metadata `warning="text_index_sync_failed:
+  <ErrorType>"` (no error internals/secrets), and successful direct sync
+  refreshes shared `entries/entities/archives/axes` metadata and clears
+  warning; proxy preserves `IReferenceIndex`/`ISimilarityIndex` delegation
+  (`references_to`/`similar_to`) used by similarity fallbacks; lifecycle
+  sync remains idempotent alongside decorator sync;
 - text index lifecycle sync (best-effort, no entity rollback):
   when text index enabled, successful entity lifecycle operations stay live:
   `delete_entity` → `future_index.delete(entity_id, archive_id)`;
