@@ -414,15 +414,103 @@ class ArchiveCatalogService:
         }
 
     @staticmethod
-    def _attach_text_index_ack(
+    def _attach_index_acks(
         response: dict[str, object],
-        ack: dict[str, object] | None,
+        *,
+        text_ack: dict[str, object] | None = None,
+        vector_ack: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        if ack is None:
+        if text_ack is None and vector_ack is None:
             return response
-        response["text_index"] = ack
-        response["warning"] = ack.get("warning")
+        warnings: list[str] = []
+        if text_ack is not None:
+            response["text_index"] = text_ack
+            warning = text_ack.get("warning")
+            if warning is not None:
+                warnings.append(str(warning))
+        if vector_ack is not None:
+            response["vector_index"] = vector_ack
+            warning = vector_ack.get("warning")
+            if warning is not None:
+                warnings.append(str(warning))
+        response["warning"] = "; ".join(dict.fromkeys(warnings)) if warnings else None
         return response
+
+    def _vector_metadata_snapshot(self) -> dict[str, object]:
+        metadata = self._vector_index_metadata or {}
+        raw_entries = metadata.get("entries")
+        raw_models = metadata.get("models")
+        raw_keys = metadata.get("model_keys")
+        raw_archives = metadata.get("archives")
+        return {
+            "entries": (
+                int(raw_entries)
+                if isinstance(raw_entries, int) and not isinstance(raw_entries, bool)
+                else 0
+            ),
+            "models": (
+                int(raw_models)
+                if isinstance(raw_models, int) and not isinstance(raw_models, bool)
+                else 0
+            ),
+            "model_keys": ([str(item) for item in raw_keys] if isinstance(raw_keys, list) else []),
+            "archives": (
+                [str(item) for item in raw_archives] if isinstance(raw_archives, list) else []
+            ),
+        }
+
+    async def _sync_vector_index_rebuild(
+        self,
+        storage: IStorageEngine,
+    ) -> dict[str, object] | None:
+        index = self._vector_index
+        if index is None:
+            return None
+        try:
+            result = await ArtifactVectorIndexBuilder(
+                storage,
+                on_error="skip",
+            ).build_into(
+                index,
+                archive_id=None,
+            )
+            stats = result.stats
+            entries = int(stats.count)
+            models = int(stats.models)
+            model_keys = [str(item) for item in stats.model_keys]
+            archives = [str(item) for item in stats.archives]
+            metadata = self._vector_index_metadata
+            if metadata is not None:
+                metadata["enabled"] = True
+                metadata["entries"] = entries
+                metadata["models"] = models
+                metadata["model_keys"] = model_keys
+                metadata["archives"] = archives
+                metadata.pop("warning", None)
+            return {
+                "enabled": True,
+                "synced": True,
+                "warning": None,
+                "entries": entries,
+                "models": models,
+                "model_keys": model_keys,
+                "archives": archives,
+            }
+        except Exception as error:  # noqa: BLE001 - vector sync is best-effort
+            warning = f"vector_index_sync_failed: {type(error).__name__}"
+            metadata = self._vector_index_metadata
+            if metadata is not None:
+                metadata["warning"] = warning
+            snapshot = self._vector_metadata_snapshot()
+            return {
+                "enabled": True,
+                "synced": False,
+                "warning": warning,
+                "entries": snapshot["entries"],
+                "models": snapshot["models"],
+                "model_keys": snapshot["model_keys"],
+                "archives": snapshot["archives"],
+            }
 
     async def _sync_text_index_delete(
         self,
@@ -2513,7 +2601,12 @@ class ArchiveCatalogService:
             resolved_entity_id,
             storage,
         )
-        return self._attach_text_index_ack(response, text_ack)
+        vector_ack = await self._sync_vector_index_rebuild(storage)
+        return self._attach_index_acks(
+            response,
+            text_ack=text_ack,
+            vector_ack=vector_ack,
+        )
 
     async def delete_entity(
         self,
@@ -2632,7 +2725,17 @@ class ArchiveCatalogService:
             "status": "deleted",
         }
         text_ack = await self._sync_text_index_delete(scope, resolved_entity_id)
-        return self._attach_text_index_ack(response, text_ack)
+        storage = (
+            self._storage
+            if self._storage is not None
+            else cast(IStorageEngine, catalog_engine.storage)
+        )
+        vector_ack = await self._sync_vector_index_rebuild(storage)
+        return self._attach_index_acks(
+            response,
+            text_ack=text_ack,
+            vector_ack=vector_ack,
+        )
 
     async def refresh_stats(
         self,
@@ -2923,7 +3026,12 @@ class ArchiveCatalogService:
             target,
             result.entities,
         )
-        return self._attach_text_index_ack(response, text_ack)
+        vector_ack = await self._sync_vector_index_rebuild(storage)
+        return self._attach_index_acks(
+            response,
+            text_ack=text_ack,
+            vector_ack=vector_ack,
+        )
 
     @staticmethod
     def _import_card_fields(
@@ -3315,7 +3423,17 @@ class ArchiveCatalogService:
             "purged": True,
         }
         text_ack = await self._sync_text_index_delete(scope, resolved_entity_id)
-        return self._attach_text_index_ack(response, text_ack)
+        storage = (
+            self._storage
+            if self._storage is not None
+            else cast(IStorageEngine, catalog_engine.storage)
+        )
+        vector_ack = await self._sync_vector_index_rebuild(storage)
+        return self._attach_index_acks(
+            response,
+            text_ack=text_ack,
+            vector_ack=vector_ack,
+        )
 
     async def _rev_for(self, archive_id: str) -> int:
         entry = await self._catalog.get_with_rev(archive_id)

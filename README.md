@@ -651,6 +651,24 @@ PUT    /api/v1/archives/{archive_id}/stats
   kept_hashes` (no artifact bytes, no failed error internals); invalid
   payload/query/min_age 400; storage unavailable 503 `archives_unavailable`;
   reopen works on persisted storage;
+- vector index lifecycle sync (best-effort, no entity rollback):
+  when vector index enabled (`vector_index_path` or `hnsw_index_path`
+  backend), successful `delete_entity` / `restore_entity` / `purge_entity` /
+  `import_archive` rebuild the index from storage via
+  `ArtifactVectorIndexBuilder(storage, on_error="skip").build_into(index,
+  archive_id=None)` so tombstoned/purged embeddings disappear and
+  restored/imported embeddings appear, preserving global archive scope;
+  operation responses include only when enabled safe
+  `vector_index: {enabled, synced, warning, entries, models, model_keys,
+  archives}` plus top-level `warning` (null on success; combined with
+  text_index warning when both enabled); shared `vector_index` metadata
+  entries/models/model_keys/archives refreshed while preserving backend/path/
+  HNSW tuning; failure is fail-safe: entity/archive operation stays committed
+  (no rollback), `synced=false`,
+  `warning="vector_index_sync_failed: <ErrorType>"` (safe type only, no error
+  internals), shared metadata gets safe warning; disabled vector index is
+  exact no-op with unchanged responses; existing vector rebuild/search tests
+  and HNSW backend preserved;
 - archive text search + optional persistent FTS index:
   `text_index_path` Runtime arg / env `HELLEN_TEXT_INDEX_PATH` / CLI
   `--text-index PATH|none` (default none = disabled, no fallback); when
