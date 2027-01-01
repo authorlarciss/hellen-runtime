@@ -717,6 +717,23 @@ PUT    /api/v1/archives/{archive_id}/stats
   warning; proxy preserves `IReferenceIndex`/`ISimilarityIndex` delegation
   (`references_to`/`similar_to`) used by similarity fallbacks; lifecycle
   sync remains idempotent alongside decorator sync;
+- runtime vector-index storage decorator sync:
+  the same wrapper also synchronizes the active vector index (SQLite or
+  HNSW) after successful `upsert`/`bulk_upsert`/`delete`: removes old refs
+  matching `(archive_id, object_id)` via scoped `list_refs` + `delete(ref)`;
+  for live entities extracts artifact roles `embedding`/`embedding:*`
+  (supported float32 media type), reads artifact bytes via the underlying
+  backend (`get_artifact`, no recursion), decodes vector, and rebuilds
+  `EmbeddingRef` with builder-compatible binding (`provider_id=derivation.
+  plugin`, derivation model key, `source_hash` fallback, archive/object
+  binding, float32) then `upsert`; tombstones and raw deletes remove object
+  refs only; archive/provider isolation preserved; disabled vector index is
+  exact no-op; sync runs on runtime worker loop best-effort, refreshes shared
+  safe `vector_index` metadata (`entries/models/model_keys/archives`, keeps
+  backend/path/HNSW tuning), failures set safe
+  `warning="vector_index_sync_failed: <ErrorType>"` without failing the
+  storage write or leaking error internals; successful sync clears warning;
+  lifecycle vector sync remains idempotent alongside decorator sync;
 - text index lifecycle sync (best-effort, no entity rollback):
   when text index enabled, successful entity lifecycle operations stay live:
   `delete_entity` → `future_index.delete(entity_id, archive_id)`;

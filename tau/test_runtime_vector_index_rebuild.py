@@ -171,7 +171,7 @@ async def test_vector_index_rebuild_scope_live_search_metadata_and_reopen(
         rebuild_url = base + "/api/v1/vector-index/rebuild"
         assert info.vector_index["entries"] == 1
 
-        # Seed new embedding after bootstrap: index does not see it until rebuild.
+        # Direct storage embedding seed is synchronized live by the decorator.
         await _seed_embedding(
             runtime,
             archive_id="legacy",
@@ -185,7 +185,7 @@ async def test_vector_index_rebuild_scope_live_search_metadata_and_reopen(
             payload={"vector": [1.0, 0.0], "model": "clip@1"},
         )
         assert status == 200
-        assert [hit["id"] for hit in before_rebuild["hits"]] == ["old"]
+        assert [hit["id"] for hit in before_rebuild["hits"]] == ["old", "new"]
 
         # Scope: settings.write required; archive.write/read/sessions forbidden.
         for token in (archive_writer, reader, sessions_reader):

@@ -2503,7 +2503,7 @@ class Runtime:
                         close()
             raise ValueError(f"cannot initialize vector index at {str(path)!r}: {error}") from error
         self._vector_index = index
-        self._vector_index_metadata = {
+        metadata_update: dict[str, object] = {
             "enabled": True,
             "path": str(path),
             "entries": int(stats.count),
@@ -2514,13 +2514,13 @@ class Runtime:
         }
         if backend == "hnsw":
             tuning = dict(self._hnsw_tuning)
-            self._vector_index_metadata["hnsw"] = tuning
-            self._vector_index_metadata["hnsw_m"] = tuning["m"]
-            self._vector_index_metadata["hnsw_ef_construction"] = tuning["ef_construction"]
-            self._vector_index_metadata["hnsw_ef_search"] = tuning["ef_search"]
-            self._vector_index_metadata["hnsw_exact_scan_threshold"] = tuning[
-                "exact_scan_threshold"
-            ]
+            metadata_update["hnsw"] = tuning
+            metadata_update["hnsw_m"] = tuning["m"]
+            metadata_update["hnsw_ef_construction"] = tuning["ef_construction"]
+            metadata_update["hnsw_ef_search"] = tuning["ef_search"]
+            metadata_update["hnsw_exact_scan_threshold"] = tuning["exact_scan_threshold"]
+        self._vector_index_metadata.clear()
+        self._vector_index_metadata.update(metadata_update)
 
     async def _close_vector_index(self) -> None:
         index = self._vector_index
@@ -2587,6 +2587,8 @@ class Runtime:
             raw_session_storage,
             text_index=lambda: self._text_index,
             metadata=self._text_index_metadata,
+            vector_index=lambda: self._vector_index,
+            vector_metadata=self._vector_index_metadata,
             run_on_loop=worker.run,
         )
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
