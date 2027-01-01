@@ -1108,13 +1108,25 @@ active (default discovery or configured plugin/tool components), so harness
   plugin components keeps `tool_loop=None` (archive-type map is not passed to
   avoid switching legacy path into plugin mode);
 
-## First-party hellen-notes plugin (archive type + tools)
+## First-party hellen-notes / hellen-media plugins (archive types + tools)
 
-`hellen-notes` is wired as a runtime dependency (`hellen-notes==0.1.0`,
-editable uv source `../hellen-notes`), so a normal `uv sync` installs its
-`hellen.archive.type` (`hellen.notes` → `hellen_notes:manifest`) and
-`hellen.tool` (`hellen.notes.tools` → `hellen_notes.tools:PLUGIN`) entry
-points:
+`hellen-notes` (`hellen-notes==0.1.0`, editable `../hellen-notes`) and
+`hellen-media` (`hellen-media==0.1.0`, editable `../hellen-media`) are wired
+as runtime dependencies, so a normal `uv sync` installs their
+`hellen.archive.type` / `hellen.tool` entry points:
+
+- `hellen-notes`: archive type `hellen.notes` (`hellen_notes:manifest`, v1),
+  tool plugin `hellen.notes.tools` (`hellen_notes.tools:PLUGIN`);
+- `hellen-media`: archive type `hellen.media` (`hellen_media:manifest`, v1),
+  tool plugin `hellen.media.tools` (`hellen_media.tools:PLUGIN`), registering
+  `media.find`, `media.read`, `media.import` (gated by
+  `hellen.media>=1,<2`);
+- `available_archive_types` from `ArchiveTypeRegistry` contains
+  `hellen.session: "1"`, `hellen.notes: "1"`, `hellen.media: "1"` when
+  installed; runtime `tools`, ready payload, `/api/v1/capabilities` and
+  `tool_plugins.available` reflect notes/media tool plugins and their tools
+  (no rejected diagnostics for them);
+- `hellen-notes` specifics:
 
 - Agora `ArchiveTypeRegistry` discovers `hellen.notes` manifest (version `1`)
   and registers its `hellen.notes.template/note/link` kinds/axes in the
@@ -1125,19 +1137,32 @@ points:
   `notes.list_templates`, `notes.create`, `notes.update` in runtime
   `tools`, `tool_plugins.available` (`{name: "hellen.notes.tools", tools:
   [...]}`), ready payload and `/api/v1/capabilities`;
-- tools are callable through runtime registry handlers when provided
+- notes tools are callable through runtime registry handlers when provided
   `archive_engine`/`archive_storage` in `ToolContext.metadata` (or a bound
   `NotesTools` engine); notes entities live in the session archive;
-- if the package is not installed (optional test environments), notes tests
+- media tools (`media.find`, `media.read`, `media.import`) are callable
+  through runtime registry handlers with the same `archive_engine`/
+  `archive_storage` context metadata; `media.import` supports dry-run and
+  apply (copy/reference/deduplicate) workspace-contained media directories,
+  `media.find`/`media.read` expose safe media facets/artifact metadata and
+  entities use `hellen.media.photo`/`hellen.media.video` kinds;
+- if a plugin package is not installed (optional test environments), its tests
   skip; runtime itself still starts with builtin archive type/tools;
 - packaged onefile sidecar: `hellen-runtime.spec` and
-  `scripts/build-sidecar.sh` include `hellen_notes` (`--collect-all
-  hellen_notes`, `--paths ../hellen-notes`) and PyInstaller metadata
-  (`copy_metadata('hellen-notes')` / `--copy-metadata hellen-notes`), so
-  frozen runtime discovers both entry points; optional packaged smoke test
-  asserts `available_archive_types` has `hellen.notes`, `notes.*` tools are
-  listed, and `tool_plugins` shows `hellen.notes.tools` as available (skips
-  when `dist/hellen-runtime` has not been built).
+  `scripts/build-sidecar.sh` include both `hellen_notes` and `hellen_media`
+  (`collect_all`/`--paths`) plus PyInstaller metadata
+  (`copy_metadata('hellen-notes')`, `copy_metadata('hellen-media')` /
+  `--copy-metadata ...`), so frozen runtime discovers all entry points;
+  packaged smoke test asserts `available_archive_types` has `hellen.session`,
+  `hellen.notes`, `hellen.media`, `notes.*`/`media.*` tools are listed, and
+  `tool_plugins` shows both plugins as available (skips when
+  `dist/hellen-runtime` has not been built);
+- fresh `uv sync` does not install optional harness/tool packages
+  (`hnswlib`, `numpy`, `h2`, `hpack`, `hyperframe`); dev environments that
+  need real HNSW/HTTP2 tests or spec `collect_all` must install them
+  separately (after `uv sync --extra dev --extra build`, reinstall optional
+  packages if needed); packaged `scripts/build-sidecar.sh` does not collect
+  those optional packages.
 
 ## Mixed tool and user-input steps
 

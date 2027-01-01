@@ -13,7 +13,7 @@ BINARY = Path(__file__).resolve().parents[1] / "dist" / "hellen-runtime"
 
 
 @pytest.mark.skipif(not BINARY.exists(), reason="packaged sidecar not built")
-def test_packaged_sidecar_discovers_notes_archive_type_and_tools(tmp_path: Path) -> None:
+def test_packaged_sidecar_discovers_notes_and_media_plugins(tmp_path: Path) -> None:
     process = subprocess.Popen(
         [str(BINARY), "--data-dir", str(tmp_path / "data")],
         stdout=subprocess.PIPE,
@@ -47,16 +47,22 @@ def test_packaged_sidecar_discovers_notes_archive_type_and_tools(tmp_path: Path)
             "notes.list_templates",
             "notes.create",
             "notes.update",
+            "media.find",
+            "media.read",
+            "media.import",
         } <= tool_names
         available_types = payload["available_archive_types"]
         assert available_types.get("hellen.session") == "1"
         assert available_types.get("hellen.notes") == "1"
+        assert available_types.get("hellen.media") == "1"
         tool_plugins = payload["tool_plugins"]
         assert tool_plugins["available_archive_types"] == available_types
         available_names = tool_plugins["available_names"]
         assert "hellen.notes.tools" in available_names
+        assert "hellen.media.tools" in available_names
         rejected_names = tool_plugins["rejected_names"]
         assert "hellen.notes.tools" not in rejected_names
+        assert "hellen.media.tools" not in rejected_names
     finally:
         if process.poll() is None:
             process.terminate()

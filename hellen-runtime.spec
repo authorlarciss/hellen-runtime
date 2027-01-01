@@ -7,6 +7,7 @@ datas = []
 binaries = []
 hiddenimports = ['hellen_harness.psi.bootstrap', 'hellen_agora.psi.bootstrap']
 datas += copy_metadata('hellen-notes')
+datas += copy_metadata('hellen-media')
 hiddenimports += collect_submodules('hellen_runtime')
 tmp_ret = collect_all('hellen_ui')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -21,6 +22,8 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('hellen_alphabet')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('hellen_notes')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('hellen_media')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('hnswlib')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -38,7 +41,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 a = Analysis(
     ['scripts/entrypoint.py'],
-    pathex=['.', '../hellen-ui', '../hellen-harness', '../hellen-agora', '../hellen-storage', '../hellen-axis', '../hellen-alphabet', '../hellen-notes'],
+    pathex=['.', '../hellen-ui', '../hellen-harness', '../hellen-agora', '../hellen-storage', '../hellen-axis', '../hellen-alphabet', '../hellen-notes', '../hellen-media'],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

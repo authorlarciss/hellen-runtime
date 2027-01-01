@@ -14,6 +14,7 @@ uv run --extra build pyinstaller \
     --paths ../hellen-axis \
     --paths ../hellen-alphabet \
     --paths ../hellen-notes \
+    --paths ../hellen-media \
     --collect-all hellen_ui \
     --collect-submodules hellen_runtime \
     --collect-all hellen_harness \
@@ -23,6 +24,8 @@ uv run --extra build pyinstaller \
     --collect-all hellen_alphabet \
     --collect-all hellen_notes \
     --copy-metadata hellen-notes \
+    --collect-all hellen_media \
+    --copy-metadata hellen-media \
     --collect-all packaging \
     --hidden-import hellen_harness.psi.bootstrap \
     --hidden-import hellen_agora.psi.bootstrap \

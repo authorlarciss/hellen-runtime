@@ -177,6 +177,32 @@ requires-dist = [
 provides-extras = ["mcp-http2", "onnx-embedding", "dev"]
 
 [[package]]
+name = "hellen-media"
+source = { editable = "../hellen-media" }
+dependencies = [
+    { name = "hellen-agora" },
+    { name = "hellen-alphabet" },
+    { name = "hellen-axis" },
+    { name = "hellen-harness" },
+    { name = "hellen-storage" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hellen-agora", editable = "../hellen-agora" },
+    { name = "hellen-alphabet", editable = "../hellen-alphabet" },
+    { name = "hellen-axis", editable = "../hellen-axis" },
+    { name = "hellen-harness", editable = "../hellen-harness" },
+    { name = "hellen-storage", editable = "../hellen-storage" },
+    { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+]
+provides-extras = ["dev"]
+
+[[package]]
 name = "hellen-notes"
 source = { editable = "../hellen-notes" }
 dependencies = [
@@ -209,6 +235,7 @@ source = { editable = "." }
 dependencies = [
     { name = "hellen-agora" },
     { name = "hellen-harness" },
+    { name = "hellen-media" },
     { name = "hellen-notes" },
     { name = "hellen-storage" },
     { name = "hellen-ui" },
@@ -229,6 +256,7 @@ dev = [
 requires-dist = [
     { name = "hellen-agora", specifier = "==0.1.0" },
     { name = "hellen-harness", editable = "../hellen-harness" },
+    { name = "hellen-media", editable = "../hellen-media" },
     { name = "hellen-notes", editable = "../hellen-notes" },
     { name = "hellen-storage", editable = "../hellen-storage" },
     { name = "hellen-ui", editable = "../hellen-ui" },

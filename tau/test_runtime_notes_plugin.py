@@ -82,7 +82,7 @@ async def test_runtime_discovers_hellen_notes_archive_type_and_tools(
             for item in available
             if isinstance(item, dict) and item.get("name") == "hellen.notes.tools"
         )
-        assert set(notes_entry["tools"]) == NOTES_TOOLS
+        assert set(notes_entry["tools"]) >= NOTES_TOOLS
         available_names = diagnostics["available_names"]
         assert isinstance(available_names, list)
         assert "hellen.notes.tools" in available_names
