@@ -41,6 +41,7 @@ from hellen_harness.psi.contracts.alpha import (
     ImageBackend,
     IModelProvider,
     LocalSentenceTransformerProvider,
+    OnnxEmbeddingProvider,
     SessionId,
     Step,
     Turn,
@@ -115,7 +116,9 @@ from hellen_runtime.dyn_summary import (
 from hellen_runtime.embedding_config import (
     EmbeddingConfig,
     LocalEmbeddingProviderConfig,
+    OnnxEmbeddingProviderConfig,
     register_local_embedding_provider,
+    register_onnx_embedding_provider,
 )
 from hellen_runtime.events import RuntimeEventBus
 from hellen_runtime.harness_lease import RuntimeLeaseBackend
@@ -1680,6 +1683,21 @@ class Runtime:
         embedding_local_device: str | None | _Unset = _UNSET,
         embedding_local_batch: int | None | _Unset = _UNSET,
         embedding_local_loader: Callable[..., Any] | None = None,
+        embedding_onnx_model_path: Path | str | None | _Unset = _UNSET,
+        embedding_onnx_model_id: str | None | _Unset = _UNSET,
+        embedding_onnx_model_key: str | None | _Unset = _UNSET,
+        embedding_onnx_dimension: int | None | _Unset = _UNSET,
+        embedding_onnx_normalized: bool | None | _Unset = _UNSET,
+        embedding_onnx_max_tokens: int | None | _Unset = _UNSET,
+        embedding_onnx_batch: int | None | _Unset = _UNSET,
+        embedding_onnx_input_names: (
+            Mapping[str, str] | Sequence[str] | str | None | _Unset
+        ) = _UNSET,
+        embedding_onnx_output_name: str | None | _Unset = _UNSET,
+        embedding_onnx_pooling: str | None | _Unset = _UNSET,
+        embedding_onnx_tokenizer_path: Path | str | None | _Unset = _UNSET,
+        embedding_onnx_session_loader: Callable[..., Any] | None = None,
+        embedding_onnx_tokenizer_loader: Callable[..., Any] | None = None,
         responder: IResponder | None = None,
         model_provider: IModelProvider | None = None,
         model_url: str | None = None,
@@ -1881,8 +1899,37 @@ class Runtime:
             self._local_embedding_config,
             loader=embedding_local_loader,
         )
+        onnx_embedding_kwargs: dict[str, object] = {}
+        for onnx_arg_name, onnx_arg_value in (
+            ("embedding_onnx_model_path", embedding_onnx_model_path),
+            ("embedding_onnx_model_id", embedding_onnx_model_id),
+            ("embedding_onnx_model_key", embedding_onnx_model_key),
+            ("embedding_onnx_dimension", embedding_onnx_dimension),
+            ("embedding_onnx_normalized", embedding_onnx_normalized),
+            ("embedding_onnx_max_tokens", embedding_onnx_max_tokens),
+            ("embedding_onnx_batch", embedding_onnx_batch),
+            ("embedding_onnx_input_names", embedding_onnx_input_names),
+            ("embedding_onnx_output_name", embedding_onnx_output_name),
+            ("embedding_onnx_pooling", embedding_onnx_pooling),
+            ("embedding_onnx_tokenizer_path", embedding_onnx_tokenizer_path),
+        ):
+            if onnx_arg_value is not _UNSET:
+                onnx_embedding_kwargs[onnx_arg_name] = onnx_arg_value
+        self._onnx_embedding_config = OnnxEmbeddingProviderConfig.from_sources(
+            os.environ,
+            embedding_onnx_session_loader=embedding_onnx_session_loader,
+            embedding_onnx_tokenizer_loader=embedding_onnx_tokenizer_loader,
+            **onnx_embedding_kwargs,
+        )
+        register_onnx_embedding_provider(
+            self._embedding_registry,
+            self._onnx_embedding_config,
+            session_loader=embedding_onnx_session_loader,
+            tokenizer_loader=embedding_onnx_tokenizer_loader,
+        )
         http_embedding_metadata = self._embedding_config.metadata()
         local_embedding_metadata = self._local_embedding_config.metadata()
+        onnx_embedding_metadata = self._onnx_embedding_config.metadata()
         provider_ids: list[str] = []
         provider_details: list[dict[str, object]] = []
         for provider in self._embedding_registry.providers:
@@ -1904,6 +1951,15 @@ class Runtime:
                 dtype_value = http_config_meta.dtype
                 normalized_value = http_config_meta.normalized
                 kind = "http"
+            elif isinstance(provider, OnnxEmbeddingProvider):
+                onnx_config_meta = provider.config
+                provider_id = onnx_config_meta.provider_id
+                model_key_text = onnx_config_meta.model_key
+                model_id_text = onnx_config_meta.model_id or onnx_config_meta.model_path
+                dimension_value = onnx_config_meta.dimension
+                dtype_value = onnx_config_meta.dtype
+                normalized_value = onnx_config_meta.normalized
+                kind = "onnx"
             elif isinstance(provider, HashEmbeddingProvider):
                 spec = provider.spec
                 provider_id = spec.provider_id
@@ -1941,10 +1997,13 @@ class Runtime:
         self._embedding_metadata = {
             **http_embedding_metadata,
             "enabled": bool(
-                http_embedding_metadata["enabled"] or local_embedding_metadata["enabled"]
+                http_embedding_metadata["enabled"]
+                or local_embedding_metadata["enabled"]
+                or onnx_embedding_metadata["enabled"]
             ),
             "http": dict(http_embedding_metadata),
             "local": dict(local_embedding_metadata),
+            "onnx": dict(onnx_embedding_metadata),
             "providers": sorted(provider_ids),
             "provider_details": provider_details,
             "model_keys": list(self._embedding_registry.model_keys),
@@ -1954,6 +2013,17 @@ class Runtime:
             "local_normalized": local_embedding_metadata["normalized"],
             "local_device": local_embedding_metadata["device"],
             "local_batch": local_embedding_metadata["batch"],
+            "onnx_model_path": onnx_embedding_metadata["model_path"],
+            "onnx_model_id": onnx_embedding_metadata["model_id"],
+            "onnx_model_key": onnx_embedding_metadata["model_key"],
+            "onnx_dimension": onnx_embedding_metadata["dimension"],
+            "onnx_normalized": onnx_embedding_metadata["normalized"],
+            "onnx_max_tokens": onnx_embedding_metadata["max_tokens"],
+            "onnx_batch": onnx_embedding_metadata["batch"],
+            "onnx_input_names": onnx_embedding_metadata["input_names"],
+            "onnx_output_name": onnx_embedding_metadata["output_name"],
+            "onnx_pooling": onnx_embedding_metadata["pooling"],
+            "onnx_tokenizer_path": onnx_embedding_metadata["tokenizer_path"],
         }
         self._responder = responder
         self._tool_dispatcher = tool_dispatcher
@@ -2352,12 +2422,18 @@ class Runtime:
         if self._text_index_path is not None:
             capabilities.append("text_index")
             capabilities.append("archives.text_index")
-        if self._embedding_config.configured or self._local_embedding_config.configured:
+        if (
+            self._embedding_config.configured
+            or self._local_embedding_config.configured
+            or self._onnx_embedding_config.configured
+        ):
             capabilities.append("embedding")
         if self._embedding_config.configured:
             capabilities.append("embedding.http")
         if self._local_embedding_config.configured:
             capabilities.append("embedding.local")
+        if self._onnx_embedding_config.configured:
+            capabilities.append("embedding.onnx")
         self.capabilities: tuple[str, ...] = tuple(capabilities)
         self._servers: list[ThreadingHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -3130,6 +3206,10 @@ class Runtime:
     @property
     def local_embedding_config(self) -> LocalEmbeddingProviderConfig:
         return self._local_embedding_config
+
+    @property
+    def onnx_embedding_config(self) -> OnnxEmbeddingProviderConfig:
+        return self._onnx_embedding_config
 
     @property
     def embedding_metadata(self) -> dict[str, object]:

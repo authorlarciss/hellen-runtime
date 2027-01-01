@@ -551,6 +551,34 @@ PUT    /api/v1/archives/{archive_id}/stats
   `embedding` and `embedding.local` when local configured (plus
   `embedding.http` independently); `/entities/{id}/embed` works with local
   `model_key`, updates vector index live, persists/reopens;
+- ONNX embedding provider config:
+  optional lazy local ONNX Runtime provider via Runtime args
+  `embedding_onnx_model_path`, optional `embedding_onnx_model_id`,
+  `embedding_onnx_model_key`, `embedding_onnx_dimension`,
+  `embedding_onnx_normalized`, `embedding_onnx_max_tokens`,
+  `embedding_onnx_batch`, `embedding_onnx_input_names` (mapping/sequence,
+  simple JSON object/array or comma/whitespace-separated graph names),
+  `embedding_onnx_output_name` (default `last_hidden_state`),
+  `embedding_onnx_pooling` (`mean`|`cls`, default `mean`),
+  `embedding_onnx_tokenizer_path`, injectable
+  `embedding_onnx_session_loader`/`embedding_onnx_tokenizer_loader` and env
+  `HELLEN_EMBEDDING_ONNX_MODEL_PATH` plus
+  `_MODEL_ID/_MODEL_KEY/_DIMENSION/_NORMALIZED/_MAX_TOKENS/_BATCH/
+  _INPUT_NAMES/_OUTPUT_NAME/_POOLING/_TOKENIZER_PATH`; explicit args override
+  env, explicit `embedding_onnx_model_path=None` disables env; constructs
+  `OnnxEmbeddingConfig`/`OnnxEmbeddingProvider` lazily (session/tokenizer
+  loaders not called at startup; dimension omitted registered via placeholder
+  spec cleared before first use; invalid config fail-fast `ValueError`; no
+  onnxruntime/tokenizers import until first embed); model_id defaults
+  model_path, model_key defaults `onnx@<model_id>`, provider_id `onnx`,
+  dtype float32; metadata `embedding` extended with safe nested `onnx`
+  details (`model_path/model_id/model_key/provider_id/dimension/dtype/
+  normalized/max_tokens/batch/input_names/output_name/pooling/
+  tokenizer_path`) and flattened `onnx_*` aliases, `providers` sorted ids,
+  `provider_details` kind onnx, model_keys; capabilities add `embedding` and
+  `embedding.onnx` (independently with HTTP/local/hash); `/embed` works with
+  fake/real ONNX loaders and live vector index, persists/reopens; no secrets
+  or loader reprs exposed;
 - entity embedding generation:
   `POST /api/v1/archives/{archive_id}/entities/{entity_id}/embed` (scope
   `archive.write`; non-POST 405; allowlist preserved; reserved/missing
