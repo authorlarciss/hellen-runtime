@@ -181,6 +181,8 @@ class RuntimeApi:
         blob_max_bytes: int = MAX_BLOB_BYTES,
         models: tuple[dict[str, object], ...] = (),
         tools: tuple[dict[str, object], ...] = (),
+        tool_plugins: Mapping[str, object] | None = None,
+        available_archive_types: Mapping[str, str] | None = None,
         events: RuntimeEventBus | None = None,
         sse_heartbeat_s: float = 15.0,
         chat_stream_timeout_s: float = 60.0,
@@ -212,6 +214,10 @@ class RuntimeApi:
         self._dyn_generator = dict(dyn_generator or {})
         self._models = models
         self._tools = tools
+        self._tool_plugins = dict(tool_plugins or {})
+        self._available_archive_types = {
+            str(key): str(value) for key, value in (available_archive_types or {}).items()
+        }
         self._events = events or RuntimeEventBus()
         self._participant_invoker = participant_invoker
         self._sse_heartbeat_s = sse_heartbeat_s
@@ -585,6 +591,8 @@ class RuntimeApi:
                 "capabilities": list(self._capabilities),
                 "models": list(self._models),
                 "tools": list(self._tools),
+                "tool_plugins": dict(self._tool_plugins),
+                "available_archive_types": dict(self._available_archive_types),
                 "client_id": auth.client_id,
                 "principal": auth.principal,
                 "scopes": sorted(auth.scopes),
@@ -678,6 +686,8 @@ class RuntimeApi:
                     "lsp": dict(self._lsp),
                     "archives": dict(self._archives),
                     "archive_catalog": dict(self._archives),
+                    "tool_plugins": dict(self._tool_plugins),
+                    "available_archive_types": dict(self._available_archive_types),
                     "vector_index": dict(self._vector_index_metadata),
                     "text_index": dict(self._text_index_metadata),
                     "embedding": dict(self._embedding_metadata),

@@ -286,6 +286,8 @@ def ready_payload(info: RuntimeInfo) -> dict[str, object]:
         "capabilities": list(info.capabilities),
         "models": list(info.models),
         "tools": list(info.tools),
+        "tool_plugins": dict(info.tool_plugins),
+        "available_archive_types": dict(info.available_archive_types),
         "max_agent_depth": info.max_agent_depth,
         "max_invocation_hops": info.max_invocation_hops,
         "max_result_tokens": info.max_result_tokens,

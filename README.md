@@ -1083,6 +1083,31 @@ PUT    /api/v1/sessions/{id}/participants/{participant_id}
   with `<redacted>` before storage and returned sanitized;
 - participant records persist in archive and survive Runtime restart.
 
+## Tool plugin archive-type gating (runtime diagnostics)
+
+Runtime builds `available_archive_types` (`canonical_type -> version`) from
+Agora `ArchiveTypeRegistry.available` (only registered/enabled manifests,
+e.g. `{"hellen.session": "1"}`) and passes it to
+`build_runtime(..., available_archive_types=...)` whenever plugin mode is
+active (default discovery or configured plugin/tool components), so harness
+`ToolRegistry` enforces `ToolManifest.requires_archive_types`:
+
+- tool plugins whose required archive type is available and version-compatible
+  register normally; plugins without requirements work independently;
+- missing archive type, version mismatch, or disabled archive type reject only
+  the affected tool plugin — runtime starts normally and other tools work;
+- safe diagnostics `tool_plugins` exposed in `RuntimeInfo`, ready JSON,
+  `/api/v1/capabilities` top-level/config, and `Runtime.tool_plugins_metadata`:
+  `available` (`{name, tools}`), `rejected` (`{name, reason}`),
+  `available_names`, `rejected_names`, `available_archive_types`, `counts`;
+  reasons are sanitized/truncated (import/factory/invalid-manifest details
+  reduced to safe categories, no secrets/error payloads);
+- `available_archive_types` also exposed on `RuntimeInfo`/ready/capabilities
+  and `Runtime.available_archive_types`;
+- capability `tool_plugins` advertised; legacy responder-only runtime without
+  plugin components keeps `tool_loop=None` (archive-type map is not passed to
+  avoid switching legacy path into plugin mode);
+
 ## Mixed tool and user-input steps
 
 Runtime API serializes archive steps polymorphically:

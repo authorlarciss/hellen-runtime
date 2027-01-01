@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 import os
+import re
 import secrets
 import threading
 import uuid
@@ -1649,6 +1650,8 @@ class RuntimeInfo:
     audit: dict[str, object] = field(default_factory=dict)
     tool_audit_log: str | None = None
     tool_audit_enabled: bool = False
+    tool_plugins: dict[str, object] = field(default_factory=dict)
+    available_archive_types: dict[str, str] = field(default_factory=dict)
 
 
 class Runtime:
@@ -2351,6 +2354,7 @@ class Runtime:
             "description.generator",
             "dyn_summary.generator",
             "tools",
+            "tool_plugins",
             "blobs",
             "blobs.stats",
             "blobs.gc",
@@ -2448,6 +2452,15 @@ class Runtime:
         self._catalog_engine: ArchiveEngine | None = None
         self._archive_catalog: ArchiveCatalog | None = None
         self._archives_metadata: dict[str, object] = archive_catalog_metadata(self._archive_id)
+        self._available_archive_types: dict[str, str] = {}
+        self._tool_plugins_metadata: dict[str, object] = {
+            "available": [],
+            "rejected": [],
+            "available_names": [],
+            "rejected_names": [],
+            "available_archive_types": {},
+            "counts": {"available": 0, "rejected": 0},
+        }
         self.info: RuntimeInfo | None = None
 
     def _runtime_blob_store_available(self) -> bool:
@@ -2592,6 +2605,10 @@ class Runtime:
             run_on_loop=worker.run,
         )
         archive_registry = ArchiveTypeRegistry(builtins=[manifest()])
+        available_archive_types = {
+            item.canonical_type: item.version for item in archive_registry.available
+        }
+        self._available_archive_types = dict(available_archive_types)
         axis_storage = StorageAdapter(session_storage)
         archive_engine_base = ArchiveEngine(archive_registry, axis_storage)
         archive_catalog = ArchiveCatalog(archive_engine_base)
@@ -2634,6 +2651,12 @@ class Runtime:
             or self._browser_tool is not None
             or self._desktop_backend is not None
             or self._tool_audit_sink is not None
+        )
+        pass_available_archive_types = (
+            plugin_mode_without_invoker
+            or self._web_fetch_tool is not None
+            or self._image_backend is not None
+            or self._shell_job_manager is not None
         )
         shell_config_kwargs: dict[str, Any] = {}
         if self._shell_sandbox_backend is not None:
@@ -2684,6 +2707,9 @@ class Runtime:
             ),
             participant_invoke_requires_approval=False,
             discover_plugins=self._responder is None,
+            available_archive_types=(
+                dict(available_archive_types) if pass_available_archive_types else None
+            ),
             **shell_config_kwargs,
             **lsp_kwargs,
         )
@@ -2691,6 +2717,10 @@ class Runtime:
             # ToolLoop accepts input_source/pending_inputs on run/stream; the
             # runtime attaches the durable inbox provider for all active runs.
             agent.tool_loop._input_source = self._inbox_input_source
+        self._tool_plugins_metadata = _tool_plugins_payload(
+            agent,
+            available_archive_types,
+        )
         if not await agent.list_roles():
             await agent.put_role(
                 RoleSpec(
@@ -2823,6 +2853,8 @@ class Runtime:
                 agent_store=agent_store,
                 models=self._models,
                 tools=self._tools,
+                tool_plugins=self._tool_plugins_metadata,
+                available_archive_types=self._available_archive_types,
                 token_registry=self._token_registry,
                 model_settings_store=self._model_settings_store,
                 model_config=self._model_config,
@@ -2933,6 +2965,8 @@ class Runtime:
             capabilities=self.capabilities,
             models=self._models,
             tools=self._tools,
+            tool_plugins=dict(self._tool_plugins_metadata),
+            available_archive_types=dict(self._available_archive_types),
             max_agent_depth=self._max_agent_depth,
             max_invocation_hops=self._max_invocation_hops,
             description_generator=self._description_metadata,
@@ -3232,6 +3266,14 @@ class Runtime:
         return self._archive_storage
 
     @property
+    def available_archive_types(self) -> dict[str, str]:
+        return dict(self._available_archive_types)
+
+    @property
+    def tool_plugins_metadata(self) -> dict[str, object]:
+        return dict(self._tool_plugins_metadata)
+
+    @property
     def archive_engine(self) -> ArchiveEngine | None:
         return self._session_engine
 
@@ -3388,6 +3430,63 @@ class Runtime:
         self._catalog_engine = None
         self._archive_catalog = None
         self._agent = None
+
+
+def _safe_tool_plugin_reason(reason: object) -> str:
+    text = " ".join(str(reason).split())
+    if text == "invalid manifest" or text.startswith("invalid manifest:"):
+        return "invalid manifest"
+    for prefix in ("import failed", "factory failed"):
+        if text == prefix:
+            return prefix
+        if text.startswith(f"{prefix}:"):
+            detail = text[len(prefix) + 1 :].strip()
+            match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", detail)
+            return f"{prefix}: {match.group(1)}" if match else prefix
+    return text[:240]
+
+
+def _tool_plugins_payload(
+    agent: AgentRuntime,
+    available_archive_types: Mapping[str, str],
+) -> dict[str, object]:
+    registry = agent.tool_registry
+    if registry is None and agent.tool_loop is not None:
+        registry = agent.tool_loop.dispatcher.registry
+    available_types = {str(key): str(value) for key, value in available_archive_types.items()}
+    if registry is None:
+        return {
+            "available": [],
+            "rejected": [],
+            "available_names": [],
+            "rejected_names": [],
+            "available_archive_types": available_types,
+            "counts": {"available": 0, "rejected": 0},
+        }
+    tools_by_plugin: dict[str, list[str]] = {}
+    for registration in registry.available:
+        tools_by_plugin.setdefault(str(registration.plugin_name), []).append(
+            str(registration.spec.name)
+        )
+    available = [
+        {"name": name, "tools": sorted(tool_names)}
+        for name, tool_names in sorted(tools_by_plugin.items())
+    ]
+    rejected = [
+        {
+            "name": str(item.name),
+            "reason": _safe_tool_plugin_reason(item.reason),
+        }
+        for item in registry.rejected
+    ]
+    return {
+        "available": available,
+        "rejected": rejected,
+        "available_names": [item["name"] for item in available],
+        "rejected_names": [item["name"] for item in rejected],
+        "available_archive_types": available_types,
+        "counts": {"available": len(available), "rejected": len(rejected)},
+    }
 
 
 def _models_payload(agent: AgentRuntime) -> tuple[dict[str, object], ...]:
