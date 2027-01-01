@@ -30,6 +30,8 @@ SCOPE_SETTINGS_WRITE = "settings.write"
 SCOPE_BLOBS_READ = "blobs.read"
 SCOPE_BLOBS_WRITE = "blobs.write"
 SCOPE_BLOBS_ADMIN = "blobs.admin"
+SCOPE_SHELL_EXEC = "shell.exec"
+SCOPE_SHELL_JOBS = "shell.jobs"
 ALL_SCOPES = frozenset(
     {
         SCOPE_SESSIONS_READ,
@@ -53,6 +55,8 @@ ALL_SCOPES = frozenset(
         SCOPE_BLOBS_READ,
         SCOPE_BLOBS_WRITE,
         SCOPE_BLOBS_ADMIN,
+        SCOPE_SHELL_EXEC,
+        SCOPE_SHELL_JOBS,
     }
 )
 
@@ -264,6 +268,8 @@ __all__ = [
     "SCOPE_SETTINGS_READ",
     "SCOPE_SETTINGS_WRITE",
     "SCOPE_BLOBS_ADMIN",
+    "SCOPE_SHELL_EXEC",
+    "SCOPE_SHELL_JOBS",
     "SCOPE_BLOBS_READ",
     "SCOPE_BLOBS_WRITE",
     "SCOPE_ROLES_READ",

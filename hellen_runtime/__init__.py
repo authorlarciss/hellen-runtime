@@ -89,6 +89,8 @@ from hellen_runtime.tokens import SCOPE_SESSIONS_READ as SCOPE_SESSIONS_READ
 from hellen_runtime.tokens import SCOPE_SESSIONS_WRITE as SCOPE_SESSIONS_WRITE
 from hellen_runtime.tokens import SCOPE_SETTINGS_READ as SCOPE_SETTINGS_READ
 from hellen_runtime.tokens import SCOPE_SETTINGS_WRITE as SCOPE_SETTINGS_WRITE
+from hellen_runtime.tokens import SCOPE_SHELL_EXEC as SCOPE_SHELL_EXEC
+from hellen_runtime.tokens import SCOPE_SHELL_JOBS as SCOPE_SHELL_JOBS
 from hellen_runtime.tokens import ClientToken as ClientToken
 from hellen_runtime.tokens import RuntimeTokenRegistry as RuntimeTokenRegistry
 from hellen_runtime.tokens import client_token_from_mapping as client_token_from_mapping
@@ -189,6 +191,8 @@ __all__ = [
     "SCOPE_ROLES_WRITE",
     "SCOPE_SESSIONS_READ",
     "SCOPE_SESSIONS_WRITE",
+    "SCOPE_SHELL_EXEC",
+    "SCOPE_SHELL_JOBS",
     "SessionBusyError",
     "SessionLease",
     "SessionLeaseManager",
