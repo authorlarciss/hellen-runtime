@@ -32,6 +32,8 @@ JOB_TOOLS = {
     "shell.job_start",
     "shell.job_status",
     "shell.job_input",
+    "shell.job_resize",
+    "shell.job_termios",
     "shell.job_output",
     "shell.job_kill",
     "shell.job_list",
