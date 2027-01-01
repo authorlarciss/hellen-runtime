@@ -47,12 +47,16 @@ def shell_jobs_api_metadata(*, enabled: bool) -> dict[str, object]:
                 "GET /api/v1/sessions/{session_id}/shell-jobs/{job_id}/output?offset=&limit="
             ),
             "kill": "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/kill",
-            "input": ("POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/input"),
+            "input": "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/input",
+            "resize": "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/resize",
+            "termios": "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/termios",
         },
         "scopes": {
             "read": "sessions.read",
             "kill": "sessions.write",
             "input": "sessions.write",
+            "resize": "sessions.write",
+            "termios": "sessions.write",
         },
         "owner_default": "shared",
         "owner_queries": ["owner", "participant_id"],
@@ -323,6 +327,225 @@ class ShellJobService:
             session_id,
             query,
             job_id=key,
+            payload=payload,
+        )
+
+    def _session_for_job_id(
+        self,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+    ) -> str:
+        key = _validate_job_id(job_id)
+        self.parse_owner(query)
+        match: Any | None = None
+        for job in self._manager.jobs:
+            raw_id = _field(job, "id", _field(job, "job_id", ""))
+            if str(raw_id) == key:
+                match = job
+                break
+        if match is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        session_id = str(_field(match, "session_id", ""))
+        if not session_id:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        return session_id
+
+    def _control_current(
+        self,
+        session_id: str,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+    ) -> tuple[DynOwner, str, Any]:
+        owner = self.parse_owner(query)
+        key = _validate_job_id(job_id)
+        current = self._manager.get(session_id, owner, key)
+        if current is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        status = _status_value(_field(current, "status", "running"))
+        if status != ShellJobStatus.RUNNING.value:
+            raise ShellJobApiError(
+                f"shell job {key!r} is not running (status={status})",
+                code="shell_job_not_running",
+                status=409,
+            )
+        if not bool(_field(current, "pty", False)):
+            raise ShellJobApiError(
+                f"shell job {key!r} is not a PTY job",
+                code="shell_job_not_pty",
+                status=409,
+            )
+        pty_backend = _field(current, "pty_backend", None)
+        if pty_backend in {"none", "script"}:
+            raise ShellJobApiError(
+                f"PTY control is not available for shell job {key!r}",
+                code="shell_job_pty_control_unavailable",
+                status=409,
+            )
+        return owner, key, current
+
+    @staticmethod
+    def _map_control_error(error: ValueError) -> ShellJobApiError:
+        message = str(error)
+        lower = message.lower()
+        if "not running" in lower:
+            return ShellJobApiError(
+                message,
+                code="shell_job_not_running",
+                status=409,
+            )
+        if "not a pty" in lower:
+            return ShellJobApiError(
+                message,
+                code="shell_job_not_pty",
+                status=409,
+            )
+        if "pty control" in lower or "control" in lower:
+            return ShellJobApiError(
+                message,
+                code="shell_job_pty_control_unavailable",
+                status=409,
+            )
+        return ShellJobApiError(message)
+
+    async def resize(
+        self,
+        session_id: str,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        body = payload if payload is not None else {}
+        if not isinstance(body, Mapping):
+            raise ShellJobApiError("request body must be a JSON object")
+        unknown = set(body) - {"rows", "cols"}
+        if unknown:
+            raise ShellJobApiError(f"unknown shell job resize fields: {sorted(unknown)}")
+        if "rows" not in body or "cols" not in body:
+            raise ShellJobApiError("rows and cols are required")
+        rows = body["rows"]
+        cols = body["cols"]
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1 or rows > 1000:
+            raise ShellJobApiError("rows must be an integer between 1 and 1000")
+        if isinstance(cols, bool) or not isinstance(cols, int) or cols < 1 or cols > 1000:
+            raise ShellJobApiError("cols must be an integer between 1 and 1000")
+        owner, key, _current = self._control_current(
+            session_id,
+            query,
+            job_id=job_id,
+        )
+        try:
+            raw_result = self._manager.resize(
+                session_id,
+                owner,
+                key,
+                rows,
+                cols,
+            )
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
+        except ValueError as error:
+            raise self._map_control_error(error) from error
+        if result is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        return _safe_job_payload(result, session_id=session_id, owner=owner)
+
+    async def resize_by_job_id(
+        self,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        session_id = self._session_for_job_id(query, job_id=job_id)
+        return await self.resize(
+            session_id,
+            query,
+            job_id=job_id,
+            payload=payload,
+        )
+
+    async def termios(
+        self,
+        session_id: str,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        body = payload if payload is not None else {}
+        if not isinstance(body, Mapping):
+            raise ShellJobApiError("request body must be a JSON object")
+        unknown = set(body) - {"raw", "echo", "canonical"}
+        if unknown:
+            raise ShellJobApiError(f"unknown shell job termios fields: {sorted(unknown)}")
+        if not body:
+            raise ShellJobApiError("raw, echo or canonical is required")
+        flags: dict[str, bool | None] = {}
+        for field_name in ("raw", "echo", "canonical"):
+            if field_name not in body:
+                flags[field_name] = None
+                continue
+            value = body[field_name]
+            if value is not None and not isinstance(value, bool):
+                raise ShellJobApiError(f"{field_name} must be a boolean or null")
+            flags[field_name] = value
+        if all(value is None for value in flags.values()):
+            raise ShellJobApiError("raw, echo or canonical is required")
+        owner, key, _current = self._control_current(
+            session_id,
+            query,
+            job_id=job_id,
+        )
+        try:
+            raw_result = self._manager.termios(
+                session_id,
+                owner,
+                key,
+                flags["raw"],
+                flags["echo"],
+                flags["canonical"],
+            )
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
+        except ValueError as error:
+            raise self._map_control_error(error) from error
+        if result is None:
+            raise ShellJobApiError(
+                f"shell job {key!r} not found",
+                code="not_found",
+                status=404,
+            )
+        return _safe_job_payload(result, session_id=session_id, owner=owner)
+
+    async def termios_by_job_id(
+        self,
+        query: Mapping[str, Sequence[str]],
+        *,
+        job_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        session_id = self._session_for_job_id(query, job_id=job_id)
+        return await self.termios(
+            session_id,
+            query,
+            job_id=job_id,
             payload=payload,
         )
 

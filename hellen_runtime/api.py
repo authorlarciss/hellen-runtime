@@ -2526,6 +2526,26 @@ class RuntimeApi:
                     job_id=tail[0],
                     payload=payload,
                 )
+            if len(tail) == 2 and tail[1] == "resize":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await self._shell_job_service.resize(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                    payload=payload,
+                )
+            if len(tail) == 2 and tail[1] == "termios":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await self._shell_job_service.termios(
+                    session_id,
+                    query,
+                    job_id=tail[0],
+                    payload=payload,
+                )
             return 404, {"code": "not_found"}
         except ShellJobApiError as error:
             return error.http_status, error.to_problem()
@@ -2539,7 +2559,11 @@ class RuntimeApi:
         principal: ClientToken,
     ) -> tuple[int, dict[str, object]]:
         parts = [part for part in path.split("/") if part]
-        if len(parts) != 6 or parts[:4] != ["api", "v1", "shell", "jobs"] or parts[5] != "input":
+        if (
+            len(parts) != 6
+            or parts[:4] != ["api", "v1", "shell", "jobs"]
+            or parts[5] not in {"input", "resize", "termios"}
+        ):
             return 404, {"code": "not_found"}
         if method != "POST":
             return 405, {"code": "method_not_allowed"}
@@ -2558,9 +2582,22 @@ class RuntimeApi:
             archive_error = self._forbidden_archive(principal, session_archive)
             if archive_error is not None:
                 return archive_error
+        action = parts[5]
         try:
             payload = _json_body(body) if body else {}
-            return 200, await self._shell_job_service.input_by_job_id(
+            if action == "input":
+                return 200, await self._shell_job_service.input_by_job_id(
+                    query,
+                    job_id=parts[4],
+                    payload=payload,
+                )
+            if action == "resize":
+                return 200, await self._shell_job_service.resize_by_job_id(
+                    query,
+                    job_id=parts[4],
+                    payload=payload,
+                )
+            return 200, await self._shell_job_service.termios_by_job_id(
                 query,
                 job_id=parts[4],
                 payload=payload,

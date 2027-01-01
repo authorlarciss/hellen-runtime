@@ -117,11 +117,19 @@ async def test_shell_jobs_http_list_get_output_owner_session_isolation(
             "read": SCOPE_SESSIONS_READ,
             "kill": SCOPE_SESSIONS_WRITE,
             "input": SCOPE_SESSIONS_WRITE,
+            "resize": SCOPE_SESSIONS_WRITE,
+            "termios": SCOPE_SESSIONS_WRITE,
         }
         endpoints = api_meta["endpoints"]
         assert isinstance(endpoints, dict)
         assert endpoints["input"] == (
             "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/input"
+        )
+        assert endpoints["resize"] == (
+            "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/resize"
+        )
+        assert endpoints["termios"] == (
+            "POST /api/v1/sessions/{session_id}/shell-jobs/{job_id}/termios"
         )
         assert api_meta["owner_default"] == "shared"
         assert json.dumps(api_meta).find("secret") == -1

@@ -1335,7 +1335,24 @@ session-scoped endpoints:
   `not_found`); non-running job -> 409 `shell_job_not_running`;
   non-interactive/closed stdin -> 409 `shell_job_stdin_closed`; wrong method
   -> 405; response is safe job payload (`has_stdin/stdin_open/pty/status/...`,
-  no stdin/stdout/stderr/input data).
+  no stdin/stdout/stderr/input data);
+- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/resize` (global alias
+  `POST /api/v1/shell/jobs/{job_id}/resize`) with body `{rows, cols}` (both
+  required strict ints 1..1000);
+- `POST /api/v1/sessions/{id}/shell-jobs/{job_id}/termios` (global alias
+  `POST /api/v1/shell/jobs/{job_id}/termios`) with body
+  `{raw?, echo?, canonical?}` (bool/null, at least one non-null flag,
+  unknown fields 400);
+- PTY control endpoints require `sessions.write` like kill/input, preserve
+  owner/participant/session/archive-allowlist isolation, forward to
+  `JobManager.resize(...)` / `JobManager.termios(...)`, return safe job
+  payload with PTY ack metadata (`pty`, `pty_rows`, `pty_cols`, `pty_raw`,
+  `pty_backend`, no stdin/stdout/stderr/data);
+- PTY control errors: 400 invalid payload/bounds/flags, 404 unknown/foreign
+  job, 409 `shell_job_not_running` / `shell_job_not_pty` /
+  `shell_job_pty_control_unavailable` (including script/none backend and
+  closed/failed control peer), 405 non-POST; metadata `shell_jobs_api`
+  lists resize/termios endpoints and scopes.
 
 Isolation and auth:
 
