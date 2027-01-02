@@ -93,7 +93,7 @@ class AgentRecord:
     kind: AgentKind
     profile: SessionProfile | None
     project: str | None
-    cwd: str
+    cwd: str | None
     timeout_sec: float | None = None
     status: AgentStatus = AgentStatus.STARTING
     result: AgentResult | None = None
@@ -753,7 +753,7 @@ class AgentService:
         payload: dict[str, object],
         profile: SessionProfile | None,
         project: str | None,
-        cwd: str,
+        cwd: str | None,
         timeout_sec: float | None,
         task: str,
     ) -> dict[str, object]:
@@ -907,7 +907,7 @@ class AgentService:
         kind: AgentKind,
         profile: SessionProfile | None,
         project: str | None,
-        cwd: str,
+        cwd: str | None,
         timeout_sec: float | None,
     ) -> AgentRecord:
         return AgentRecord(
@@ -1001,13 +1001,19 @@ def _parse_profile(raw: object) -> SessionProfile | None:
 
 def _validate_scope(
     parent: Session, *, project: str | None, cwd: str | None
-) -> tuple[str | None, str]:
+) -> tuple[str | None, str | None]:
     if project is not None and project != parent.project:
         raise AgentScopeError("project must be within parent project")
+    if parent.cwd is None:
+        if cwd is not None:
+            raise AgentScopeError("cwd is unavailable for no-workspace parent session")
+        return parent.project, None
     parent_path = Path(parent.cwd).expanduser().resolve()
     if cwd is None:
         resolved = parent_path
     else:
+        if not cwd.strip():
+            raise AgentScopeError("cwd must be non-empty or null")
         candidate = Path(cwd).expanduser()
         if not candidate.is_absolute():
             candidate = parent_path / candidate

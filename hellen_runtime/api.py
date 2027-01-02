@@ -2603,7 +2603,13 @@ class RuntimeApi:
                 "code": "shell_jobs_unavailable",
                 "message": "shell jobs are not configured",
             }
-        await session_service.get(session_id)
+        session_payload = await session_service.get(session_id)
+        session_cwd = session_payload.get("cwd")
+        if not isinstance(session_cwd, str) or not session_cwd.strip():
+            return 409, {
+                "code": "session_workspace_unavailable",
+                "message": "shell jobs require a session workspace cwd",
+            }
         try:
             if not tail:
                 if method != "GET":

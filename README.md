@@ -1056,6 +1056,31 @@ parallel participant-lane scheduler (`ParticipantInvocationService`):
   - `session.participant.invocation.completed`
   - `session.participant.invocation.failed`.
 
+## No-workspace sessions (`cwd=null`)
+
+`POST /api/v1/sessions` accepts optional/`null` `cwd` (omitted or JSON null)
+and passes `cwd=None` to harness `SessionService.create_session`; non-string,
+empty, or whitespace-only `cwd` is rejected with 400 `bad_request`. Session
+payload/detail/list return `"cwd": null`; message send, history/line/read,
+regenerate, topics/topic move/pin, and reopen all work for no-workspace
+sessions (harness handles rootless prompt/tool contexts). Role/tool approvals
+for `cwd=None` are exposed through `/api/v1/approvals` with `"cwd": null` and
+matching approval flows work.
+
+Fail-closed behavior when a session has no cwd:
+
+- workspace endpoints (`GET workspace`, `GET/PUT/DELETE workspace/file`,
+  `POST workspace/move`) return safe 400 `workspace_root_invalid` without
+  touching the filesystem;
+- session-scoped shell job endpoints (list/get/output/kill/input/resize/
+  termios, including PTY control) return 409
+  `session_workspace_unavailable` (`shell jobs require a session workspace
+  cwd`); rootless shell/workspace tools remain fail-closed in harness tool
+  contexts;
+- agent scope validation rejects explicit cwd for a no-workspace parent
+  session (`policy_denied` 403) while no-cwd child requests preserve
+  `cwd=null`.
+
 ## Session topics and pinning
 
 Runtime exposes harness `ArchiveSessionStore` topic/pinning methods over the

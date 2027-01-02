@@ -403,7 +403,13 @@ class SessionServiceApi:
 
     async def create(self, payload: dict[str, object]) -> dict[str, object]:
         role = _required_str(payload.get("role"), "role")
-        cwd = _required_str(payload.get("cwd"), "cwd")
+        raw_cwd = payload.get("cwd")
+        if raw_cwd is None:
+            cwd: str | None = None
+        elif not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raise SessionApiError("cwd must be a non-empty string or null")
+        else:
+            cwd = raw_cwd
         project = _optional_str(payload.get("project"), "project")
         context_mode = _context_mode(payload.get("context_mode"))
         budget = _budget(payload.get("budget"))

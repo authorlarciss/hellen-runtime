@@ -30,7 +30,7 @@ class WorkspaceError(Exception):
         return {"code": self.code, "message": str(self)}
 
 
-def resolve_workspace_root(session_cwd: str) -> Path:
+def resolve_workspace_root(session_cwd: str | None) -> Path:
     if not isinstance(session_cwd, str) or not session_cwd.strip():
         raise WorkspaceError(
             "session workspace root must be a non-empty directory",
@@ -201,7 +201,7 @@ def _entry_payload(item: Path, root: Path) -> dict[str, object]:
     }
 
 
-def list_workspace_directory(session_cwd: str, raw_path: object = None) -> dict[str, object]:
+def list_workspace_directory(session_cwd: str | None, raw_path: object = None) -> dict[str, object]:
     root = resolve_workspace_root(session_cwd)
     rel, normalized = _parse_relative_path(raw_path, required=False)
     target = root if rel == Path() else _resolve_inside(root, rel)
@@ -234,7 +234,7 @@ def list_workspace_directory(session_cwd: str, raw_path: object = None) -> dict[
     }
 
 
-def read_workspace_file(session_cwd: str, raw_path: object) -> dict[str, object]:
+def read_workspace_file(session_cwd: str | None, raw_path: object) -> dict[str, object]:
     root = resolve_workspace_root(session_cwd)
     rel, normalized = _parse_relative_path(raw_path, required=True)
     target = _resolve_inside(root, rel)
@@ -396,7 +396,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def write_workspace_file(
-    session_cwd: str,
+    session_cwd: str | None,
     raw_path: object,
     payload: object,
 ) -> dict[str, object]:
@@ -559,7 +559,7 @@ def _require_parent_writable(parent: Path) -> None:
         )
 
 
-def delete_workspace_file(session_cwd: str, raw_path: object) -> dict[str, object]:
+def delete_workspace_file(session_cwd: str | None, raw_path: object) -> dict[str, object]:
     root = resolve_workspace_root(session_cwd)
     rel, normalized = _parse_relative_path(raw_path, required=True)
     parent_resolved, target_name = _resolve_write_parent(root, rel)
@@ -624,7 +624,7 @@ def delete_workspace_file(session_cwd: str, raw_path: object) -> dict[str, objec
     }
 
 
-def move_workspace_entry(session_cwd: str, payload: object) -> dict[str, object]:
+def move_workspace_entry(session_cwd: str | None, payload: object) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise WorkspaceError(
             "request body must be a JSON object",
