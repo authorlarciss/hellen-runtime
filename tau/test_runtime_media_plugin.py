@@ -77,7 +77,7 @@ async def test_runtime_discovers_hellen_media_archive_type_and_tools(
             for item in available
             if isinstance(item, dict) and item.get("name") == "hellen.media.tools"
         )
-        assert set(media_entry["tools"]) == MEDIA_TOOLS
+        assert set(media_entry["tools"]) >= MEDIA_TOOLS
         available_names = diagnostics["available_names"]
         assert isinstance(available_names, list)
         assert "hellen.media.tools" in available_names

@@ -1056,6 +1056,45 @@ parallel participant-lane scheduler (`ParticipantInvocationService`):
   - `session.participant.invocation.completed`
   - `session.participant.invocation.failed`.
 
+## Session topics and pinning
+
+Runtime exposes harness `ArchiveSessionStore` topic/pinning methods over the
+session archive (scope `sessions.read` for GET, `sessions.write` for
+mutations; session archive allowlist enforced consistently; unsupported
+methods 405; validation 400; missing topic/session 404; duplicate topic 409):
+
+```text
+GET    /api/v1/session-topics
+POST   /api/v1/session-topics
+GET    /api/v1/session-topics/{id}
+PATCH  /api/v1/session-topics/{id}
+DELETE /api/v1/session-topics/{id}
+POST   /api/v1/session-topics/{id}/pin      {pin_order?: int|null}
+POST   /api/v1/session-topics/{id}/unpin
+POST   /api/v1/sessions/{id}/topic          {topic_id: <id>|null|"unsorted"}
+POST   /api/v1/sessions/{id}/pin            {pin_order?: int|null}
+POST   /api/v1/sessions/{id}/unpin
+GET    /api/v1/sessions?topic=<id|unsorted>&pinned=true|false
+```
+
+- topic create accepts optional `topic_id`/`id`, `title` (required),
+  `description`, `icon`, `color`, `pinned`, `pin_order`, `order`; PATCH updates
+  any subset; topic payloads expose safe `id/topic_id/title/description/icon/
+  color/pinned/pin_order/order/created_at/updated_at`;
+- `pin` assigns explicit `pin_order` or auto max peer order + 1; `unpin`
+  clears pinned/pin_order; PATCH `pinned`/`pin_order` supported too;
+- delete tombstones the topic and moves its sessions to Unsorted
+  (`topic_id=null`) while preserving session pinned/pin_order; deleted topic
+  is no longer gettable/listable;
+- session create accepts optional `topic_id` (missing topic → 404 before
+  session creation; `null`/`"unsorted"` stays unsorted); session payloads
+  include `topic_id`, `pinned`, `pin_order`;
+- session list filters `topic=<id|unsorted>` and `pinned=true|false`
+  (combined with `project`/`role`); conflicting/invalid query values →
+  400; unknown topic filter → empty list;
+- topic/session pin operations persist through reopen; archive allowlist and
+  master/restricted token checks match existing session API.
+
 ## Session participants (ADR-0011)
 
 Runtime exposes archive-backed participant management (capability

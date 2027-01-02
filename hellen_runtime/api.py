@@ -483,6 +483,9 @@ class RuntimeApi:
             parsed.query,
             keep_blank_values=(
                 "/shell-jobs" in parsed.path
+                or parsed.path == "/api/v1/sessions"
+                or parsed.path == "/api/v1/session-topics"
+                or parsed.path.startswith("/api/v1/session-topics/")
                 or (
                     parsed.path.startswith("/api/v1/archives/")
                     and parsed.path.endswith("/entities")
@@ -971,6 +974,9 @@ class RuntimeApi:
                 return 400, {"code": "bad_request", "message": str(error)}
         if path == "/api/v1/archives" or path.startswith("/api/v1/archives/"):
             return await self._route_archives(method, path, query, body, auth)
+
+        if path == "/api/v1/session-topics" or path.startswith("/api/v1/session-topics/"):
+            return await self._route_session_topics(method, path, body, auth)
 
         if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/"):
             return await self._route_sessions(method, path, query, body, auth)
@@ -1780,6 +1786,71 @@ class RuntimeApi:
             "principal": principal.principal,
         }
 
+    async def _route_session_topics(
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        principal: ClientToken,
+    ) -> tuple[int, dict[str, object]]:
+        required_scope = SCOPE_SESSIONS_READ if method == "GET" else SCOPE_SESSIONS_WRITE
+        scope_error = self._require_scope(principal, required_scope)
+        if scope_error is not None:
+            return scope_error
+        service = self._sessions
+        if service is None:
+            return 503, {
+                "code": "sessions_unavailable",
+                "message": "agent runtime is not configured",
+            }
+        session_archive = (
+            self._archive_engine.archive_id if self._archive_engine is not None else None
+        )
+        if session_archive is not None:
+            archive_error = self._forbidden_archive(principal, session_archive)
+            if archive_error is not None:
+                return archive_error
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[2] != "session-topics":
+            return 404, {"code": "not_found"}
+        try:
+            if len(parts) == 3:
+                if method == "GET":
+                    return 200, await service.list_topics()
+                if method == "POST":
+                    return 201, await service.create_topic(_json_body(body))
+                return 405, {"code": "method_not_allowed"}
+            topic_id = unquote(parts[3])
+            if len(parts) == 4:
+                if method == "GET":
+                    return 200, await service.get_topic(topic_id)
+                if method == "PATCH":
+                    return 200, await service.update_topic(
+                        topic_id,
+                        _json_body(body),
+                    )
+                if method == "DELETE":
+                    return 200, await service.delete_topic(topic_id)
+                return 405, {"code": "method_not_allowed"}
+            if len(parts) == 5 and parts[4] == "pin":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                payload = _json_body(body) if body else {}
+                return 200, await service.pin_topic(topic_id, payload)
+            if len(parts) == 5 and parts[4] == "unpin":
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.unpin_topic(topic_id)
+            return 404, {"code": "not_found"}
+        except SessionApiError as error:
+            return error.http_status, error.to_problem()
+        except SessionNotFoundError as error:
+            return 404, {"code": "session_not_found", "message": str(error)}
+        except KeyError as error:
+            return 404, {"code": "not_found", "message": str(error)}
+        except (TypeError, ValueError) as error:
+            return 400, {"code": "bad_request", "message": str(error)}
+
     async def _route_sessions(
         self,
         method: str,
@@ -1835,12 +1906,56 @@ class RuntimeApi:
                     role_values = query.get("role")
                     project = project_values[0] if project_values else None
                     role = role_values[0] if role_values else None
-                    return 200, {"sessions": await service.list(project=project, role=role)}
+                    topic_values = query.get("topic")
+                    topic: str | None = None
+                    if topic_values:
+                        if len(set(topic_values)) > 1:
+                            raise SessionApiError("topic query parameter conflicts")
+                        raw_topic = topic_values[0]
+                        if not raw_topic or raw_topic != raw_topic.strip():
+                            raise SessionApiError("topic must be a non-empty string or 'unsorted'")
+                        topic = raw_topic
+                    pinned_values = query.get("pinned")
+                    pinned: bool | None = None
+                    if pinned_values:
+                        if len(set(pinned_values)) > 1:
+                            raise SessionApiError("pinned query parameter conflicts")
+                        raw_pinned = pinned_values[0].strip().lower()
+                        if raw_pinned in {"1", "true", "yes", "on"}:
+                            pinned = True
+                        elif raw_pinned in {"0", "false", "no", "off"}:
+                            pinned = False
+                        else:
+                            raise SessionApiError("pinned must be true or false")
+                    return 200, {
+                        "sessions": await service.list(
+                            project=project,
+                            role=role,
+                            topic=topic,
+                            pinned=pinned,
+                        )
+                    }
                 if method == "POST":
                     return 201, await service.create(_json_body(body))
                 return 405, {"code": "method_not_allowed"}
             session_id = parts[3]
             tail = parts[4:]
+            if tail == ["topic"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.set_session_topic(
+                    session_id,
+                    _json_body(body),
+                )
+            if tail == ["pin"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                pin_payload = _json_body(body) if body else {}
+                return 200, await service.pin_session(session_id, pin_payload)
+            if tail == ["unpin"]:
+                if method != "POST":
+                    return 405, {"code": "method_not_allowed"}
+                return 200, await service.unpin_session(session_id)
             if tail == []:
                 if method != "GET":
                     return 405, {"code": "method_not_allowed"}

@@ -88,6 +88,8 @@ async def _make_entity(
     template = await _template_entity(runtime)
     facets: dict[str, tuple[Any, ...]] = {}
     for axis, values in template.facets.items():
+        if axis == "hellen.session.session_pinned":
+            continue
         if axis == "hellen.session.session_title":
             continue
         if "cwd" in axis:

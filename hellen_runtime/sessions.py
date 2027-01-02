@@ -12,7 +12,10 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 from hellen_alphabet.psi.contracts.alpha import Actor
-from hellen_harness.beta.public.archive_sessions import ArchiveSessionStoreError
+from hellen_harness.beta.public.archive_sessions import (
+    ArchiveSessionStore,
+    ArchiveSessionStoreError,
+)
 from hellen_harness.psi.contracts.alpha import (
     ApprovalRequiredError,
     BlobRefBlock,
@@ -37,6 +40,7 @@ from hellen_harness.psi.contracts.alpha import (
     SessionId,
     SessionNotFoundError,
     SessionProfile,
+    SessionTopic,
     Step,
     StreamEvent,
     StreamKind,
@@ -135,14 +139,267 @@ class SessionServiceApi:
             await self._events.publish(event_type, data)
 
     async def list(
-        self, *, project: str | None = None, role: str | None = None
+        self,
+        *,
+        project: str | None = None,
+        role: str | None = None,
+        topic: str | None = None,
+        pinned: bool | None = None,
     ) -> list[dict[str, object]]:
-        sessions = await self._runtime.list_sessions()
+        if topic is not None or pinned is not None:
+            try:
+                sessions = await self._require_topic_store().list_sessions(
+                    topic_id=topic,
+                    pinned=pinned,
+                )
+            except (ArchiveSessionStoreError, ValueError) as error:
+                raise self._topic_error(error) from error
+        else:
+            sessions = await self._runtime.list_sessions()
         if project is not None:
             sessions = tuple(item for item in sessions if item.project == project)
         if role is not None:
             sessions = tuple(item for item in sessions if item.role == role)
         return [_session_payload(item) for item in sessions]
+
+    def _require_topic_store(self) -> ArchiveSessionStore:
+        sessions = getattr(self._runtime, "sessions", None)
+        log = getattr(sessions, "_log", None)
+        store = getattr(log, "_store", None)
+        if not isinstance(store, ArchiveSessionStore):
+            raise SessionApiError(
+                "session topics are unavailable",
+                code="sessions_unavailable",
+                status=503,
+            )
+        return store
+
+    @staticmethod
+    def _topic_error(error: Exception) -> SessionApiError:
+        message = str(error)
+        lower = message.lower()
+        if "not found" in lower:
+            if "session" in lower:
+                return SessionApiError(message, code="session_not_found", status=404)
+            return SessionApiError(message, code="topic_not_found", status=404)
+        if "already exists" in lower or "duplicate" in lower:
+            return SessionApiError(message, code="topic_conflict", status=409)
+        if isinstance(error, ValueError):
+            return SessionApiError(message, code="bad_request", status=400)
+        return SessionApiError(message, code="topic_conflict", status=409)
+
+    async def list_topics(self) -> dict[str, object]:
+        try:
+            topics = await self._require_topic_store().list_topics()
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        items = [_topic_payload(topic) for topic in topics]
+        return {"topics": items, "count": len(items)}
+
+    async def create_topic(self, payload: Mapping[str, object]) -> dict[str, object]:
+        allowed = {
+            "topic_id",
+            "id",
+            "title",
+            "description",
+            "icon",
+            "color",
+            "pinned",
+            "pin_order",
+            "order",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown topic fields: {sorted(unknown)}")
+        if "topic_id" in payload and "id" in payload and payload["topic_id"] != payload["id"]:
+            raise SessionApiError("topic_id and id differ")
+        raw_topic_id = payload.get("topic_id", payload.get("id"))
+        topic_id = (
+            _parse_optional_topic_id(raw_topic_id, "topic_id") if raw_topic_id is not None else None
+        )
+        if topic_id is not None and topic_id.casefold() == "unsorted":
+            raise SessionApiError("topic_id 'unsorted' is reserved")
+        title = _required_str(payload.get("title"), "title")
+        description = _optional_topic_text(payload, "description")
+        icon = _optional_topic_text(payload, "icon")
+        color = _optional_topic_text(payload, "color")
+        pinned = _optional_bool(payload, "pinned", default=False)
+        pin_order = _optional_non_negative_int(payload, "pin_order")
+        order = _optional_non_negative_int(payload, "order")
+        try:
+            topic = await self._require_topic_store().create_topic(
+                topic_id=topic_id,
+                title=title,
+                description=description,
+                icon=icon,
+                color=color,
+                pinned=pinned,
+                pin_order=pin_order,
+                order=order,
+            )
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _topic_payload(topic)
+
+    async def get_topic(self, topic_id: str) -> dict[str, object]:
+        key = _parse_topic_id(topic_id)
+        try:
+            topic = await self._require_topic_store().get_topic(key)
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        if topic is None:
+            raise SessionApiError(
+                f"topic {key!r} not found",
+                code="topic_not_found",
+                status=404,
+            )
+        return _topic_payload(topic)
+
+    async def update_topic(
+        self,
+        topic_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        key = _parse_topic_id(topic_id)
+        allowed = {"title", "description", "icon", "color", "pinned", "pin_order", "order"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown topic fields: {sorted(unknown)}")
+        if not payload:
+            raise SessionApiError("at least one topic field is required")
+        kwargs: dict[str, Any] = {}
+        if "title" in payload:
+            kwargs["title"] = _required_str(payload.get("title"), "title")
+        for field_name in ("description", "icon", "color"):
+            if field_name in payload:
+                value = payload[field_name]
+                if value is not None and not isinstance(value, str):
+                    raise SessionApiError(f"{field_name} must be a string or null")
+                kwargs[field_name] = value
+        if "pinned" in payload:
+            value = payload["pinned"]
+            if not isinstance(value, bool):
+                raise SessionApiError("pinned must be a boolean")
+            kwargs["pinned"] = value
+        for field_name in ("pin_order", "order"):
+            if field_name in payload:
+                kwargs[field_name] = _optional_non_negative_int(payload, field_name)
+        try:
+            topic = await self._require_topic_store().update_topic(key, **kwargs)
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _topic_payload(topic)
+
+    async def delete_topic(self, topic_id: str) -> dict[str, object]:
+        key = _parse_topic_id(topic_id)
+        try:
+            topic = await self._require_topic_store().delete_topic(key)
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return {**_topic_payload(topic), "deleted": True}
+
+    async def pin_topic(
+        self,
+        topic_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        key = _parse_topic_id(topic_id)
+        body = payload or {}
+        allowed = {"pin_order"}
+        unknown = set(body) - allowed
+        if unknown:
+            raise SessionApiError(f"unknown topic pin fields: {sorted(unknown)}")
+        pin_order = _optional_non_negative_int(body, "pin_order")
+        try:
+            topic = await self._require_topic_store().pin_topic(
+                key,
+                pin_order,
+            )
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _topic_payload(topic)
+
+    async def unpin_topic(self, topic_id: str) -> dict[str, object]:
+        key = _parse_topic_id(topic_id)
+        try:
+            topic = await self._require_topic_store().unpin_topic(key)
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _topic_payload(topic)
+
+    async def set_session_topic(
+        self,
+        session_id: str,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        unknown = set(payload) - {"topic_id"}
+        if unknown:
+            raise SessionApiError(f"unknown session topic fields: {sorted(unknown)}")
+        if "topic_id" not in payload:
+            raise SessionApiError("topic_id is required")
+        raw_topic = payload["topic_id"]
+        if raw_topic is None:
+            normalized: str | None = None
+        else:
+            if not isinstance(raw_topic, str) or not raw_topic.strip():
+                raise SessionApiError("topic_id must be a non-empty string, 'unsorted' or null")
+            if raw_topic != raw_topic.strip():
+                raise SessionApiError("topic_id must not have surrounding whitespace")
+            normalized = raw_topic
+        try:
+            session = await self._require_topic_store().move_session(
+                SessionId(session_id),
+                normalized,
+            )
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _session_payload(session)
+
+    async def pin_session(
+        self,
+        session_id: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        body = payload or {}
+        unknown = set(body) - {"pin_order"}
+        if unknown:
+            raise SessionApiError(f"unknown session pin fields: {sorted(unknown)}")
+        pin_order = _optional_non_negative_int(body, "pin_order")
+        try:
+            session = await self._require_topic_store().pin_session(
+                SessionId(session_id),
+                pin_order,
+            )
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _session_payload(session)
+
+    async def unpin_session(self, session_id: str) -> dict[str, object]:
+        try:
+            session = await self._require_topic_store().unpin_session(SessionId(session_id))
+        except SessionApiError:
+            raise
+        except (ArchiveSessionStoreError, ValueError) as error:
+            raise self._topic_error(error) from error
+        return _session_payload(session)
 
     async def create(self, payload: dict[str, object]) -> dict[str, object]:
         role = _required_str(payload.get("role"), "role")
@@ -154,6 +411,27 @@ class SessionServiceApi:
         parent_raw = _optional_str(payload.get("parent_session_id"), "parent_session_id")
         parent = SessionId(parent_raw) if parent_raw is not None else None
         profile = parse_profile(payload.get("profile"))
+        raw_topic_id = payload.get("topic_id")
+        topic_id: str | None = None
+        if raw_topic_id is not None:
+            if not isinstance(raw_topic_id, str) or not raw_topic_id.strip():
+                raise SessionApiError("topic_id must be a non-empty string or null")
+            if raw_topic_id != raw_topic_id.strip():
+                raise SessionApiError("topic_id must not have surrounding whitespace")
+            topic_id = raw_topic_id
+            if topic_id.casefold() != "unsorted":
+                try:
+                    existing_topic = await self._require_topic_store().get_topic(topic_id)
+                except SessionApiError:
+                    raise
+                except (ArchiveSessionStoreError, ValueError) as error:
+                    raise self._topic_error(error) from error
+                if existing_topic is None:
+                    raise SessionApiError(
+                        f"topic {topic_id!r} not found",
+                        code="topic_not_found",
+                        status=404,
+                    )
         raw_participants = payload.get("participants")
         participant_templates: list[Participant] = []
         if raw_participants is not None:
@@ -206,6 +484,16 @@ class SessionServiceApi:
                 except ValueError as error:
                     raise SessionApiError(str(error)) from error
             session = await self._runtime.sessions.session(SessionId(str(session.id)))
+        if topic_id is not None:
+            try:
+                session = await self._require_topic_store().move_session(
+                    SessionId(str(session.id)),
+                    topic_id,
+                )
+            except SessionApiError:
+                raise
+            except (ArchiveSessionStoreError, ValueError) as error:
+                raise self._topic_error(error) from error
         payload = _session_payload(session)
         await self._emit("session.created", payload)
         return payload
@@ -2361,7 +2649,76 @@ def _session_payload(session: Session) -> dict[str, object]:
         "role_rev": session.role_rev,
         "profile": _profile_payload(session.profile),
         "participants": [_participant_payload(participant) for participant in session.participants],
+        "topic_id": str(session.topic_id) if session.topic_id is not None else None,
+        "pinned": bool(session.pinned),
+        "pin_order": session.pin_order,
     }
+
+
+def _topic_payload(topic: SessionTopic) -> dict[str, object]:
+    updated_at = topic.updated_at if topic.updated_at is not None else topic.created_at
+    return {
+        "id": str(topic.id),
+        "topic_id": str(topic.id),
+        "title": topic.title,
+        "description": topic.description,
+        "icon": topic.icon,
+        "color": topic.color,
+        "pinned": bool(topic.pinned),
+        "pin_order": topic.pin_order,
+        "order": topic.order,
+        "created_at": topic.created_at.isoformat(),
+        "updated_at": updated_at.isoformat(),
+    }
+
+
+def _parse_topic_id(value: object, name: str = "topic_id") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SessionApiError(f"{name} must be a non-empty string")
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise SessionApiError(f"{name} must not contain whitespace or surrounding spaces")
+    return value
+
+
+def _parse_optional_topic_id(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    return _parse_topic_id(value, name)
+
+
+def _optional_bool(
+    payload: Mapping[str, object],
+    name: str,
+    *,
+    default: bool,
+) -> bool:
+    if name not in payload:
+        return default
+    value = payload[name]
+    if not isinstance(value, bool):
+        raise SessionApiError(f"{name} must be a boolean")
+    return value
+
+
+def _optional_non_negative_int(
+    payload: Mapping[str, object],
+    name: str,
+) -> int | None:
+    if name not in payload or payload[name] is None:
+        return None
+    value = payload[name]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SessionApiError(f"{name} must be a non-negative integer or null")
+    return value
+
+
+def _optional_topic_text(payload: Mapping[str, object], name: str) -> str | None:
+    if name not in payload or payload[name] is None:
+        return None
+    value = payload[name]
+    if not isinstance(value, str):
+        raise SessionApiError(f"{name} must be a string or null")
+    return value
 
 
 def _turn_payload(
