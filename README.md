@@ -1081,6 +1081,42 @@ Fail-closed behavior when a session has no cwd:
   session (`policy_denied` 403) while no-cwd child requests preserve
   `cwd=null`.
 
+## Role archive access policy
+
+Role APIs expose harness `ArchiveAccessPolicy` on role payloads:
+
+```text
+POST /api/v1/roles
+GET  /api/v1/roles
+GET  /api/v1/roles/{id}
+PUT  /api/v1/roles/{id}
+```
+
+- `archive_policy` accepts a JSON object (or `null`) with strict harness DTO
+  validation of fields:
+  `character_id`, `character_ref`, `allowed_archive_ids`, `allowed_kinds`,
+  `read_mode`, `write_mode`;
+- modes: `read_mode=all|shared_related|kind_filter`,
+  `write_mode=all|edit_own|append_clarification|approval_only`;
+- validation is strict (400 `bad_request`): unknown fields, non-object policy,
+  wrong types, upper-case/whitespace values, wildcards (`*`/`?`), duplicate
+  tokens/lists, invalid modes; legacy roles without policy return
+  `"archive_policy": null`;
+- role payloads include safe canonical policy dict
+  (`character_id/character_ref/allowed_archive_ids/allowed_kinds/read_mode/
+  write_mode`) or `null`;
+- update without `archive_policy` preserves the existing policy; explicit
+  `"archive_policy": null` clears it; policy persists through reopen via
+  Agora role facets and is used by harness `profile_from_entity` for
+  sessions;
+- session payloads expose effective `archive_policy` at top-level and include
+  it in `profile.archive_policy` when present; explicit session profile
+  `archive_policy` is supported with the same strict validation; sessions
+  with a character role work with `cwd=null` (no-workspace), and profile
+  policy survives reopen;
+- role detail GET returns 404 `role_not_found`; list/detail require
+  `roles.read` or `sessions.read`, create/update require `roles.write`.
+
 ## Session topics and pinning
 
 Runtime exposes harness `ArchiveSessionStore` topic/pinning methods over the

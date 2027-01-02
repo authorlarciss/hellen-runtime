@@ -1606,10 +1606,18 @@ class RuntimeApi:
                     return 201, await service.create(_json_body(body))
                 return 405, {"code": "method_not_allowed"}
             role_id = parts[3]
-            if len(parts) == 4 and method == "PUT":
-                if not principal.has_scope(SCOPE_ROLES_WRITE):
-                    return self._forbidden_scope(principal, SCOPE_ROLES_WRITE)
-                return 200, await service.update(role_id, _json_body(body))
+            if len(parts) == 4:
+                if method == "GET":
+                    if not (
+                        principal.has_scope(SCOPE_ROLES_READ)
+                        or principal.has_scope(SCOPE_SESSIONS_READ)
+                    ):
+                        return self._forbidden_scope(principal, SCOPE_ROLES_READ)
+                    return 200, await service.get_role(role_id)
+                if method == "PUT":
+                    if not principal.has_scope(SCOPE_ROLES_WRITE):
+                        return self._forbidden_scope(principal, SCOPE_ROLES_WRITE)
+                    return 200, await service.update(role_id, _json_body(body))
             return 405, {"code": "method_not_allowed"}
         except RoleApiError as error:
             return error.http_status, error.to_problem()

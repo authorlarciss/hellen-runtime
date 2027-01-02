@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from hellen_harness.psi.contracts.alpha import (
     AgentStatus,
     AgentWaitOutcome,
     AgentWaitResult,
+    ArchiveAccessPolicy,
     ReviewReport,
     ReviewRequest,
     Session,
@@ -989,12 +991,29 @@ def _parse_profile(raw: object) -> SessionProfile | None:
         return None
     if not isinstance(raw, dict):
         raise AgentApiError("profile must be an object")
-    allowed = {"tools", "capabilities", "context_limit", "architecture", "workspace_scope"}
+    allowed = {
+        "tools",
+        "capabilities",
+        "context_limit",
+        "architecture",
+        "workspace_scope",
+        "max_depth",
+        "archive_policy",
+    }
     unknown = set(raw) - allowed
     if unknown:
         raise AgentApiError(f"unknown profile fields: {sorted(unknown)}")
+    data = dict(raw)
+    raw_policy = data.get("archive_policy")
+    if raw_policy is not None:
+        if not isinstance(raw_policy, Mapping):
+            raise AgentApiError("profile archive_policy must be an object or null")
+        try:
+            data["archive_policy"] = ArchiveAccessPolicy.from_dict(raw_policy)
+        except (TypeError, ValueError) as error:
+            raise AgentApiError(f"invalid profile archive_policy: {error}") from error
     try:
-        return SessionProfile(**raw)
+        return SessionProfile(**data)
     except (TypeError, ValueError) as error:
         raise AgentApiError(f"invalid profile: {error}") from error
 

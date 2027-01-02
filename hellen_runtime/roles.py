@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from hellen_axis.psi.contracts.alpha import Entity
-from hellen_harness.psi.contracts.alpha import RoleSpec
+from hellen_harness.beta.public.identity import archive_policy_from_entity
+from hellen_harness.psi.contracts.alpha import ArchiveAccessPolicy, RoleSpec
 from hellen_harness.psi.core import AgentRuntime
 from hellen_storage.psi.contracts.iota import facet_to_data
 
@@ -14,13 +15,26 @@ class RoleApiError(Exception):
     code = "bad_request"
     http_status = 400
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status: int | None = None,
+    ) -> None:
         super().__init__(message)
         if code is not None:
             self.code = code
+        if status is not None:
+            self.http_status = status
 
     def to_problem(self) -> dict[str, object]:
         return {"code": self.code, "message": str(self)}
+
+
+class RoleNotFoundError(RoleApiError):
+    code = "role_not_found"
+    http_status = 404
 
 
 class RoleServiceApi:
@@ -32,13 +46,42 @@ class RoleServiceApi:
     async def list_roles(self) -> list[dict[str, object]]:
         return [_role_payload(role) for role in await self._runtime.list_roles()]
 
+    async def get_role(self, role_id: str) -> dict[str, object]:
+        for entity in await self._runtime.list_roles():
+            if str(entity.id) == role_id:
+                return _role_payload(entity)
+        raise RoleNotFoundError(f"role {role_id!r} not found")
+
     async def create(self, payload: dict[str, object]) -> dict[str, object]:
-        spec = _role_spec(payload, path_id=None)
+        policy = (
+            _parse_archive_policy(payload["archive_policy"])
+            if "archive_policy" in payload
+            else None
+        )
+        spec = _role_spec(payload, path_id=None, archive_policy=policy)
         entity = await self._runtime.put_role(spec)
         return _role_payload(entity)
 
     async def update(self, role_id: str, payload: dict[str, object]) -> dict[str, object]:
-        spec = _role_spec(payload, path_id=role_id)
+        if "archive_policy" in payload:
+            policy = _parse_archive_policy(payload["archive_policy"])
+        else:
+            existing = next(
+                (
+                    entity
+                    for entity in await self._runtime.list_roles()
+                    if str(entity.id) == role_id
+                ),
+                None,
+            )
+            if existing is None:
+                policy = None
+            else:
+                try:
+                    policy = archive_policy_from_entity(existing)
+                except ValueError as error:
+                    raise RoleApiError(f"invalid existing role archive_policy: {error}") from error
+        spec = _role_spec(payload, path_id=role_id, archive_policy=policy)
         entity = await self._runtime.put_role(spec)
         return _role_payload(entity)
 
@@ -56,11 +99,28 @@ ROLE_FIELDS = frozenset(
         "cwd",
         "role_version",
         "extends",
+        "archive_policy",
     }
 )
 
 
-def _role_spec(payload: dict[str, object], *, path_id: str | None) -> RoleSpec:
+def _parse_archive_policy(value: object) -> ArchiveAccessPolicy | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise RoleApiError("archive_policy must be an object or null")
+    try:
+        return ArchiveAccessPolicy.from_dict(value)
+    except (TypeError, ValueError) as error:
+        raise RoleApiError(f"invalid archive_policy: {error}") from error
+
+
+def _role_spec(
+    payload: dict[str, object],
+    *,
+    path_id: str | None,
+    archive_policy: ArchiveAccessPolicy | None = None,
+) -> RoleSpec:
     if not isinstance(payload, dict):
         raise RoleApiError("role body must be an object")
     unknown = set(payload) - ROLE_FIELDS
@@ -109,6 +169,7 @@ def _role_spec(payload: dict[str, object], *, path_id: str | None) -> RoleSpec:
             cwd=cwd,
             role_version=role_version,
             extends=extends,
+            archive_policy=archive_policy,
         )
     except (TypeError, ValueError) as error:
         raise RoleApiError(str(error)) from error
@@ -167,7 +228,16 @@ def _role_payload(entity: Entity) -> dict[str, object]:
         "cwd": _text(facets, "cwd"),
         "role_version": _text(facets, "role_version"),
         "extends": _text(facets, "extends"),
+        "archive_policy": _policy_payload(entity),
     }
+
+
+def _policy_payload(entity: Entity) -> dict[str, object] | None:
+    try:
+        policy = archive_policy_from_entity(entity)
+    except ValueError:
+        return None
+    return policy.to_dict() if policy is not None else None
 
 
 def _enum_value(value: object) -> str:
@@ -206,4 +276,4 @@ def _bool(facets: Mapping[str, Sequence[object]], axis: str) -> bool | None:
     return values[0] == "true"
 
 
-__all__ = ["ROLE_FIELDS", "RoleApiError", "RoleServiceApi"]
+__all__ = ["ROLE_FIELDS", "RoleApiError", "RoleNotFoundError", "RoleServiceApi"]

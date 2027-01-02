@@ -18,6 +18,7 @@ from hellen_harness.beta.public.archive_sessions import (
 )
 from hellen_harness.psi.contracts.alpha import (
     ApprovalRequiredError,
+    ArchiveAccessPolicy,
     BlobRefBlock,
     Budget,
     ChatResult,
@@ -2411,6 +2412,7 @@ PROFILE_FIELDS = frozenset(
         "architecture",
         "workspace_scope",
         "max_depth",
+        "archive_policy",
     }
 )
 
@@ -2474,6 +2476,15 @@ def parse_profile(raw: object) -> SessionProfile | None:
         isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0
     ):
         raise SessionApiError("profile max_depth must be a non-negative integer or null")
+    raw_policy = raw.get("archive_policy")
+    archive_policy: ArchiveAccessPolicy | None = None
+    if raw_policy is not None:
+        if not isinstance(raw_policy, dict):
+            raise SessionApiError("profile archive_policy must be an object or null")
+        try:
+            archive_policy = ArchiveAccessPolicy.from_dict(raw_policy)
+        except (TypeError, ValueError) as error:
+            raise SessionApiError(f"invalid profile archive_policy: {error}") from error
     try:
         return SessionProfile(
             tools=tools,
@@ -2482,6 +2493,7 @@ def parse_profile(raw: object) -> SessionProfile | None:
             architecture=architecture,
             workspace_scope=workspace_scope,
             max_depth=max_depth,
+            archive_policy=archive_policy,
         )
     except (TypeError, ValueError) as error:
         raise SessionApiError(f"invalid profile: {error}") from error
@@ -2501,7 +2513,7 @@ def _profile_strings(value: object, name: str) -> tuple[str, ...]:
 def _profile_payload(profile: SessionProfile | None) -> dict[str, object] | None:
     if profile is None:
         return None
-    return {
+    payload: dict[str, object] = {
         "tools": list(profile.tools),
         "capabilities": list(profile.capabilities),
         "context_limit": profile.context_limit,
@@ -2509,6 +2521,15 @@ def _profile_payload(profile: SessionProfile | None) -> dict[str, object] | None
         "workspace_scope": profile.workspace_scope,
         "max_depth": profile.max_depth,
     }
+    if profile.archive_policy is not None:
+        payload["archive_policy"] = profile.archive_policy.to_dict()
+    return payload
+
+
+def _archive_policy_dict(profile: SessionProfile | None) -> dict[str, object] | None:
+    if profile is None or profile.archive_policy is None:
+        return None
+    return profile.archive_policy.to_dict()
 
 
 def _required_str(value: object, name: str) -> str:
@@ -2658,6 +2679,7 @@ def _session_payload(session: Session) -> dict[str, object]:
         "topic_id": str(session.topic_id) if session.topic_id is not None else None,
         "pinned": bool(session.pinned),
         "pin_order": session.pin_order,
+        "archive_policy": _archive_policy_dict(session.profile),
     }
 
 
